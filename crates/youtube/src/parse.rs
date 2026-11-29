@@ -67,6 +67,11 @@ pub fn videos(list: &Value, now: i64) -> Result<Vec<Item>, String> {
     Ok(items)
 }
 
+/// The cards of [`videos`], for the lists that show nothing else of an entry.
+pub(crate) fn cards(list: &Value, now: i64) -> Result<Vec<VideoCard>, String> {
+    Ok(videos(list, now)?.into_iter().map(|item| item.card).collect())
+}
+
 /// The token that loads the next page of a list, in either of its two shapes.
 ///
 /// It is the first one in `list`. A whole response holds several, for comments
@@ -336,6 +341,41 @@ pub(crate) fn walk<'a>(value: &'a Value, visit: &mut impl FnMut(&'a serde_json::
         Value::Array(items) => items.iter().for_each(|v| walk(v, visit)),
         _ => {}
     }
+}
+
+/// The first value stored under `key`, wherever it sits in `value`.
+pub(crate) fn find<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    let mut found = None;
+    walk(value, &mut |object| {
+        if found.is_none() {
+            found = object.get(key);
+        }
+    });
+    found
+}
+
+/// The channel a watch page or a playlist page says it belongs to.
+#[derive(Default)]
+pub(crate) struct Owner {
+    pub id: String,
+    pub name: String,
+    pub avatar: String,
+}
+
+pub(crate) fn owner(page: &Value) -> Owner {
+    let Some(owner) = find(page, "videoOwnerRenderer") else { return Owner::default() };
+    let name = &owner["title"]["runs"][0];
+    Owner {
+        id: name["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str().unwrap_or_default().to_owned(),
+        name: name["text"].as_str().unwrap_or_default().to_owned(),
+        avatar: largest_image(&owner["thumbnail"]["thumbnails"]),
+    }
+}
+
+/// The address of the last image in a list, which YouTube sorts by size.
+pub(crate) fn largest_image(images: &Value) -> String {
+    let largest = images.as_array().and_then(|images| images.last());
+    largest.and_then(|image| image["url"].as_str()).unwrap_or_default().to_owned()
 }
 
 /// The text of a `simpleText` or `runs` value.

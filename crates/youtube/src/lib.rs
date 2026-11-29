@@ -7,14 +7,29 @@
 //!
 //! Every request here is anonymous: the transport in `client.rs` has no way to
 //! attach a cookie or an `Authorization` header.
+//!
+//! The calls are methods of [`YouTube`], one file per page of the app:
+//! `search.rs`, `watch.rs`, `channel.rs`, `playlist.rs`, `captions.rs`. A call
+//! that returns a list returns one page of it and the token that loads the
+//! next page, and has a `_more` twin that takes that token.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 
+mod captions;
+mod channel;
 mod client;
 pub mod parse;
+mod playlist;
+mod search;
 pub mod text;
+mod watch;
+
+pub use channel::ChannelPage;
+pub use playlist::PlaylistPage;
+pub use search::SearchPage;
+pub use watch::Watch;
 
 /// The handle the app keeps and clones into every request it spawns. A clone
 /// shares the connection pool and the client version.
@@ -30,8 +45,18 @@ impl YouTube {
 
     /// One anonymous InnerTube call: `endpoint` is the path after
     /// `youtubei/v1/` and `body` is the request without its `context`.
-    pub async fn call(&self, endpoint: &str, body: Value) -> Result<Value, String> {
+    pub(crate) async fn call(&self, endpoint: &str, body: Value) -> Result<Value, String> {
         client::call(&self.client, endpoint, body).await
+    }
+
+    /// The text of a page that is not an InnerTube call.
+    pub(crate) async fn get(&self, url: &str) -> Result<String, String> {
+        client::get(&self.client, url).await
+    }
+
+    /// What `player` answers the visionOS app about a video.
+    pub(crate) async fn player(&self, video_id: &str) -> Result<Value, String> {
+        client::player(&self.client, video_id).await
     }
 }
 
@@ -50,6 +75,13 @@ pub fn is_video_id(id: &str) -> bool {
 /// A channel id: `UC` and 22 more id characters.
 pub fn is_channel_id(id: &str) -> bool {
     id.len() == 24 && id.starts_with("UC") && id.bytes().all(is_id_byte)
+}
+
+/// A playlist id. Its length depends on the kind of list (`PL…`, `UU…`,
+/// `OLAK5uy_…`, `RD…`, `WL`), so only the alphabet and a generous length are
+/// checked.
+pub fn is_playlist_id(id: &str) -> bool {
+    (2..=64).contains(&id.len()) && id.bytes().all(is_id_byte)
 }
 
 fn is_id_byte(byte: u8) -> bool {
@@ -153,6 +185,14 @@ pub struct ChannelSummary {
     pub videos: Vec<VideoCard>,
 }
 
+/// One page of a list.
+#[derive(Clone, Debug)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    /// The token that loads the next page; `None` on the last one.
+    pub next: Option<String>,
+}
+
 /// The address the app has always stored on a card for its thumbnail.
 pub(crate) fn thumbnail(id: &str) -> String {
     format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg")
@@ -189,6 +229,26 @@ mod tests {
         assert!(!is_channel_id("UCuAXFkgsw1L7xaCfnd5JJO"));
         assert!(!is_channel_id("PLuAXFkgsw1L7xaCfnd5JJOw"));
         assert!(!is_channel_id("UC/../../../../../../etc"));
+    }
+
+    /// Playlist ids come in several lengths, one per kind of list.
+    #[test]
+    fn accepts_playlist_ids_of_every_form() {
+        for id in [
+            "PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI",
+            "PLCIkLZab-UIM",
+            "UULFuAXFkgsw1L7xaCfnd5JJOw",
+            "OLAK5uy_kFfTTO8Xb4nMCqyjPRWHcWGO2MIqyVkqg",
+            "RDdQw4w9WgXcQ",
+            "WL",
+        ] {
+            assert!(is_playlist_id(id), "{id}");
+        }
+        assert!(!is_playlist_id(""));
+        assert!(!is_playlist_id("P"));
+        assert!(!is_playlist_id("PL/../../etc"));
+        assert!(!is_playlist_id("PLFgquLnL59alCl 2TQvOiD5Vgm1hCaGSI"));
+        assert!(!is_playlist_id(&"P".repeat(65)));
     }
 
     /// The saved queue is `serde_json::to_string(&Vec<VideoCard>)` as version

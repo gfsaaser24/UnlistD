@@ -6,6 +6,10 @@
 //! without a server: [`build_request`], [`apply_response_headers`] and
 //! [`parse_body`]. Every request is anonymous. Nothing in this file can attach
 //! a cookie or an `Authorization` header, and no other file may.
+//!
+//! Two more things leave from here, anonymous like the rest: the `player`
+//! call made as the visionOS app, which captions need, and plain page fetches
+//! for what is not an InnerTube call.
 
 use reqwest::header::HeaderMap;
 use serde_json::{Value, json};
@@ -21,6 +25,11 @@ pub(crate) const CLIENT_VERSION: &str = "2.20261125.00.00";
 
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
 
+/// What the visionOS app says it is: the same client the app's own
+/// `src/stream.rs` asks for streams as.
+const VISION_CLIENT_VERSION: &str = "1.02";
+const VISION_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+
 /// How long to wait before the one retry of a call YouTube pushed back on.
 const RETRY_PAUSE: Duration = Duration::from_millis(800);
 
@@ -28,6 +37,8 @@ pub(crate) struct Client {
     http: reqwest::Client,
     version: Mutex<String>,
     version_asked: AtomicBool,
+    /// See [`visitor_data`].
+    visitor: Mutex<Option<String>>,
 }
 
 /// A request ready to send, as plain data.
@@ -40,7 +51,12 @@ pub(crate) struct Request {
 impl Client {
     pub(crate) fn new() -> Self {
         let http = reqwest::Client::builder().timeout(Duration::from_secs(15)).build().unwrap_or_default();
-        Self { http, version: Mutex::new(CLIENT_VERSION.to_string()), version_asked: AtomicBool::new(false) }
+        Self {
+            http,
+            version: Mutex::new(CLIENT_VERSION.to_string()),
+            version_asked: AtomicBool::new(false),
+            visitor: Mutex::new(None),
+        }
     }
 
     fn version(&self) -> String {
@@ -54,20 +70,47 @@ impl Client {
     }
 }
 
-/// One InnerTube call. A 429 or 403 is tried once more after a short pause;
-/// those are how YouTube says "not right now".
+/// One InnerTube call as the web client.
 pub(crate) async fn call(client: &Arc<Client>, endpoint: &str, body: Value) -> Result<Value, String> {
     refresh_version_once(client);
-    let (mut status, mut text) = send(client, endpoint, body.clone()).await?;
+    post(client, || build_request(endpoint, body.clone(), &client.version())).await
+}
+
+/// What `player` answers the visionOS app about a video. Its caption
+/// addresses can be fetched as they are; the web client's need a token made
+/// by running YouTube's player script.
+pub(crate) async fn player(client: &Client, video_id: &str) -> Result<Value, String> {
+    let visitor = visitor_data(client).await;
+    post(client, || build_player_request(video_id, visitor.as_deref())).await
+}
+
+/// A page that is not an InnerTube call: search suggestions, a caption file.
+pub(crate) async fn get(client: &Client, url: &str) -> Result<String, String> {
+    fetch(client, url, USER_AGENT).await
+}
+
+async fn fetch(client: &Client, url: &str, user_agent: &str) -> Result<String, String> {
+    let request = client.http.get(url).header("User-Agent", user_agent);
+    let response = request.send().await.map_err(|error| transport_error(&error))?;
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!("YouTube answered HTTP {status}"));
+    }
+    response.text().await.map_err(|error| transport_error(&error))
+}
+
+/// Sends a request. A 429 or 403 is tried once more after a short pause;
+/// those are how YouTube says "not right now".
+async fn post(client: &Client, request: impl Fn() -> Request) -> Result<Value, String> {
+    let (mut status, mut text) = send(client, request()).await?;
     if retryable(status) {
         tokio::time::sleep(RETRY_PAUSE).await;
-        (status, text) = send(client, endpoint, body).await?;
+        (status, text) = send(client, request()).await?;
     }
     parse_body(status, &text)
 }
 
-async fn send(client: &Client, endpoint: &str, body: Value) -> Result<(u16, String), String> {
-    let request = build_request(endpoint, body, &client.version());
+async fn send(client: &Client, request: Request) -> Result<(u16, String), String> {
     let mut builder = client.http.post(&request.url).body(request.body);
     for (name, value) in request.headers {
         builder = builder.header(name, value);
@@ -103,6 +146,41 @@ fn build_request(endpoint: &str, mut body: Value, version: &str) -> Request {
     }
 }
 
+/// The `player` request of the visionOS app, with the context the app's
+/// `src/stream.rs` sends for streams.
+fn build_player_request(video_id: &str, visitor: Option<&str>) -> Request {
+    let mut client = json!({
+        "clientName": "VISIONOS",
+        "clientVersion": VISION_CLIENT_VERSION,
+        "deviceMake": "Apple",
+        "deviceModel": "RealityDevice17,1",
+        "userAgent": VISION_USER_AGENT,
+        "osName": "visionOS",
+        "osVersion": "26.5.23O471",
+        "hl": "en",
+        "timeZone": "UTC",
+        "utcOffsetMinutes": 0
+    });
+    let mut headers = vec![
+        ("Content-Type", "application/json".to_string()),
+        ("Origin", ORIGIN.to_string()),
+        ("X-YouTube-Client-Name", "101".to_string()),
+        ("X-YouTube-Client-Version", VISION_CLIENT_VERSION.to_string()),
+        ("User-Agent", VISION_USER_AGENT.to_string()),
+    ];
+    if let Some(visitor) = visitor {
+        client["visitorData"] = json!(visitor);
+        headers.push(("X-Goog-Visitor-Id", visitor.to_string()));
+    }
+    let body = json!({
+        "context": { "client": client },
+        "videoId": video_id,
+        "contentCheckOk": true,
+        "racyCheckOk": true
+    });
+    Request { url: format!("{ORIGIN}/youtubei/v1/player?prettyPrint=false"), headers, body: body.to_string() }
+}
+
 /// Step two. An anonymous call keeps nothing from the headers of an answer.
 /// This is where a signed-in session will take its refreshed cookies from.
 fn apply_response_headers(_client: &Client, _headers: &HeaderMap) {}
@@ -129,6 +207,32 @@ fn transport_error(error: &reqwest::Error) -> String {
     } else {
         "The request to YouTube failed".into()
     }
+}
+
+/// The visitor data YouTube hands to any browser that opens its home page.
+///
+/// It is not a credential and names no account: it marks one visit. A `player`
+/// call without it can be refused as a bot, so it is fetched once and kept
+/// while the app runs. When it cannot be fetched the call is made without it.
+async fn visitor_data(client: &Client) -> Option<String> {
+    let known = client.visitor.lock().ok().and_then(|visitor| visitor.clone());
+    if known.is_some() {
+        return known;
+    }
+    let html = fetch(client, &format!("{ORIGIN}/"), VISION_USER_AGENT).await.ok()?;
+    let visitor = parse_visitor_data(&html)?;
+    if let Ok(mut known) = client.visitor.lock() {
+        *known = Some(visitor.clone());
+    }
+    Some(visitor)
+}
+
+/// The first visitor data in the home page's embedded configuration.
+fn parse_visitor_data(html: &str) -> Option<String> {
+    let marker = "\"visitorData\":\"";
+    let rest = &html[html.find(marker)? + marker.len()..];
+    let value = &rest[..rest.find('"')?];
+    (!value.is_empty()).then(|| value.to_string())
 }
 
 /// Start the once-per-launch lookup of the current client version. It runs
@@ -204,6 +308,70 @@ mod tests {
                 } }
             })
         );
+    }
+
+    /// The request `innertube_manifest` in the app's `src/stream.rs` sends,
+    /// which YouTube answers for a client that is not signed in.
+    #[test]
+    fn builds_the_anonymous_visionos_player_request() {
+        let request = build_player_request("dQw4w9WgXcQ", Some("CgtlcG5qckFCUDNPRSjXje_XBjIKCgJVUxIEGgAgJA"));
+        assert_eq!(request.url, "https://www.youtube.com/youtubei/v1/player?prettyPrint=false");
+
+        let header = |name: &str| {
+            let mut values = request.headers.iter().filter(|(key, _)| key.eq_ignore_ascii_case(name));
+            let value = values.next().map(|(_, value)| value.as_str());
+            assert!(values.next().is_none(), "{name} is set twice");
+            value
+        };
+        assert_eq!(header("Content-Type"), Some("application/json"));
+        assert_eq!(header("Origin"), Some("https://www.youtube.com"));
+        assert_eq!(header("X-YouTube-Client-Name"), Some("101"));
+        assert_eq!(header("X-YouTube-Client-Version"), Some("1.02"));
+        assert!(header("User-Agent").is_some_and(|agent| agent.contains("Safari/")));
+        assert_eq!(header("X-Goog-Visitor-Id"), Some("CgtlcG5qckFCUDNPRSjXje_XBjIKCgJVUxIEGgAgJA"));
+        assert_eq!(header("Cookie"), None);
+        assert_eq!(header("Authorization"), None);
+        assert_eq!(request.headers.len(), 6);
+
+        let body: Value = serde_json::from_str(&request.body).expect("a json body");
+        assert_eq!(
+            body,
+            json!({
+                "videoId": "dQw4w9WgXcQ",
+                "contentCheckOk": true,
+                "racyCheckOk": true,
+                "context": { "client": {
+                    "clientName": "VISIONOS",
+                    "clientVersion": "1.02",
+                    "deviceMake": "Apple",
+                    "deviceModel": "RealityDevice17,1",
+                    "userAgent": header("User-Agent"),
+                    "osName": "visionOS",
+                    "osVersion": "26.5.23O471",
+                    "hl": "en",
+                    "timeZone": "UTC",
+                    "utcOffsetMinutes": 0,
+                    "visitorData": "CgtlcG5qckFCUDNPRSjXje_XBjIKCgJVUxIEGgAgJA"
+                } }
+            })
+        );
+
+        // Without visitor data the call is still made, and names none.
+        let request = build_player_request("dQw4w9WgXcQ", None);
+        assert_eq!(request.headers.len(), 5);
+        assert!(!request.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("X-Goog-Visitor-Id")));
+        let body: Value = serde_json::from_str(&request.body).expect("a json body");
+        assert!(body["context"]["client"].get("visitorData").is_none());
+    }
+
+    /// The value is made up. A real one is kept out of the fixtures, because
+    /// it names the session it was handed to.
+    #[test]
+    fn finds_visitor_data_in_the_home_page() {
+        let html = r#"<script>ytcfg.set({"VISITOR_DATA":"unused","visitorData":"CgtlcG5qckFCUDNPRSjXje_XBjIKCgJVUxIEGgAgJA%3D%3D"});</script>"#;
+        assert_eq!(parse_visitor_data(html).as_deref(), Some("CgtlcG5qckFCUDNPRSjXje_XBjIKCgJVUxIEGgAgJA%3D%3D"));
+        assert_eq!(parse_visitor_data("<html></html>"), None);
+        assert_eq!(parse_visitor_data(r#"{"visitorData":""}"#), None);
     }
 
     #[test]
