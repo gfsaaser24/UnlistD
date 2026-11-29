@@ -207,6 +207,22 @@ pub struct MergeReport {
     pub settings: usize,
 }
 
+/// What importing a list of channels did.
+#[derive(Debug, PartialEq)]
+pub struct SubscriptionImport {
+    /// Channels that are followed now and were not before.
+    pub added: usize,
+    /// Channels that were followed already, and were left as they are.
+    pub already: usize,
+}
+
+impl SubscriptionImport {
+    /// The line the user reads after an import.
+    pub fn summary(&self) -> String {
+        format!("{} added, {} already subscribed", self.added, self.already)
+    }
+}
+
 #[derive(Serialize, Clone)]
 pub struct DayStat {
     pub day: String,
@@ -541,6 +557,42 @@ pub fn list_subscriptions(conn: &Connection) -> Vec<Subscription> {
         Ok(iter) => iter.filter_map(Result::ok).collect(),
         Err(_) => Vec::new(),
     }
+}
+
+/// Follow every channel of an imported list, given as (channel id, title), in
+/// one transaction. A channel that is followed already keeps its row exactly
+/// as it is: `set_subscription` would stamp each one as changed and blank the
+/// avatar it has. A channel that was unsubscribed is followed again, because
+/// the list is what the user asked to bring in, with a stamp newer than the
+/// unsubscribe so that a device still holding it does not undo this at the
+/// next sync.
+pub fn import_subscriptions(
+    conn: &mut Connection,
+    channels: &[(String, String)],
+) -> Result<SubscriptionImport, String> {
+    let now = now_ms();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let mut added = 0;
+    {
+        let mut stmt = tx
+            .prepare(
+                "INSERT INTO subscriptions(channel_id, channel_name, channel_avatar, subscribed_at, updated_at, deleted)
+                 VALUES(?1, ?2, '', ?3, ?3, 0)
+                 ON CONFLICT(channel_id) DO UPDATE SET
+                    channel_name  = CASE WHEN excluded.channel_name = '' THEN subscriptions.channel_name
+                                         ELSE excluded.channel_name END,
+                    subscribed_at = excluded.subscribed_at,
+                    updated_at    = MAX(excluded.updated_at, subscriptions.updated_at + 1),
+                    deleted       = 0
+                 WHERE subscriptions.deleted = 1",
+            )
+            .map_err(|e| e.to_string())?;
+        for (channel_id, title) in channels {
+            added += stmt.execute(params![channel_id, title, now]).map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(SubscriptionImport { added, already: channels.len() - added })
 }
 
 // ------------------------------------------------------------------ feed cache
@@ -1798,6 +1850,40 @@ pub fn merge_payload(conn: &mut Connection, payload: &SyncPayload) -> Result<Mer
     Ok(report)
 }
 
+// -------------------------------------------------------------- library file
+
+/// A library file larger than this is not read. An export has no limit, so
+/// this is several times what years of daily use write.
+const MAX_LIBRARY_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The text of a library file: the sync snapshot, so a backup holds what a
+/// sync would send and nothing else. Writing it to disk is left to the caller,
+/// who can let go of the database first.
+pub fn library_snapshot(conn: &Connection, generated_by: &str) -> Result<String, String> {
+    serde_json::to_string_pretty(&export_payload(conn, generated_by)).map_err(|e| e.to_string())
+}
+
+/// Read a library file, to be handed to `merge_payload`. The error is one
+/// line for the user.
+pub fn read_library(path: &Path) -> Result<SyncPayload, String> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path).map_err(|e| format!("The file could not be opened: {e}"))?;
+    let size = file.metadata().map_err(|e| format!("The file could not be read: {e}"))?.len();
+    if size > MAX_LIBRARY_BYTES {
+        return Err("This file is too large to be a RustTube library.".into());
+    }
+    let mut text = String::new();
+    // Bounded as well: the file can grow after its size was asked for.
+    let read = file.take(MAX_LIBRARY_BYTES).read_to_string(&mut text);
+    // Every field of a snapshot is optional, so any json object would pass
+    // for an empty library. A real one always says which format it is.
+    match serde_json::from_str::<SyncPayload>(&text) {
+        Ok(payload) if read.is_ok() && payload.version > 0 => Ok(payload),
+        _ => Err("This file is not a RustTube library.".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2281,5 +2367,269 @@ mod tests {
         for local in ["cachedvideo", "a stamp that stays here", "feed_cooldown_until", "123456789"] {
             assert!(!written.contains(local), "{local}");
         }
+    }
+
+    /// A made-up, well-formed channel id with its title, as a Takeout file
+    /// lists it.
+    fn takeout_channel(n: usize) -> (String, String) {
+        (format!("UC{n:022}"), format!("Channel {n}"))
+    }
+
+    /// Every column of every subscription row, tombstones included.
+    fn subscription_rows(conn: &Connection) -> Vec<(String, String, String, i64, i64, i64)> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT channel_id, channel_name, channel_avatar, subscribed_at, updated_at, deleted
+                 FROM subscriptions ORDER BY channel_id",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
+            })
+            .unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    /// A file in the temporary folder that no other test uses.
+    fn temp_file(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("rusttube-db-test-{}-{name}", std::process::id()))
+    }
+
+    /// Covers AE2: 250 channels in the file, 30 of them already followed.
+    #[test]
+    fn a_takeout_import_adds_what_is_new_and_leaves_the_rest_alone() {
+        let mut conn = memory_db();
+        let channels: Vec<_> = (0..250).map(takeout_channel).collect();
+        for (n, (id, _)) in channels.iter().enumerate().take(30) {
+            set_subscription(&conn, id, &format!("Name Here {n}"), &format!("https://yt3.ggpht.com/a{n}"), true)
+                .unwrap();
+            // Followed long ago, each at its own moment.
+            conn.execute(
+                "UPDATE subscriptions SET subscribed_at = ?2, updated_at = ?3 WHERE channel_id = ?1",
+                params![id, 1_000 + n as i64, 2_000 + n as i64],
+            )
+            .unwrap();
+        }
+        let before = subscription_rows(&conn);
+        assert_eq!(before.len(), 30);
+        assert_eq!(before[7].1, "Name Here 7");
+        assert_eq!(before[7].2, "https://yt3.ggpht.com/a7");
+        assert_eq!((before[7].3, before[7].4), (1_007, 2_007));
+
+        let report = import_subscriptions(&mut conn, &channels).unwrap();
+        assert_eq!(report, SubscriptionImport { added: 220, already: 30 });
+        assert_eq!(report.summary(), "220 added, 30 already subscribed");
+
+        // The 30 kept their name, avatar and both stamps.
+        let after = subscription_rows(&conn);
+        assert_eq!(after.len(), 250);
+        assert_eq!(after[..30], before[..]);
+        // A new one is live under the title of the file, stamped now.
+        let added = &after[249];
+        assert_eq!((added.0.as_str(), added.1.as_str(), added.2.as_str()), ("UC0000000000000000000249", "Channel 249", ""));
+        assert!(added.3 > 2_100 && added.3 == added.4 && added.5 == 0, "{added:?}");
+        assert_eq!(list_subscriptions(&conn).len(), 250);
+
+        // The same file again changes nothing at all.
+        let again = import_subscriptions(&mut conn, &channels).unwrap();
+        assert_eq!(again, SubscriptionImport { added: 0, already: 250 });
+        assert_eq!(again.summary(), "0 added, 250 already subscribed");
+        assert_eq!(subscription_rows(&conn), after);
+    }
+
+    #[test]
+    fn a_takeout_import_brings_back_an_unsubscribed_channel_for_good() {
+        let mut conn = memory_db();
+        let (id, title) = takeout_channel(1);
+        set_subscription(&conn, &id, "Old Name", "https://yt3.ggpht.com/kept", true).unwrap();
+        set_subscription(&conn, &id, "", "", false).unwrap();
+        // The unsubscribe is stamped later than this device's clock reads now,
+        // as one that arrived from a device with a fast clock is.
+        let tombstone_at = now_ms() + 60_000;
+        conn.execute("UPDATE subscriptions SET updated_at = ?1", params![tombstone_at]).unwrap();
+        assert!(!is_subscribed(&conn, &id));
+        // What the other device still holds, and sends at the next sync.
+        let other_device = export_payload(&conn, "dev-b");
+        assert!(other_device.subscriptions[0].deleted);
+
+        let before = now_ms();
+        let report = import_subscriptions(&mut conn, &[(id.clone(), title)]).unwrap();
+        assert_eq!(report, SubscriptionImport { added: 1, already: 0 });
+        let rows = subscription_rows(&conn);
+        let (_, name, avatar, subscribed_at, updated_at, deleted) = rows[0].clone();
+        assert_eq!((name.as_str(), avatar.as_str(), deleted), ("Channel 1", "https://yt3.ggpht.com/kept", 0));
+        assert!(subscribed_at >= before, "{subscribed_at}");
+        assert!(updated_at > tombstone_at, "{updated_at} is not after {tombstone_at}");
+
+        merge_payload(&mut conn, &other_device).unwrap();
+        assert!(is_subscribed(&conn, &id), "the old unsubscribe must not win the next sync");
+    }
+
+    #[test]
+    fn a_failed_takeout_import_adds_nothing() {
+        let mut conn = memory_db();
+        let channels: Vec<_> = (0..3).map(takeout_channel).collect();
+        // The second insert fails, after the first has run.
+        conn.execute_batch(
+            "CREATE TRIGGER refuse_one BEFORE INSERT ON subscriptions
+             WHEN NEW.channel_id = 'UC0000000000000000000001'
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+        assert!(import_subscriptions(&mut conn, &channels).is_err());
+        assert!(subscription_rows(&conn).is_empty());
+    }
+
+    #[test]
+    fn a_library_file_carries_the_whole_library_to_an_empty_install() {
+        let a = memory_db();
+        set_subscription(&a, "UC0000000000000000000001", "Followed", "https://yt3.ggpht.com/f", true).unwrap();
+        set_subscription(&a, "UC0000000000000000000002", "Dropped", "", true).unwrap();
+        set_subscription(&a, "UC0000000000000000000002", "", "", false).unwrap();
+        record_watch(
+            &a,
+            &WatchUpdate {
+                video_id: "watchedvid1",
+                title: "Watched",
+                channel_id: "UC0000000000000000000001",
+                channel_name: "Followed",
+                duration: 600,
+                position: 240,
+                seconds: 240,
+                new_view: true,
+            },
+        )
+        .unwrap();
+        set_saved(&a, "savedvideo1", "Saved", "UC0000000000000000000001", "Followed", 300, true).unwrap();
+        let list = create_playlist(&a, "Cooking").unwrap();
+        add_to_playlist(&a, &list, "listvideo01", "Listed", "UC0000000000000000000001", "Followed", 120).unwrap();
+
+        let path = temp_file("library.json");
+        std::fs::write(&path, library_snapshot(&a, "dev-a").unwrap()).unwrap();
+        let read = read_library(&path);
+        std::fs::remove_file(&path).unwrap();
+
+        let mut b = memory_db();
+        merge_payload(&mut b, &read.unwrap()).unwrap();
+
+        let subs = list_subscriptions(&b);
+        assert_eq!(subs.len(), 1);
+        assert_eq!(
+            (subs[0].channel_id.as_str(), subs[0].channel_name.as_str(), subs[0].channel_avatar.as_str()),
+            ("UC0000000000000000000001", "Followed", "https://yt3.ggpht.com/f")
+        );
+        let history = list_history(&b, 10);
+        assert_eq!(history.len(), 1);
+        assert_eq!((history[0].video_id.as_str(), history[0].title.as_str(), history[0].position), ("watchedvid1", "Watched", 240));
+        assert_eq!(stats_overview(&b).total_seconds, 240);
+        let saved = list_saved(&b, 10);
+        assert_eq!(saved.len(), 1);
+        assert_eq!((saved[0].video_id.as_str(), saved[0].title.as_str()), ("savedvideo1", "Saved"));
+        let playlists = list_playlists(&b);
+        assert_eq!(playlists.len(), 1);
+        assert_eq!((playlists[0].name.as_str(), playlists[0].item_count), ("Cooking", 1));
+        assert_eq!(list_playlist_items(&b, &list)[0].video_id, "listvideo01");
+    }
+
+    /// A backup is a snapshot, so what it holds is merged like a sync: a
+    /// deletion made after it was written is newer and stays.
+    #[test]
+    fn a_library_import_does_not_bring_back_what_was_deleted_since() {
+        let mut conn = memory_db();
+        set_subscription(&conn, "UC0000000000000000000001", "Kept", "", true).unwrap();
+        set_subscription(&conn, "UC0000000000000000000002", "Dropped Later", "", true).unwrap();
+        let path = temp_file("backup.json");
+        std::fs::write(&path, library_snapshot(&conn, "dev-a").unwrap()).unwrap();
+        set_subscription(&conn, "UC0000000000000000000002", "", "", false).unwrap();
+
+        let read = read_library(&path);
+        std::fs::remove_file(&path).unwrap();
+        merge_payload(&mut conn, &read.unwrap()).unwrap();
+        let subs = list_subscriptions(&conn);
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].channel_name, "Kept");
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_library_is_refused_in_one_line() {
+        let path = temp_file("not-a-library");
+        let read = |content: &str| {
+            std::fs::write(&path, content).unwrap();
+            read_library(&path).err()
+        };
+        let refusal = Some("This file is not a RustTube library.".to_string());
+        assert_eq!(read("Channel Id,Channel Url,Channel Title\n"), refusal);
+        assert_eq!(read(""), refusal);
+        assert_eq!(read("[1, 2, 3]"), refusal);
+        // Some other program's json, which has none of a library's fields.
+        assert_eq!(read(r#"{"subscriptions": "none", "app": "other"}"#), refusal);
+        assert_eq!(read(r#"{"app": "other", "items": []}"#), refusal);
+
+        // A library from a newer RustTube is read, and refused by the merge.
+        std::fs::write(&path, r#"{"version": 3, "subscriptions": []}"#).unwrap();
+        let newer = read_library(&path).unwrap();
+        assert!(merge_payload(&mut memory_db(), &newer).is_err());
+
+        // Larger than any library: refused by its size, before it is read.
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(256 * 1024 * 1024 + 1).unwrap();
+        drop(file);
+        let too_large = read_library(&path).err();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(too_large, Some("This file is too large to be a RustTube library.".to_string()));
+
+        let missing = read_library(&path).err().unwrap();
+        assert!(missing.starts_with("The file could not be opened"), "{missing}");
+    }
+
+    /// The library file is the sync snapshot, so the same twelve preferences
+    /// travel in it and nothing else from the settings table does. A key
+    /// added to the list would start leaving the device in both.
+    #[test]
+    fn a_library_file_holds_only_the_synced_preferences() {
+        let synced = [
+            "region",
+            "playback",
+            "wide_player",
+            "playback_speed",
+            "quality",
+            "previews",
+            "sidebar_visible",
+            "sidebar_hover",
+            "watch_zoom",
+            "anim_speed",
+            "history_enabled",
+            "autoplay_next",
+        ];
+        assert_eq!(SYNCED_SETTINGS, synced);
+
+        let conn = memory_db();
+        for key in synced {
+            set_setting(&conn, key, "1").unwrap();
+        }
+        let local = [
+            ("ai_key", "local-ai-secret"),
+            ("sync_webdav_pass", "local-webdav-secret"),
+            ("sync_webdav_user", "local-webdav-user"),
+            ("sync_folder", "local-sync-folder"),
+            ("mpv_path", "local-mpv-path"),
+            ("queue_json", "local-queue"),
+            ("feed_cooldown_until", "987654321"),
+        ];
+        for (key, value) in local {
+            set_setting(&conn, key, value).unwrap();
+        }
+
+        let written = library_snapshot(&conn, "generated-by-this").unwrap();
+        let library: serde_json::Value = serde_json::from_str(&written).unwrap();
+        let keys: Vec<&str> =
+            library["settings"].as_array().unwrap().iter().map(|setting| setting["key"].as_str().unwrap()).collect();
+        assert_eq!(keys, synced);
+        for (key, value) in local {
+            assert!(!written.contains(key), "{key}");
+            assert!(!written.contains(value), "{value}");
+        }
+        assert_eq!(library["version"], 2);
     }
 }

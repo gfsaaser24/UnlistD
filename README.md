@@ -322,6 +322,27 @@ there is nothing to retype or install, and it never stores your MEGA password.
   the union of both. Unknown newer snapshot versions are refused, not
   overwritten.
 
+### Import and export
+
+Settings → Library has three buttons. Each opens a file dialog and acts at once.
+
+**Import from Google Takeout** follows the channels you are subscribed to on
+YouTube. At [takeout.google.com](https://takeout.google.com) select **YouTube
+and YouTube Music** with subscriptions included, and export as **zip**. Give
+RustTube the zip as it arrived, or the `subscriptions.csv` inside it; the
+export can be in any language. The zip is read in memory and nothing is
+unpacked to disk. Channels you already follow are left as they are, a channel
+you had unsubscribed from is followed again, and the result reads like
+"220 added, 30 already subscribed". The same button is on the Subscriptions
+page while it is empty. Watch history and playlists from Takeout are not
+imported.
+
+**Export library** writes your subscriptions, history, watch time, saved
+videos, playlists, recent searches and synced preferences to one JSON file,
+the same snapshot cloud sync uses. **Import library** reads such a file and merges it by the
+rules above. It adds to what is already here instead of replacing it, and it
+cannot bring back something you deleted after the backup was made.
+
 ### Credentials
 
 The WebDAV password is stored locally in the app database, never in the synced

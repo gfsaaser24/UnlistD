@@ -42,6 +42,9 @@ self_update = { version = "1.3", default-features = false, features = [
     "compression-zip-deflate",
     "checksums",
 ] }
+# The native open and save dialogs of the Library card. Without the default
+# features, which only add Linux backends.
+rfd = { version = "0.17.2", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 # Windows 11 rounds an undecorated window only when asked to through DWM.

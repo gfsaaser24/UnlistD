@@ -15,3 +15,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1_smol = "1"
 tokio = { version = "1", features = ["rt", "time", "macros"] }
+# Reads a Google Takeout archive in memory. The same version the app's updater
+# already brings in.
+zip = { version = "9", default-features = false, features = ["deflate"] }

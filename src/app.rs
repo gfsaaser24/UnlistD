@@ -20,7 +20,7 @@ use rusttube_youtube::{
     PlaylistPage, RemotePlaylist, SearchPage, SearchResults, VideoCard, VideoDetail, Watch, YouTube,
 };
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -126,6 +126,9 @@ enum Msg {
     /// The avatar backfill ended. True when YouTube turned it away.
     AvatarsDone(bool),
     Sync(Result<SyncReport, String>),
+    /// An action of the Library card ended. `None` when its file dialog was
+    /// closed without a file; otherwise the line to show, or why it failed.
+    Library(LibraryJob, Option<Result<String, String>>),
     UpdateCheck(Result<Option<Release>, String>),
     UpdateInstalled(Release, Result<(), String>),
     UpdateDownloaded(Release, Result<PathBuf, String>),
@@ -227,6 +230,17 @@ enum FeedRefresh {
     Missing,
     /// Every one: the refresh button.
     All,
+}
+
+/// What a button of the Library card does.
+#[derive(Clone, Copy)]
+enum LibraryJob {
+    /// Follow the channels of a Google Takeout export.
+    Takeout,
+    /// Write the library to a file.
+    Export,
+    /// Merge a library file into this install.
+    Import,
 }
 
 /// How quickly the top bar slides in and out. It is chrome rather than a page,
@@ -830,6 +844,10 @@ pub struct App {
     settings: SettingsDraft,
     sync_status: SyncStatus,
     sync_busy: bool,
+    /// A Library card action is running, its file dialog included.
+    library_busy: bool,
+    /// What the last Library card action did, or why it failed.
+    library_note: Option<Result<String, String>>,
     /// Last background sync attempt, so auto-sync does not hammer the cloud
     /// client every frame.
     last_auto_sync: Instant,
@@ -1063,6 +1081,8 @@ impl App {
             settings: SettingsDraft::default(),
             sync_status: SyncStatus::default(),
             sync_busy: false,
+            library_busy: false,
+            library_note: None,
             last_auto_sync: Instant::now(),
             update: UpdateState::Idle,
             wide_player: false,
@@ -1484,6 +1504,25 @@ impl App {
             // Let the first screen settle: the check is never urgent.
             tokio::time::sleep(Duration::from_secs(3)).await;
             Msg::UpdateCheck(update::check().await)
+        });
+    }
+
+    /// Runs one action of the Library card in the background. A native file
+    /// dialog blocks the thread that opens it until it is answered, so it gets
+    /// a thread of its own and the window keeps drawing the player.
+    fn start_library_job(&mut self, job: LibraryJob) {
+        if self.library_busy {
+            return;
+        }
+        self.library_busy = true;
+        let conn = Arc::clone(&self.db);
+        let device = self.device.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let outcome = run_library_job(job, &conn, &device);
+            let _ = tx.send(Msg::Library(job, outcome));
+            ctx.request_repaint();
         });
     }
 
@@ -2282,6 +2321,22 @@ impl App {
         }) {
             self.sync_status = status;
         }
+    }
+
+    /// Drops what is held in memory of the library after a merge changed the
+    /// database underneath: a finished sync, or an imported library file.
+    fn reload_library(&mut self) {
+        self.refresh_subs();
+        self.history = Load::Idle;
+        self.stats = Load::Idle;
+        self.read_feed();
+        self.refresh_feed(FeedRefresh::Missing);
+        self.backfill_avatars();
+        self.saved = Load::Idle;
+        self.playlists = Load::Idle;
+        self.playlist_items = Load::Idle;
+        self.reload_synced_settings();
+        self.ensure_loaded();
     }
 
     fn refresh_subs(&mut self) {
@@ -3308,22 +3363,31 @@ impl App {
             Msg::Sync(result) => {
                 self.sync_busy = false;
                 match result {
-                    Ok(_) => {
-                        self.refresh_subs();
-                        self.history = Load::Idle;
-                        self.stats = Load::Idle;
-                        self.read_feed();
-                        self.refresh_feed(FeedRefresh::Missing);
-                        self.backfill_avatars();
-                        self.saved = Load::Idle;
-                        self.playlists = Load::Idle;
-                        self.playlist_items = Load::Idle;
-                        self.reload_synced_settings();
-                        self.ensure_loaded();
-                    }
+                    Ok(_) => self.reload_library(),
                     Err(err) => self.toast(err),
                 }
                 self.refresh_sync_status();
+            }
+            Msg::Library(job, outcome) => {
+                self.library_busy = false;
+                // A dialog closed without a file leaves everything as it was.
+                if let Some(outcome) = outcome {
+                    if outcome.is_ok() {
+                        match job {
+                            LibraryJob::Takeout => {
+                                self.refresh_subs();
+                                self.read_feed();
+                                self.refresh_feed(FeedRefresh::Missing);
+                                self.backfill_avatars();
+                            }
+                            LibraryJob::Import => self.reload_library(),
+                            LibraryJob::Export => {}
+                        }
+                    }
+                    let (Ok(line) | Err(line)) = &outcome;
+                    self.toast(line.clone());
+                    self.library_note = Some(outcome);
+                }
             }
             Msg::UpdateCheck(result) => {
                 self.update = match result {
@@ -4850,6 +4914,12 @@ impl App {
                 "No subscriptions yet",
                 "Open a video and press Subscribe. Your channels sync across devices.",
             );
+            ui.add_space(12.0);
+            ui.add_enabled_ui(!self.library_busy, |ui| {
+                if t::quiet_button(ui, "Import from Google Takeout…").clicked() {
+                    self.start_library_job(LibraryJob::Takeout);
+                }
+            });
             return;
         }
 
@@ -7936,6 +8006,51 @@ impl App {
 
                 ui.add_space(14.0);
 
+                // Library. Its buttons act at once: nothing here waits for
+                // "Save settings".
+                t::card_frame().show(ui, |ui| {
+                    ui.label(RichText::new("Library").size(14.5).strong());
+                    ui.label(
+                        RichText::new(
+                            "Bring your subscriptions over from YouTube: export “YouTube and YouTube Music” at takeout.google.com, then choose the zip or its subscriptions.csv. A library file holds your subscriptions, history, saved videos and playlists, to keep as a backup or move to another install.",
+                        )
+                        .size(11.8)
+                        .color(t::dim_2()),
+                    );
+                    ui.add_space(10.0);
+                    ui.add_enabled_ui(!self.library_busy, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for (label, job) in [
+                                ("Import from Google Takeout…", LibraryJob::Takeout),
+                                ("Export library…", LibraryJob::Export),
+                                ("Import library…", LibraryJob::Import),
+                            ] {
+                                if t::quiet_button(ui, label).clicked() {
+                                    self.start_library_job(job);
+                                }
+                            }
+                        });
+                    });
+                    if let Some(note) = &self.library_note {
+                        let (line, color) = match note {
+                            Ok(line) => (line, t::text()),
+                            Err(line) => (line, t::DANGER),
+                        };
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(line).size(11.5).color(color));
+                    }
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(
+                            "Importing a library merges it with what is already here, and cannot bring back something deleted after the backup was made.",
+                        )
+                        .size(11.0)
+                        .color(t::dim_2()),
+                    );
+                });
+
+                ui.add_space(14.0);
+
                 // Local data
                 t::card_frame().show(ui, |ui| {
                     ui.label(RichText::new("Local data").size(14.5).strong());
@@ -9032,6 +9147,66 @@ fn may_refresh(running: bool, cooldown_until: i64, now: i64) -> bool {
 }
 
 /// What a finished feed refresh has to say, if anything.
+/// One action of the Library card from its file dialog to its result line, on
+/// the thread `start_library_job` gave it. `None` when the dialog was closed
+/// without a file.
+fn run_library_job(
+    job: LibraryJob,
+    conn: &Mutex<Connection>,
+    device: &str,
+) -> Option<Result<String, String>> {
+    let dialog = rfd::FileDialog::new();
+    Some(match job {
+        LibraryJob::Takeout => {
+            let path = dialog
+                .set_title("Import from Google Takeout")
+                .add_filter("Google Takeout", &["zip", "csv"])
+                .pick_file()?;
+            import_takeout(&path, conn)
+        }
+        LibraryJob::Export => {
+            let path = dialog
+                .set_title("Export library")
+                .add_filter("RustTube library", &["json"])
+                .set_file_name("rusttube-library.json")
+                .save_file()?;
+            export_library(&path, conn, device)
+        }
+        LibraryJob::Import => {
+            let path = dialog
+                .set_title("Import library")
+                .add_filter("RustTube library", &["json"])
+                .pick_file()?;
+            import_library(&path, conn)
+        }
+    })
+}
+
+/// Follows the channels of a Takeout archive or `subscriptions.csv`. The
+/// file is read before the database is locked, so the window never waits on
+/// the disk.
+fn import_takeout(path: &Path, conn: &Mutex<Connection>) -> Result<String, String> {
+    let channels = rusttube_youtube::takeout::read_subscriptions(path)?;
+    let mut conn = conn.lock().map_err(|_| "database lock poisoned".to_string())?;
+    Ok(db::import_subscriptions(&mut conn, &channels)?.summary())
+}
+
+fn export_library(path: &Path, conn: &Mutex<Connection>, device: &str) -> Result<String, String> {
+    let snapshot = {
+        let conn = conn.lock().map_err(|_| "database lock poisoned".to_string())?;
+        db::library_snapshot(&conn, device)?
+    };
+    std::fs::write(path, snapshot).map_err(|e| format!("The library could not be saved: {e}"))?;
+    Ok(format!("Library saved to {}", path.display()))
+}
+
+fn import_library(path: &Path, conn: &Mutex<Connection>) -> Result<String, String> {
+    let library = db::read_library(path)?;
+    let mut conn = conn.lock().map_err(|_| "database lock poisoned".to_string())?;
+    let report = db::merge_payload(&mut conn, &library)?;
+    Ok(format!("Library imported: {} changes", report.records_applied))
+}
+
 fn feed_note(asked: usize, failed: usize, blocked: bool) -> Option<String> {
     if blocked {
         Some("YouTube asked for a pause. The feed refreshes again in 30 minutes.".into())
@@ -9129,6 +9304,70 @@ fn watched_duration(card: i64, reported: f64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn memory_library() -> Mutex<Connection> {
+        let conn = Connection::open_in_memory().expect("open");
+        db::init(&conn).expect("init");
+        Mutex::new(conn)
+    }
+
+    /// A file in the temporary folder that no other test uses.
+    fn temp_file(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("rusttube-app-test-{}-{name}", std::process::id()))
+    }
+
+    fn subscription_names(conn: &Mutex<Connection>) -> Vec<String> {
+        db::list_subscriptions(&conn.lock().unwrap()).into_iter().map(|sub| sub.channel_name).collect()
+    }
+
+    #[test]
+    fn a_takeout_file_ends_as_subscriptions_and_one_result_line() {
+        let conn = memory_library();
+        db::set_subscription(&conn.lock().unwrap(), "UC0000000000000000000001", "Already Here", "", true)
+            .unwrap();
+        let path = temp_file("subscriptions.csv");
+        std::fs::write(
+            &path,
+            "Channel Id,Channel Url,Channel Title\n\
+             UC0000000000000000000001,http://www.youtube.com/channel/UC0000000000000000000001,Already Here\n\
+             UC0000000000000000000002,http://www.youtube.com/channel/UC0000000000000000000002,New One\n\
+             UC0000000000000000000003,https://www.youtube.com/channel/UC0000000000000000000003,\"New, Two\"\n",
+        )
+        .unwrap();
+        let line = import_takeout(&path, &conn);
+        assert_eq!(line, Ok("2 added, 1 already subscribed".to_string()));
+        assert_eq!(subscription_names(&conn), ["Already Here", "New One", "New, Two"]);
+
+        // A file that is something else gives its one line and changes nothing.
+        std::fs::write(&path, "not a list of channels").unwrap();
+        let refused = import_takeout(&path, &conn);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(refused, Err("This file has no subscriptions in it.".to_string()));
+        assert_eq!(subscription_names(&conn).len(), 3);
+    }
+
+    #[test]
+    fn a_library_goes_out_to_a_file_and_into_another_install() {
+        let a = memory_library();
+        db::set_subscription(&a.lock().unwrap(), "UC0000000000000000000001", "Followed", "", true).unwrap();
+        db::set_saved(&a.lock().unwrap(), "savedvideo1", "Saved", "UC0000000000000000000001", "Followed", 300, true)
+            .unwrap();
+        let path = temp_file("library.json");
+        assert_eq!(export_library(&path, &a, "dev-a"), Ok(format!("Library saved to {}", path.display())));
+
+        let b = memory_library();
+        // One subscription and one saved video are new to it.
+        assert_eq!(import_library(&path, &b), Ok("Library imported: 2 changes".to_string()));
+        assert_eq!(subscription_names(&b), ["Followed"]);
+        assert!(db::is_saved(&b.lock().unwrap(), "savedvideo1"));
+        // The same file again has nothing newer than what is here now.
+        assert_eq!(import_library(&path, &b), Ok("Library imported: 0 changes".to_string()));
+
+        std::fs::write(&path, "{}").unwrap();
+        let refused = import_library(&path, &b);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(refused, Err("This file is not a RustTube library.".to_string()));
+    }
 
     #[test]
     fn previews_start_at_ten_percent_clamped_between_five_and_thirty_seconds() {

@@ -27,6 +27,7 @@ pub mod parse;
 mod playlist;
 mod search;
 mod session;
+pub mod takeout;
 pub mod text;
 mod watch;
 
