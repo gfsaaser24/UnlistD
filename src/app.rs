@@ -16,8 +16,8 @@ use eframe::egui::{
 use futures::StreamExt;
 use rusqlite::Connection;
 use rusttube_youtube::{
-    ChannelCard, ChannelPage, ChannelSummary, Chapter, Page, PlaylistPage, RemotePlaylist, SearchPage,
-    SearchResults, VideoCard, VideoDetail, Watch, YouTube,
+    ChannelCard, ChannelFeed, ChannelPage, ChannelSummary, Chapter, FeedError, FeedSource, Page,
+    PlaylistPage, RemotePlaylist, SearchPage, SearchResults, VideoCard, VideoDetail, Watch, YouTube,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -114,12 +114,17 @@ enum Msg {
     Recommendations(Vec<String>),
     AiTest(Result<String, String>),
     Stream(String, u32, Result<Resolved, String>),
-    Feed(Result<Vec<VideoCard>, String>),
+    /// What some of the channels of a feed refresh answered.
+    FeedBatch(Vec<(String, Result<ChannelFeed, String>)>),
+    /// The feed refresh ended. True when YouTube turned it away.
+    FeedDone(bool),
     Channel(String, Result<ChannelPage, String>),
     ChannelMore(String, Page<VideoCard>),
     Detail(String, u64, Result<Box<Watch>, String>),
     Description(String, u64, Result<Box<VideoDetail>, String>),
     SubAvatar(String, Option<String>),
+    /// The avatar backfill ended. True when YouTube turned it away.
+    AvatarsDone(bool),
     Sync(Result<SyncReport, String>),
     UpdateCheck(Result<Option<Release>, String>),
     UpdateInstalled(Release, Result<(), String>),
@@ -198,6 +203,32 @@ const SIDEBAR_DURATION: f32 = 0.26;
 const CHANNEL_PREFETCH_DISTANCE: f32 = 900.0;
 /// Duration of the thumbnail-to-player expand.
 const REVEAL_DURATION: f32 = 0.32;
+/// How many videos the Subscriptions page shows.
+const FEED_LIMIT: i64 = 200;
+/// How many channels of a feed refresh answer before the page is drawn again.
+const FEED_BATCH: usize = 20;
+/// How many channels have their RSS feeds asked for at once. Each is two
+/// requests, so eight are in flight.
+const FEED_RSS_CHANNELS: usize = 4;
+/// How many Videos tabs are asked for at once, by the feed refresh and by the
+/// avatar backfill each. One is thirty times the size of a feed.
+const FEED_TAB_CHANNELS: usize = 3;
+/// How long nothing is refreshed after YouTube turned a refresh away.
+const FEED_COOLDOWN_MS: i64 = 30 * 60_000;
+/// The setting that holds when that pause ends. It stays on this device.
+const FEED_COOLDOWN_KEY: &str = "feed_cooldown_until";
+
+/// Which channels a feed refresh asks.
+#[derive(Clone, Copy, PartialEq)]
+enum FeedRefresh {
+    /// Those not asked in the last half hour: opening the page.
+    Stale,
+    /// Those never asked: a new subscription, or ones that arrived by sync.
+    Missing,
+    /// Every one: the refresh button.
+    All,
+}
+
 /// How quickly the top bar slides in and out. It is chrome rather than a page,
 /// so it moves faster than the sidebar slide.
 const CHROME_DURATION: f32 = 0.16;
@@ -718,9 +749,11 @@ pub struct App {
     hover_card: Option<(String, Instant)>,
     hover_now: Option<(String, bool, f64)>,
     preview_id: Option<String>,
-    /// Channels we already asked the API for a missing subscription avatar,
-    /// so a failing request never retries every frame.
+    /// Channels the avatar backfill already asked about, so one that has no
+    /// avatar to give is asked once per launch.
     avatar_requests: HashSet<String>,
+    /// The avatar backfill is running. Only one runs at a time.
+    avatar_backfill: bool,
     /// Hover prefetch runs at most once per video. Failed attempts are retried
     /// only when the user clicks, never every frame.
     prefetched: HashSet<(String, u32)>,
@@ -731,7 +764,19 @@ pub struct App {
     route: Route,
     stack: Vec<Route>,
     forward_stack: Vec<Route>,
+    /// The newest cached videos of the subscribed channels. Idle until the
+    /// cache is first read; never loading or failed, because it is not fetched.
     feed: Load<Vec<VideoCard>>,
+    /// A feed refresh is running. Only one runs at a time.
+    feed_refreshing: bool,
+    /// A subscription changed while a refresh was running, so the channels
+    /// without a cache are asked when it ends.
+    feed_again: bool,
+    /// How many channels the running refresh asks, and how many failed so far.
+    feed_asked: usize,
+    feed_failed: usize,
+    /// What the last refresh left to say, shown above the feed.
+    feed_note: Option<String>,
     search: Load<SearchResults>,
     search_query: String,
     /// The token that loads more videos for this search; `None` at the end.
@@ -978,6 +1023,7 @@ impl App {
             hover_now: None,
             preview_id: None,
             avatar_requests: HashSet::new(),
+            avatar_backfill: false,
             prefetched: HashSet::new(),
             prefetch_top: None,
             load_probe: None,
@@ -985,6 +1031,11 @@ impl App {
             stack: Vec::new(),
             forward_stack: Vec::new(),
             feed: Load::Idle,
+            feed_refreshing: false,
+            feed_again: false,
+            feed_asked: 0,
+            feed_failed: 0,
+            feed_note: None,
             search: Load::Idle,
             search_query: String::new(),
             search_next: None,
@@ -1109,6 +1160,8 @@ impl App {
         app.adopt_cloud_if_unconfigured();
         app.maybe_sync_on_launch();
         app.ensure_loaded();
+        // After the first page, so that a feed refresh it started goes first.
+        app.backfill_avatars();
         app.check_updates_on_launch();
         if let Ok(query) = std::env::var("RUSTTUBE_SHOT_QUERY") {
             if !query.trim().is_empty() {
@@ -1638,8 +1691,9 @@ impl App {
             }
             Route::Subscriptions => {
                 if self.feed.is_idle() {
-                    self.load_feed();
+                    self.read_feed();
                 }
+                self.refresh_feed(FeedRefresh::Stale);
                 if self.continue_watching.is_idle() {
                     self.continue_watching = loaded(Ok(self
                         .with_db(|conn| db::continue_watching(conn, 12))
@@ -1749,35 +1803,137 @@ impl App {
         });
     }
 
-    fn load_feed(&mut self) {
-        let ids: Vec<String> = self.subs.iter().map(|s| s.channel_id.clone()).collect();
-        self.feed = Load::Loading;
-        if ids.is_empty() {
-            self.feed = Load::Ready(Vec::new());
+    /// Shows the cached feed. Nothing is asked of YouTube.
+    fn read_feed(&mut self) {
+        let rows = self
+            .with_db(|conn| db::list_feed(conn, FEED_LIMIT))
+            .unwrap_or_default();
+        let avatars: HashMap<&str, &str> = self
+            .subs
+            .iter()
+            .map(|sub| (sub.channel_id.as_str(), sub.channel_avatar.as_str()))
+            .collect();
+        let cards = rows
+            .into_iter()
+            .map(|row| {
+                let avatar = avatars.get(row.channel_id.as_str()).copied().unwrap_or_default();
+                feed_card(row, avatar)
+            })
+            .collect();
+        self.feed = Load::Ready(cards);
+    }
+
+    /// Asks YouTube for the feeds of the channels `which` names, in the
+    /// background. Does nothing while a refresh is running or while YouTube
+    /// asked for a pause, and makes no request when no channel is due.
+    fn refresh_feed(&mut self, which: FeedRefresh) {
+        let now = db::now_ms();
+        if !may_refresh(self.feed_refreshing, self.feed_cooldown_until(), now) {
+            if self.feed_refreshing {
+                self.feed_again |= which == FeedRefresh::Missing;
+            } else if which == FeedRefresh::All {
+                self.toast("YouTube asked for a pause. Try again later.");
+            }
             return;
         }
-        let youtube = self.youtube.clone();
-        self.spawn(async move {
-            let mut newest = ids;
-            newest.truncate(12);
-            let results = futures::stream::iter(newest.into_iter().map(|id| {
-                let youtube = youtube.clone();
-                async move { youtube.channel(&id).await.map(|page| page.channel.videos).unwrap_or_default() }
-            }))
-            .buffer_unordered(4)
-            .collect::<Vec<Vec<VideoCard>>>()
-            .await;
+        let channels = self
+            .with_db(|conn| {
+                let _ = db::prune_feed(conn);
+                match which {
+                    FeedRefresh::Stale => db::stale_feed_channels(conn, now),
+                    FeedRefresh::Missing => db::unfetched_feed_channels(conn),
+                    FeedRefresh::All => db::list_subscriptions(conn)
+                        .into_iter()
+                        .map(|sub| sub.channel_id)
+                        .collect(),
+                }
+            })
+            .unwrap_or_default();
+        if channels.is_empty() {
+            return;
+        }
+        self.feed_refreshing = true;
+        self.feed_asked = channels.len();
+        self.feed_failed = 0;
+        self.feed_note = None;
 
-            let mut seen = std::collections::HashSet::new();
-            let mut feed: Vec<VideoCard> = results
-                .into_iter()
-                .flatten()
-                .filter(|card| seen.insert(card.id.clone()))
-                .collect();
-            feed.sort_by(|a, b| b.published_unix.cmp(&a.published_unix));
-            feed.truncate(60);
-            Msg::Feed(Ok(feed))
+        let youtube = self.youtube.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let send = |message: Msg| {
+                let _ = tx.send(message);
+                ctx.request_repaint();
+            };
+            let mut blocked = false;
+            let mut batch = Vec::new();
+            // The channels whose feeds failed. Their Videos tab is asked next.
+            let mut failed = Vec::new();
+
+            let mut feeds = futures::stream::iter(channels.into_iter().map(|id| {
+                let youtube = youtube.clone();
+                async move {
+                    let answer = youtube.channel_feed_rss(&id).await;
+                    (id, answer)
+                }
+            }))
+            .buffer_unordered(FEED_RSS_CHANNELS);
+            while let Some((id, answer)) = feeds.next().await {
+                match answer {
+                    Ok(feed) => batch.push((id, Ok(feed))),
+                    Err(FeedError::Failed(_)) => failed.push(id),
+                    Err(FeedError::Blocked) => {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if batch.len() >= FEED_BATCH {
+                    send(Msg::FeedBatch(std::mem::take(&mut batch)));
+                }
+            }
+
+            if !blocked {
+                let mut tabs = futures::stream::iter(failed.into_iter().map(|id| {
+                    let youtube = youtube.clone();
+                    async move {
+                        let answer = youtube.channel_feed_tab(&id).await;
+                        (id, answer)
+                    }
+                }))
+                .buffer_unordered(FEED_TAB_CHANNELS);
+                while let Some((id, answer)) = tabs.next().await {
+                    match answer {
+                        Ok(feed) => batch.push((id, Ok(feed))),
+                        Err(FeedError::Failed(error)) => batch.push((id, Err(error))),
+                        Err(FeedError::Blocked) => {
+                            blocked = true;
+                            break;
+                        }
+                    }
+                    if batch.len() >= FEED_BATCH {
+                        send(Msg::FeedBatch(std::mem::take(&mut batch)));
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                send(Msg::FeedBatch(batch));
+            }
+            send(Msg::FeedDone(blocked));
         });
+    }
+
+    /// When the pause YouTube asked for ends, in milliseconds; 0 for never.
+    fn feed_cooldown_until(&self) -> i64 {
+        self.with_db(|conn| db::get_setting(conn, FEED_COOLDOWN_KEY))
+            .flatten()
+            .and_then(|until| until.parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// YouTube turned a refresh away: nothing is refreshed for half an hour.
+    fn start_feed_cooldown(&mut self) {
+        let until = db::now_ms() + FEED_COOLDOWN_MS;
+        let _ = self.with_db(|conn| db::set_setting(conn, FEED_COOLDOWN_KEY, &until.to_string()));
     }
 
     /// The card of a row the database keeps (History, Saved, a local playlist),
@@ -2134,33 +2290,65 @@ impl App {
             .unwrap_or_default();
         // An avatar saved while an instance supplied the metadata can point at
         // that instance's image proxy. It counts as missing: it is not fetched
-        // from there, and the lookup below replaces it.
+        // from there, and the backfill replaces it.
         for sub in &mut self.subs {
             if !is_youtube_image(&sub.channel_avatar) {
                 sub.channel_avatar.clear();
             }
         }
+    }
 
-        // Subscriptions saved before avatars were stored have no image.
-        // Fetch each one once so the sidebar can show the real logo.
+    /// Fetches the avatar of each subscription that has none, three channel
+    /// pages at a time, so the sidebar can show the real logo.
+    ///
+    /// It waits for a running feed refresh, which learns the avatar of every
+    /// channel it had to read the Videos tab of, and asks only for what is
+    /// still missing after it. Opening a channel's page stores its avatar too.
+    fn backfill_avatars(&mut self) {
+        let waiting = self.avatar_backfill || self.feed_refreshing;
+        if !may_refresh(waiting, self.feed_cooldown_until(), db::now_ms()) {
+            return;
+        }
         let missing: Vec<String> = self
             .subs
             .iter()
-            .filter(|sub| sub.channel_avatar.is_empty())
+            .filter(|sub| sub.channel_avatar.is_empty() && !self.avatar_requests.contains(&sub.channel_id))
             .map(|sub| sub.channel_id.clone())
             .collect();
-        for id in missing {
-            if !self.avatar_requests.insert(id.clone()) {
-                continue;
-            }
-            let youtube = self.youtube.clone();
-            self.spawn(async move {
-                Msg::SubAvatar(
-                    id.clone(),
-                    youtube.channel(&id).await.map(|page| page.channel.avatar).ok(),
-                )
-            });
+        if missing.is_empty() {
+            return;
         }
+        self.avatar_backfill = true;
+
+        let youtube = self.youtube.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let send = |message: Msg| {
+                let _ = tx.send(message);
+                ctx.request_repaint();
+            };
+            let mut blocked = false;
+            let mut pages = futures::stream::iter(missing.into_iter().map(|id| {
+                let youtube = youtube.clone();
+                async move {
+                    let answer = youtube.channel_feed_tab(&id).await;
+                    (id, answer)
+                }
+            }))
+            .buffer_unordered(FEED_TAB_CHANNELS);
+            while let Some((id, answer)) = pages.next().await {
+                match answer {
+                    Ok(page) => send(Msg::SubAvatar(id, Some(page.avatar))),
+                    Err(FeedError::Failed(_)) => send(Msg::SubAvatar(id, None)),
+                    Err(FeedError::Blocked) => {
+                        blocked = true;
+                        break;
+                    }
+                }
+            }
+            send(Msg::AvatarsDone(blocked));
+        });
     }
 
     /// First launch on a machine that has exactly one cloud client signed in:
@@ -2701,7 +2889,9 @@ impl App {
                 .unwrap_or(false)
         });
         self.refresh_subs();
-        self.feed = Load::Idle;
+        self.read_feed();
+        self.refresh_feed(FeedRefresh::Missing);
+        self.backfill_avatars();
     }
 
     fn account_watch(&mut self) {
@@ -2952,7 +3142,39 @@ impl App {
                     }
                 }
             }
-            Msg::Feed(result) => self.feed = loaded(result),
+            Msg::FeedBatch(answers) => {
+                let mut avatars = false;
+                let now = db::now_ms();
+                for (id, answer) in &answers {
+                    self.feed_failed += usize::from(answer.is_err());
+                    let _ = self.with_db(|conn| store_channel_feed(conn, id, answer, now));
+                    // The Videos tab brought the channel's avatar along.
+                    let avatar = answer.as_ref().map(|feed| feed.avatar.as_str()).unwrap_or_default();
+                    let missing = self
+                        .subs
+                        .iter()
+                        .any(|sub| sub.channel_id == *id && sub.channel_avatar.is_empty());
+                    if missing && !avatar.is_empty() {
+                        let _ = self.with_db(|conn| db::set_subscription_avatar(conn, id, avatar));
+                        avatars = true;
+                    }
+                }
+                if avatars {
+                    self.refresh_subs();
+                }
+                self.read_feed();
+            }
+            Msg::FeedDone(blocked) => {
+                self.feed_refreshing = false;
+                self.feed_note = feed_note(self.feed_asked, self.feed_failed, blocked);
+                if blocked {
+                    self.start_feed_cooldown();
+                }
+                if std::mem::take(&mut self.feed_again) {
+                    self.refresh_feed(FeedRefresh::Missing);
+                }
+                self.backfill_avatars();
+            }
             Msg::ChannelMore(id, more) => {
                 self.channel_more_loading = false;
                 // A page that arrives after the user left must not leak into
@@ -3075,6 +3297,13 @@ impl App {
                     });
                     self.refresh_subs();
                 }
+                self.avatar_requests.insert(id);
+            }
+            Msg::AvatarsDone(blocked) => {
+                self.avatar_backfill = false;
+                if blocked {
+                    self.start_feed_cooldown();
+                }
             }
             Msg::Sync(result) => {
                 self.sync_busy = false;
@@ -3083,7 +3312,9 @@ impl App {
                         self.refresh_subs();
                         self.history = Load::Idle;
                         self.stats = Load::Idle;
-                        self.feed = Load::Idle;
+                        self.read_feed();
+                        self.refresh_feed(FeedRefresh::Missing);
+                        self.backfill_avatars();
                         self.saved = Load::Idle;
                         self.playlists = Load::Idle;
                         self.playlist_items = Load::Idle;
@@ -4622,20 +4853,28 @@ impl App {
             return;
         }
 
-        let failure = match &self.feed {
-            Load::Failed(err) => Some(err.clone()),
-            _ => None,
-        };
-        if let Some(err) = failure {
-            self.error_block(ui, &err, Which::Feed);
-            return;
+        let mut refresh = false;
+        ui.horizontal(|ui| {
+            if self.feed_refreshing {
+                ui.spinner();
+                ui.label(RichText::new("Refreshing…").size(11.5).color(t::dim_2()));
+            } else {
+                refresh = t::quiet_button(ui, "Refresh").clicked();
+                if let Some(note) = &self.feed_note {
+                    ui.label(RichText::new(note).size(11.5).color(t::dim_2()));
+                }
+            }
+        });
+        if refresh {
+            self.refresh_feed(FeedRefresh::All);
         }
-        let Some(cards) = self.feed.ready().cloned() else {
-            ui.spinner();
-            return;
-        };
+        ui.add_space(12.0);
+
+        let cards = self.feed.ready().cloned().unwrap_or_default();
         if cards.is_empty() {
-            ui.label(RichText::new("Nothing new right now.").color(t::dim()));
+            if !self.feed_refreshing {
+                ui.label(RichText::new("Nothing new right now.").color(t::dim()));
+            }
             return;
         }
         self.video_grid(ui, cards);
@@ -8443,10 +8682,6 @@ impl App {
                     self.search = Load::Idle;
                     self.load_search(self.search_query.clone());
                 }
-                Which::Feed => {
-                    self.feed = Load::Idle;
-                    self.load_feed();
-                }
                 Which::Channel => {
                     self.channel = Load::Idle;
                     self.ensure_loaded();
@@ -8488,7 +8723,6 @@ impl App {
 
 enum Which {
     Search,
-    Feed,
     Channel,
     Detail,
     History,
@@ -8791,6 +9025,85 @@ fn start_route(value: &str) -> Option<Route> {
     }
 }
 
+/// Whether a refresh may start: one runs at a time, and none starts before the
+/// pause YouTube asked for is over. Times are in milliseconds.
+fn may_refresh(running: bool, cooldown_until: i64, now: i64) -> bool {
+    !running && now >= cooldown_until
+}
+
+/// What a finished feed refresh has to say, if anything.
+fn feed_note(asked: usize, failed: usize, blocked: bool) -> Option<String> {
+    if blocked {
+        Some("YouTube asked for a pause. The feed refreshes again in 30 minutes.".into())
+    } else if failed == 0 {
+        None
+    } else if failed == asked {
+        Some("Could not refresh the feed".into())
+    } else if failed == 1 {
+        Some("Could not refresh 1 channel".into())
+    } else {
+        Some(format!("Could not refresh {failed} channels"))
+    }
+}
+
+/// Writes what one channel answered into the feed cache. A failure only
+/// stamps the channel: the videos cached for it earlier stay.
+fn store_channel_feed(
+    conn: &Connection,
+    channel_id: &str,
+    answer: &Result<ChannelFeed, String>,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let result = match answer {
+        Ok(feed) => {
+            let exact = feed.source == FeedSource::Rss;
+            let rows: Vec<db::FeedVideo> = feed.videos.iter().map(|card| feed_row(card, exact)).collect();
+            db::upsert_feed_videos(conn, &rows, now)?;
+            if rows.is_empty() { "empty" } else { "ok" }
+        }
+        Err(error) => error,
+    };
+    db::stamp_feed_channel(conn, channel_id, result, now)
+}
+
+/// A card as the feed cache keeps it. `exact` says whether its upload time
+/// came from a feed or was worked out from "3 weeks ago".
+fn feed_row(card: &VideoCard, exact: bool) -> db::FeedVideo {
+    db::FeedVideo {
+        video_id: card.id.clone(),
+        channel_id: card.channel_id.clone(),
+        title: card.title.clone(),
+        channel_name: card.channel_name.clone(),
+        published: card.published_unix,
+        published_exact: exact,
+        views: card.views,
+        duration: card.duration,
+        live: card.live,
+    }
+}
+
+/// The card of a cached feed video. Its age is written now, from the stored
+/// time, because the row may be days old.
+fn feed_card(video: db::FeedVideo, channel_avatar: &str) -> VideoCard {
+    VideoCard {
+        thumbnail: format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", video.video_id),
+        published: if video.published > 0 {
+            t::format_relative(video.published * 1000)
+        } else {
+            String::new()
+        },
+        id: video.video_id,
+        title: video.title,
+        channel_id: video.channel_id,
+        channel_name: video.channel_name,
+        channel_avatar: channel_avatar.to_string(),
+        duration: video.duration,
+        views: video.views,
+        published_unix: video.published,
+        live: video.live,
+    }
+}
+
 /// Whether an image address is on one of YouTube's own image hosts.
 fn is_youtube_image(url: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(url) else {
@@ -9029,6 +9342,172 @@ mod tests {
         assert_eq!(watched_duration(213, 212.6), 213);
         // Nothing known yet, or a live stream.
         assert_eq!(watched_duration(0, 0.0), 0);
+    }
+
+    const MINUTE: i64 = 60_000;
+    /// 2026-11-29, in milliseconds.
+    const NOW: i64 = 1_795_990_000_000;
+
+    fn feed_db() -> Connection {
+        let conn = Connection::open_in_memory().expect("open");
+        db::init(&conn).expect("init");
+        db::set_subscription(&conn, "UC1", "One", "", true).expect("subscribe");
+        conn
+    }
+
+    fn uploaded(id: &str, published_unix: i64) -> VideoCard {
+        VideoCard {
+            id: id.into(),
+            title: format!("Video {id}"),
+            channel_id: "UC1".into(),
+            channel_name: "One".into(),
+            channel_avatar: String::new(),
+            duration: 0,
+            views: 10,
+            published: String::new(),
+            published_unix,
+            thumbnail: String::new(),
+            live: false,
+        }
+    }
+
+    fn answered(source: FeedSource, videos: Vec<VideoCard>) -> Result<ChannelFeed, String> {
+        Ok(ChannelFeed { videos, source, avatar: String::new() })
+    }
+
+    fn stamp(conn: &Connection, channel: &str) -> String {
+        conn.query_row("SELECT result FROM feed_channels WHERE channel_id = ?1", [channel], |row| row.get(0))
+            .expect("a stamp")
+    }
+
+    /// The pace the plan sets: eight feed requests in flight, two per
+    /// channel, and three Videos tabs.
+    #[test]
+    fn a_refresh_is_paced_as_planned() {
+        assert_eq!(FEED_RSS_CHANNELS * 2, 8);
+        assert_eq!(FEED_TAB_CHANNELS, 3);
+        assert_eq!(FEED_LIMIT, 200);
+    }
+
+    #[test]
+    fn one_refresh_runs_at_a_time() {
+        assert!(may_refresh(false, 0, NOW));
+        assert!(!may_refresh(true, 0, NOW));
+    }
+
+    #[test]
+    fn nothing_is_refreshed_for_half_an_hour_after_youtube_turned_one_away() {
+        let until = NOW + FEED_COOLDOWN_MS;
+        assert!(!may_refresh(false, until, NOW));
+        assert!(!may_refresh(false, until, NOW + 29 * MINUTE));
+        assert!(may_refresh(false, until, NOW + 30 * MINUTE));
+        assert!(!may_refresh(true, until, NOW + 30 * MINUTE));
+    }
+
+    #[test]
+    fn a_refresh_says_how_many_channels_it_could_not_read() {
+        assert_eq!(feed_note(300, 0, false), None);
+        assert_eq!(feed_note(300, 1, false).as_deref(), Some("Could not refresh 1 channel"));
+        assert_eq!(feed_note(300, 7, false).as_deref(), Some("Could not refresh 7 channels"));
+        // Offline: no channel answered.
+        assert_eq!(feed_note(300, 300, false).as_deref(), Some("Could not refresh the feed"));
+        assert_eq!(feed_note(1, 1, false).as_deref(), Some("Could not refresh the feed"));
+        let paused = feed_note(300, 2, true).expect("a note");
+        assert!(paused.contains("pause") && paused.contains("30 minutes"), "{paused}");
+    }
+
+    #[test]
+    fn an_answered_channel_is_cached_and_not_asked_again_at_once() {
+        let conn = feed_db();
+        let feed = answered(FeedSource::Rss, vec![uploaded("v1", 1_795_000_000), uploaded("v2", 1_795_000_500)]);
+        store_channel_feed(&conn, "UC1", &feed, NOW).expect("stored");
+
+        let rows = db::list_feed(&conn, FEED_LIMIT);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].video_id, "v2");
+        assert!(rows.iter().all(|row| row.published_exact));
+        assert_eq!(stamp(&conn, "UC1"), "ok");
+        assert!(db::stale_feed_channels(&conn, NOW + 10 * MINUTE).is_empty());
+        assert_eq!(db::stale_feed_channels(&conn, NOW + 31 * MINUTE), ["UC1"]);
+    }
+
+    #[test]
+    fn a_channel_that_failed_keeps_its_videos_and_records_why() {
+        let conn = feed_db();
+        store_channel_feed(&conn, "UC1", &answered(FeedSource::Rss, vec![uploaded("v1", 1_795_000_000)]), NOW)
+            .expect("stored");
+        let failed = Err("YouTube answered HTTP 503".to_string());
+        store_channel_feed(&conn, "UC1", &failed, NOW + 40 * MINUTE).expect("stamped");
+
+        let rows = db::list_feed(&conn, FEED_LIMIT);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].video_id, "v1");
+        assert_eq!(stamp(&conn, "UC1"), "YouTube answered HTTP 503");
+        // It was asked, so it waits half an hour like the others.
+        assert!(db::stale_feed_channels(&conn, NOW + 50 * MINUTE).is_empty());
+    }
+
+    #[test]
+    fn a_channel_with_nothing_to_show_is_stamped_empty() {
+        let conn = feed_db();
+        store_channel_feed(&conn, "UC1", &answered(FeedSource::Rss, Vec::new()), NOW).expect("stamped");
+        assert_eq!(stamp(&conn, "UC1"), "empty");
+        assert!(db::list_feed(&conn, FEED_LIMIT).is_empty());
+        assert!(db::unfetched_feed_channels(&conn).is_empty());
+    }
+
+    #[test]
+    fn the_videos_tab_does_not_blur_a_time_the_feed_knew() {
+        let conn = feed_db();
+        store_channel_feed(&conn, "UC1", &answered(FeedSource::Rss, vec![uploaded("v1", 1_795_000_000)]), NOW)
+            .expect("stored");
+        // "1 week ago", and the length a feed does not carry.
+        let from_tab = VideoCard { duration: 213, views: 25, ..uploaded("v1", 1_794_950_000) };
+        let also_new = uploaded("v2", 1_794_900_000);
+        store_channel_feed(&conn, "UC1", &answered(FeedSource::VideosTab, vec![from_tab, also_new]), NOW)
+            .expect("stored");
+
+        let rows = db::list_feed(&conn, FEED_LIMIT);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].video_id, "v1");
+        assert_eq!(rows[0].published, 1_795_000_000);
+        assert!(rows[0].published_exact);
+        assert_eq!(rows[0].duration, 213);
+        assert_eq!(rows[0].views, 25);
+        assert_eq!(rows[1].published, 1_794_900_000);
+        assert!(!rows[1].published_exact);
+    }
+
+    #[test]
+    fn a_cached_video_becomes_the_card_the_grid_draws() {
+        let row = db::FeedVideo {
+            video_id: "dQw4w9WgXcQ".into(),
+            channel_id: "UC1".into(),
+            title: "Never Gonna Give You Up".into(),
+            channel_name: "One".into(),
+            published: chrono::Utc::now().timestamp() - 3 * 86_400 - 60,
+            published_exact: true,
+            views: 1_600_000_000,
+            duration: 213,
+            live: false,
+        };
+        let published = row.published;
+        let card = feed_card(row, "https://yt3.ggpht.com/a=s88");
+        assert_eq!(card.id, "dQw4w9WgXcQ");
+        assert_eq!(card.title, "Never Gonna Give You Up");
+        assert_eq!(card.channel_id, "UC1");
+        assert_eq!(card.channel_name, "One");
+        assert_eq!(card.channel_avatar, "https://yt3.ggpht.com/a=s88");
+        assert_eq!(card.thumbnail, "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg");
+        assert_eq!(card.duration, 213);
+        assert_eq!(card.views, 1_600_000_000);
+        assert_eq!(card.published_unix, published);
+        assert_eq!(card.published, "3d ago");
+        assert!(!card.live);
+
+        // A video whose upload time is unknown says nothing about its age.
+        let undated = feed_card(db::FeedVideo::default(), "");
+        assert_eq!(undated.published, "");
     }
 }
 

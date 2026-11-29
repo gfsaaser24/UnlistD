@@ -9,7 +9,7 @@
 
 use rusttube_youtube::{ChannelCard, VideoCard, YouTube};
 
-const USAGE: &str = "usage: probe <search|suggest|video|channel|playlist|transcript> <query or id>";
+const USAGE: &str = "usage: probe <search|suggest|video|channel|feed|playlist|transcript> <query or id>";
 
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -83,6 +83,13 @@ async fn run(command: &str, argument: &str) -> Result<(), String> {
                 };
                 let more = youtube.channel_more(&owner, &token).await?;
                 println!("{} older uploads, more after them: {}", more.items.len(), more.next.is_some());
+            }
+        }
+        "feed" => {
+            let feed = youtube.channel_feed(argument).await.map_err(|error| format!("{error:?}"))?;
+            println!("{} videos from {:?}", feed.videos.len(), feed.source);
+            for video in &feed.videos {
+                println!("  {}  {}  {} views  {}", video.id, video.published_unix, video.views, video.title);
             }
         }
         "playlist" => {

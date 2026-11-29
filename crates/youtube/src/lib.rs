@@ -20,6 +20,7 @@ use std::sync::Arc;
 mod captions;
 mod channel;
 mod client;
+mod feed;
 pub mod parse;
 mod playlist;
 mod search;
@@ -27,6 +28,7 @@ pub mod text;
 mod watch;
 
 pub use channel::ChannelPage;
+pub use feed::{ChannelFeed, FeedError, FeedSource};
 pub use playlist::PlaylistPage;
 pub use search::SearchPage;
 pub use watch::Watch;

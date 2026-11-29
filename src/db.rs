@@ -235,6 +235,23 @@ pub struct StatsOverview {
     pub top_channels: Vec<ChannelStat>,
 }
 
+/// One video of the subscriptions feed, as cached.
+#[derive(Clone, Debug, Default)]
+pub struct FeedVideo {
+    pub video_id: String,
+    pub channel_id: String,
+    pub title: String,
+    pub channel_name: String,
+    /// Unix seconds.
+    pub published: i64,
+    /// False when `published` was worked out from an age such as "3 weeks ago".
+    pub published_exact: bool,
+    pub views: u64,
+    /// Seconds; 0 when the source did not say.
+    pub duration: i64,
+    pub live: bool,
+}
+
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -371,6 +388,31 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
             updated_at INTEGER NOT NULL DEFAULT 0
         );
 
+        -- The subscriptions feed as it was last fetched, so the page opens
+        -- without asking YouTube. Both tables stay on this device.
+        CREATE TABLE IF NOT EXISTS feed_videos (
+            video_id        TEXT PRIMARY KEY,
+            channel_id      TEXT NOT NULL DEFAULT '',
+            title           TEXT NOT NULL DEFAULT '',
+            channel_name    TEXT NOT NULL DEFAULT '',
+            published       INTEGER NOT NULL DEFAULT 0,
+            published_exact INTEGER NOT NULL DEFAULT 0,
+            views           INTEGER NOT NULL DEFAULT 0,
+            duration        INTEGER NOT NULL DEFAULT 0,
+            live            INTEGER NOT NULL DEFAULT 0,
+            fetched_at      INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE INDEX IF NOT EXISTS feed_videos_newest ON feed_videos(published DESC);
+
+        -- When each channel's feed was last asked for, and how that went:
+        -- 'ok', 'empty', or the error.
+        CREATE TABLE IF NOT EXISTS feed_channels (
+            channel_id TEXT PRIMARY KEY,
+            fetched_at INTEGER NOT NULL DEFAULT 0,
+            result     TEXT NOT NULL DEFAULT ''
+        );
+
         PRAGMA user_version = 2;
         "#,
     )
@@ -499,6 +541,148 @@ pub fn list_subscriptions(conn: &Connection) -> Vec<Subscription> {
         Ok(iter) => iter.filter_map(Result::ok).collect(),
         Err(_) => Vec::new(),
     }
+}
+
+// ------------------------------------------------------------------ feed cache
+
+/// How long a channel's cached feed counts as fresh.
+const FEED_FRESH_MS: i64 = 30 * 60_000;
+
+/// Cache what a channel's feed returned. A video seen again keeps one row
+/// with the newer numbers. An exact upload time is never replaced by an
+/// approximate one, and a known length is never replaced by an unknown one:
+/// the two sources each know one of them.
+pub fn upsert_feed_videos(
+    conn: &Connection,
+    videos: &[FeedVideo],
+    fetched_at: i64,
+) -> rusqlite::Result<()> {
+    // One commit for the channel instead of one per video: this runs on the
+    // interface thread while a refresh reports its batches.
+    let tx = conn.unchecked_transaction()?;
+    let mut stmt = tx.prepare(
+        "INSERT INTO feed_videos(video_id, channel_id, title, channel_name, published, published_exact, views, duration, live, fetched_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(video_id) DO UPDATE SET
+            channel_id      = excluded.channel_id,
+            title           = excluded.title,
+            channel_name    = excluded.channel_name,
+            published       = CASE WHEN feed_videos.published_exact = 1 AND excluded.published_exact = 0
+                                   THEN feed_videos.published ELSE excluded.published END,
+            published_exact = MAX(feed_videos.published_exact, excluded.published_exact),
+            views           = excluded.views,
+            duration        = CASE WHEN excluded.duration > 0 THEN excluded.duration
+                                   ELSE feed_videos.duration END,
+            live            = excluded.live,
+            fetched_at      = excluded.fetched_at",
+    )?;
+    for video in videos {
+        stmt.execute(params![
+            video.video_id,
+            video.channel_id,
+            video.title,
+            video.channel_name,
+            video.published,
+            video.published_exact as i64,
+            video.views,
+            video.duration,
+            video.live as i64,
+            fetched_at
+        ])?;
+    }
+    drop(stmt);
+    tx.commit()
+}
+
+/// The newest cached videos of the channels subscribed to right now. Joining
+/// on live subscriptions hides a channel the moment it is unsubscribed,
+/// whether that happened here or arrived through sync.
+pub fn list_feed(conn: &Connection, limit: i64) -> Vec<FeedVideo> {
+    let mut stmt = match conn.prepare(
+        "SELECT v.video_id, v.channel_id, v.title, v.channel_name, v.published, v.published_exact, v.views, v.duration, v.live
+         FROM feed_videos v
+         JOIN subscriptions s ON s.channel_id = v.channel_id AND s.deleted = 0
+         ORDER BY v.published DESC, v.video_id ASC LIMIT ?1",
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return Vec::new(),
+    };
+    let rows = stmt.query_map(params![limit], |row| {
+        Ok(FeedVideo {
+            video_id: row.get(0)?,
+            channel_id: row.get(1)?,
+            title: row.get(2)?,
+            channel_name: row.get(3)?,
+            published: row.get(4)?,
+            published_exact: row.get::<_, i64>(5)? != 0,
+            views: row.get(6)?,
+            duration: row.get(7)?,
+            live: row.get::<_, i64>(8)? != 0,
+        })
+    });
+    match rows {
+        Ok(iter) => iter.filter_map(Result::ok).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Subscribed channels whose feed is due: never asked for, or last asked for
+/// more than half an hour before `now`. A channel that failed or had nothing
+/// to show was still asked, so it waits like the others.
+pub fn stale_feed_channels(conn: &Connection, now: i64) -> Vec<String> {
+    feed_channels_fetched_before(conn, now - FEED_FRESH_MS)
+}
+
+/// Subscribed channels whose feed was never asked for.
+pub fn unfetched_feed_channels(conn: &Connection) -> Vec<String> {
+    feed_channels_fetched_before(conn, i64::MIN)
+}
+
+/// Never-asked channels first, then the one asked longest ago.
+fn feed_channels_fetched_before(conn: &Connection, before: i64) -> Vec<String> {
+    let mut stmt = match conn.prepare(
+        "SELECT s.channel_id FROM subscriptions s
+         LEFT JOIN feed_channels c ON c.channel_id = s.channel_id
+         WHERE s.deleted = 0 AND (c.channel_id IS NULL OR c.fetched_at < ?1)
+         ORDER BY c.fetched_at IS NOT NULL, c.fetched_at ASC, s.channel_id ASC",
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return Vec::new(),
+    };
+    let rows = stmt.query_map(params![before], |row| row.get(0));
+    match rows {
+        Ok(iter) => iter.filter_map(Result::ok).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Record that a channel's feed was asked for at `fetched_at` and how it
+/// went: `ok`, `empty`, or the error.
+pub fn stamp_feed_channel(
+    conn: &Connection,
+    channel_id: &str,
+    result: &str,
+    fetched_at: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO feed_channels(channel_id, fetched_at, result) VALUES(?1, ?2, ?3)
+         ON CONFLICT(channel_id) DO UPDATE SET
+            fetched_at = excluded.fetched_at,
+            result     = excluded.result",
+        params![channel_id, fetched_at, result],
+    )?;
+    Ok(())
+}
+
+/// Forget the cached feed of every channel that is no longer subscribed to.
+/// Its stamp goes too, so subscribing again fetches it at once.
+pub fn prune_feed(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "DELETE FROM feed_videos WHERE channel_id NOT IN
+            (SELECT channel_id FROM subscriptions WHERE deleted = 0);
+         DELETE FROM feed_channels WHERE channel_id NOT IN
+            (SELECT channel_id FROM subscriptions WHERE deleted = 0);",
+    )
 }
 
 // --------------------------------------------------------------------- history
@@ -1919,5 +2103,183 @@ mod tests {
         let mut b = memory_db();
         merge_payload(&mut b, &payload).unwrap();
         assert_eq!(get_setting(&b, "region").as_deref(), Some("DE"));
+    }
+
+    fn feed_video(id: &str, channel: &str, published: i64) -> FeedVideo {
+        FeedVideo {
+            video_id: id.into(),
+            channel_id: channel.into(),
+            title: format!("Video {id}"),
+            channel_name: "Chan".into(),
+            published,
+            published_exact: true,
+            views: 10,
+            duration: 0,
+            live: false,
+        }
+    }
+
+    #[test]
+    fn a_feed_video_is_cached_once_with_its_newest_numbers() {
+        let conn = memory_db();
+        set_subscription(&conn, "UC1", "Chan", "", true).unwrap();
+        upsert_feed_videos(&conn, &[feed_video("v1", "UC1", 1_000)], 5).unwrap();
+        let mut again = feed_video("v1", "UC1", 1_000);
+        again.views = 25;
+        again.title = "Renamed".into();
+        upsert_feed_videos(&conn, &[again], 6).unwrap();
+
+        let feed = list_feed(&conn, 200);
+        assert_eq!(feed.len(), 1);
+        assert_eq!(feed[0].video_id, "v1");
+        assert_eq!(feed[0].channel_id, "UC1");
+        assert_eq!(feed[0].channel_name, "Chan");
+        assert_eq!(feed[0].views, 25);
+        assert_eq!(feed[0].title, "Renamed");
+        assert_eq!(feed[0].published, 1_000);
+        assert!(feed[0].published_exact);
+    }
+
+    /// The Videos tab only says "3 weeks ago", but it does know how long a
+    /// video is, which the feed with the exact time does not.
+    #[test]
+    fn an_approximate_age_never_replaces_an_exact_time() {
+        let conn = memory_db();
+        set_subscription(&conn, "UC1", "Chan", "", true).unwrap();
+        upsert_feed_videos(&conn, &[feed_video("v1", "UC1", 1_000)], 5).unwrap();
+        let from_tab = FeedVideo {
+            published: 900,
+            published_exact: false,
+            views: 30,
+            duration: 213,
+            ..feed_video("v1", "UC1", 0)
+        };
+        upsert_feed_videos(&conn, &[from_tab.clone()], 6).unwrap();
+        let feed = list_feed(&conn, 200);
+        assert_eq!(feed.len(), 1);
+        assert_eq!(feed[0].published, 1_000);
+        assert!(feed[0].published_exact);
+        assert_eq!(feed[0].views, 30);
+        assert_eq!(feed[0].duration, 213);
+
+        // The feed again: it does not forget the length it never knew.
+        upsert_feed_videos(&conn, &[feed_video("v1", "UC1", 1_000)], 7).unwrap();
+        assert_eq!(list_feed(&conn, 200)[0].duration, 213);
+
+        // An approximate time gives way to a later one, and to an exact one.
+        upsert_feed_videos(&conn, &[FeedVideo { video_id: "v2".into(), ..from_tab.clone() }], 7).unwrap();
+        upsert_feed_videos(&conn, &[FeedVideo { video_id: "v2".into(), published: 880, ..from_tab }], 8).unwrap();
+        let second = |conn: &Connection| list_feed(conn, 200).into_iter().find(|video| video.video_id == "v2").unwrap();
+        assert_eq!(second(&conn).published, 880);
+        assert!(!second(&conn).published_exact);
+        upsert_feed_videos(&conn, &[feed_video("v2", "UC1", 910)], 9).unwrap();
+        assert_eq!(second(&conn).published, 910);
+        assert!(second(&conn).published_exact);
+    }
+
+    #[test]
+    fn the_feed_is_newest_first_across_channels_and_capped() {
+        let conn = memory_db();
+        set_subscription(&conn, "UC1", "One", "", true).unwrap();
+        set_subscription(&conn, "UC2", "Two", "", true).unwrap();
+        // 205 videos, alternating between the channels, each a second newer.
+        let videos: Vec<FeedVideo> = (1..=205)
+            .map(|n| feed_video(&format!("v{n}"), if n % 2 == 0 { "UC2" } else { "UC1" }, 1_000 + n))
+            .collect();
+        upsert_feed_videos(&conn, &videos, 5).unwrap();
+
+        let feed = list_feed(&conn, 200);
+        assert_eq!(feed.len(), 200);
+        assert_eq!(feed[0].video_id, "v205");
+        assert_eq!(feed[1].video_id, "v204");
+        assert_eq!(feed[199].video_id, "v6");
+        assert!(feed.windows(2).all(|pair| pair[0].published > pair[1].published));
+        assert_eq!(list_feed(&conn, 3).len(), 3);
+    }
+
+    #[test]
+    fn a_channel_is_stale_after_thirty_minutes() {
+        let conn = memory_db();
+        for id in ["UC1", "UC2", "UC3", "UC4"] {
+            set_subscription(&conn, id, id, "", true).unwrap();
+        }
+        set_subscription(&conn, "UC5", "Gone", "", true).unwrap();
+        set_subscription(&conn, "UC5", "Gone", "", false).unwrap();
+
+        let minute = 60_000;
+        let now = 1_795_990_000_000;
+        stamp_feed_channel(&conn, "UC1", "ok", now - 10 * minute).unwrap();
+        stamp_feed_channel(&conn, "UC2", "ok", now - 31 * minute).unwrap();
+        // A channel that failed or had nothing was still asked.
+        stamp_feed_channel(&conn, "UC4", "YouTube answered HTTP 500", now - 5 * minute).unwrap();
+
+        // Never asked comes first, then the one asked longest ago.
+        assert_eq!(stale_feed_channels(&conn, now), ["UC3", "UC2"]);
+        assert_eq!(unfetched_feed_channels(&conn), ["UC3"]);
+
+        stamp_feed_channel(&conn, "UC3", "empty", now).unwrap();
+        stamp_feed_channel(&conn, "UC2", "ok", now).unwrap();
+        assert!(stale_feed_channels(&conn, now).is_empty());
+        assert!(unfetched_feed_channels(&conn).is_empty());
+        // Half an hour on, all four are due again.
+        assert_eq!(stale_feed_channels(&conn, now + 31 * minute).len(), 4);
+    }
+
+    #[test]
+    fn an_unsubscribe_from_another_device_hides_the_channel() {
+        let mut conn = memory_db();
+        set_subscription(&conn, "UC1", "One", "", true).unwrap();
+        set_subscription(&conn, "UC2", "Two", "", true).unwrap();
+        upsert_feed_videos(&conn, &[feed_video("v1", "UC1", 1_000), feed_video("v2", "UC2", 2_000)], 5).unwrap();
+        assert_eq!(list_feed(&conn, 200).len(), 2);
+
+        let mut payload = export_payload(&conn, "dev-b");
+        let gone = payload.subscriptions.iter_mut().find(|sub| sub.channel_id == "UC2").unwrap();
+        gone.deleted = true;
+        gone.updated_at += 1_000;
+        merge_payload(&mut conn, &payload).unwrap();
+
+        let feed = list_feed(&conn, 200);
+        assert_eq!(feed.len(), 1);
+        assert_eq!(feed[0].video_id, "v1");
+    }
+
+    #[test]
+    fn pruning_drops_only_what_is_no_longer_followed() {
+        let conn = memory_db();
+        set_subscription(&conn, "UC1", "One", "", true).unwrap();
+        set_subscription(&conn, "UC2", "Two", "", true).unwrap();
+        upsert_feed_videos(&conn, &[feed_video("v1", "UC1", 1_000), feed_video("v2", "UC2", 2_000)], 5).unwrap();
+        stamp_feed_channel(&conn, "UC1", "ok", 5).unwrap();
+        stamp_feed_channel(&conn, "UC2", "ok", 5).unwrap();
+        set_subscription(&conn, "UC2", "Two", "", false).unwrap();
+        prune_feed(&conn).unwrap();
+
+        let count = |table: &str| -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0)).unwrap()
+        };
+        assert_eq!(count("feed_videos"), 1);
+        assert_eq!(count("feed_channels"), 1);
+        assert_eq!(list_feed(&conn, 200)[0].video_id, "v1");
+
+        // Followed again, the channel has no cache and is asked at once.
+        set_subscription(&conn, "UC2", "Two", "", true).unwrap();
+        assert_eq!(unfetched_feed_channels(&conn), ["UC2"]);
+    }
+
+    #[test]
+    fn the_feed_cache_stays_on_this_device() {
+        let conn = memory_db();
+        set_subscription(&conn, "UC1", "One", "", true).unwrap();
+        upsert_feed_videos(&conn, &[feed_video("cachedvideo", "UC1", 1_000)], 5).unwrap();
+        stamp_feed_channel(&conn, "UC1", "a stamp that stays here", 5).unwrap();
+        set_setting(&conn, "feed_cooldown_until", "123456789").unwrap();
+
+        let payload = export_payload(&conn, "dev-a");
+        assert_eq!(payload.version, 2);
+        let written = serde_json::to_string(&payload).unwrap();
+        for local in ["cachedvideo", "a stamp that stays here", "feed_cooldown_until", "123456789"] {
+            assert!(!written.contains(local), "{local}");
+        }
     }
 }
