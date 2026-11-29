@@ -2864,12 +2864,23 @@ dependencies = [
  "raw-window-handle",
  "reqwest 0.12.28",
  "rusqlite",
+ "rusttube-youtube",
  "self_update",
  "serde",
  "serde_json",
  "tokio",
  "uuid",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "rusttube-youtube"
+version = "0.1.0"
+dependencies = [
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

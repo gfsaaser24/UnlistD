@@ -19,6 +19,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The YouTube core has no GUI dependency, so its tests need no Windows runner.
+  core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: core
+      - name: Test
+        run: cargo test -p rusttube-youtube
+
   windows:
     runs-on: windows-latest
     defaults:

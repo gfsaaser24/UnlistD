@@ -1,0 +1,16 @@
+[package]
+name = "rusttube-youtube"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "RustTube's direct YouTube client: requests, response parsing and the types the app shows"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+# No `cookies` feature, here or in the app: a session is attached by hand, per
+# call, and nothing else may carry one.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "deflate"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "time"] }

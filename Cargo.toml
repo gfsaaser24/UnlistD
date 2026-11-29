@@ -2,12 +2,20 @@
 name = "rusttube"
 version = "0.3.15"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.88"
 description = "A native YouTube client with cross-device cloud sync"
-license = "AGPL-3.0-or-later"
+license = "AGPL-3.0-only"
 build = "build.rs"
 
+# The app is still the default member, so a bare `cargo build` builds what it
+# always built. The core crate has no GUI dependency and tests on Linux.
+[workspace]
+members = [".", "crates/youtube"]
+default-members = ["."]
+
 [dependencies]
+# Everything that talks to YouTube for metadata, and the types it returns.
+rusttube-youtube = { path = "crates/youtube" }
 # The whole UI: egui through eframe, with no browser engine anywhere.
 eframe = { version = "0.32", default-features = false, features = ["glow", "default_fonts"] }
 egui = "0.32"

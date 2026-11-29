@@ -459,7 +459,7 @@ U13 and U14 depend on U18 only for `src/tools.rs`. If either runs first, it crea
   - Covers AE1. A request built by any public module carries no `Cookie` and no `Authorization` header.
   - An HTTP 400 body from YouTube becomes a short error string without the URL or response body.
   - `dQw4w9WgXcQ` is a valid video id; `..\x`, an empty string and a 12-character string are rejected before any request is built.
-  - A source audit test fails if a `Cookie` or `Authorization` header is set, by name, by `header::COOKIE` or `header::AUTHORIZATION`, or through `bearer_auth` or `basic_auth`, in any source file of either crate other than `crates/youtube/src/client.rs`. The AI-key call in `src/summary.rs` is the one named exemption.
+  - A source audit test fails if a `Cookie` or `Authorization` header is set, by name, by `header::COOKIE` or `header::AUTHORIZATION`, or through `bearer_auth` or `basic_auth`, in any source file of either crate other than `crates/youtube/src/client.rs`. The two named exemptions are the AI-key call in `src/summary.rs` and the WebDAV credentials in `src/sync.rs`.
 - **Verification:** the crate's tests pass on Linux; the app still builds on Windows with the old `src/api.rs` re-exporting the moved types.
 
 ### U3. Core read calls
