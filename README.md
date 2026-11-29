@@ -11,9 +11,10 @@ No Google account, no RustTube account, no telemetry, no webview, no server of
 its own. Privacy is structural: the only outbound requests are the metadata and
 stream lookups against public instances and YouTube, plus the updater's public
 GitHub release check — no identifiers, no analytics, and the update check can be
-turned off in Settings. Two optional features leave the machine only when you
-enable them: SponsorBlock (the video ID and category names) and AI summaries
-(the caption text, title and channel to the endpoint you configure).
+turned off in Settings. Two features talk to a third party: SponsorBlock, on
+unless you turn it off (four characters of a hash of the video ID and the
+category names, never the ID itself), and AI summaries, off until you enable
+them (the caption text, title and channel to the endpoint you configure).
 
 ## Interface
 
@@ -124,12 +125,14 @@ queue is saved locally and survives restarts. The player settings menu has a
 sleep timer: 15, 30 or 60 minutes, or stop at the end of the video (**T** cycles
 it).
 
-### SponsorBlock (opt-in)
+### SponsorBlock
 
-Off by default. When enabled in Settings, RustTube asks the public SponsorBlock
-API which ranges in the current video are skippable and jumps over the
-categories you choose. Only the video ID and category names are sent — no
-account, history or watch position. The player menu lists the segments it found.
+On by default; Settings turns it off. RustTube asks the public SponsorBlock API
+(`sponsor.ajay.app`) which ranges in the current video are skippable and jumps
+over the categories you choose. The lookup does not name the video: it sends
+the first four characters of the SHA-256 of the video ID and picks its own
+video out of every answer that shares them. No account, history or watch
+position is sent. The player menu lists the segments it found.
 Mute and highlight submissions are ignored; only `skip` actions are used.
 
 ### Gamepads
@@ -339,7 +342,7 @@ src/stream.rs  InnerTube/yt-dlp stream resolution, memory cache, deduplicated pr
 src/api.rs     Invidious + Piped client, chapters and next-part matching
 src/db.rs      SQLite schema, watch writes, continue-watching, merge logic
 src/summary.rs AI summaries through an OpenAI-compatible endpoint
-src/sponsor.rs opt-in SponsorBlock segment lookup and skipping
+src/sponsor.rs SponsorBlock segment lookup by hash prefix, and skipping
 src/sync.rs    folder + WebDAV backends, sync orchestration
 ```
 
@@ -355,8 +358,7 @@ answered last is tried first next time. Any instance can be pinned in Settings.
 - No Google account features (likes, comments, subscribing on YouTube), no
   downloads. Local playlists and the saved queue cover watching order; YouTube
   playlists can be searched and played but not edited.
-- SponsorBlock only works when enabled and when the community has segments for
-  that video. AI summaries need your own OpenAI-compatible endpoint and key.
+- SponsorBlock only works when the community has segments for that video. AI summaries need your own OpenAI-compatible endpoint and key.
 - Quality is capped at 1080p by default (`DEFAULT_MAX_HEIGHT` in
   `src/stream.rs`). 1440p and 2160p are available when selected explicitly.
 - Sync is a single snapshot file. Two devices writing at the same instant can

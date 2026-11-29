@@ -1196,8 +1196,8 @@ impl App {
         let _ = self.with_db(|conn| db::set_setting(conn, "queue_json", &json));
     }
 
-    /// SponsorBlock is a third-party request, so it only runs when the user has
-    /// enabled it, and segments are fetched once per video per session.
+    /// SponsorBlock is a third-party request, so it stops when the user turns
+    /// it off, and segments are fetched once per video per session.
     fn load_sponsor(&mut self, video_id: &str) {
         if !self.settings.sponsor_enabled || self.sponsor.contains_key(video_id) {
             return;
@@ -1877,9 +1877,7 @@ impl App {
                 autoplay_next: db::get_setting(conn, "autoplay_next")
                     .map(|v| v != "0")
                     .unwrap_or(true),
-                sponsor_enabled: db::get_setting(conn, "sponsor_enabled")
-                    .map(|v| v == "1")
-                    .unwrap_or(false),
+                sponsor_enabled: crate::sponsor::enabled(conn),
                 sponsor_categories: db::get_setting(conn, "sponsor_categories")
                     .unwrap_or_else(|| "sponsor,selfpromo,intro,outro".to_string()),
                 gamepad_enabled: db::get_setting(conn, "gamepad")
@@ -7241,7 +7239,7 @@ impl App {
                     ui.label(RichText::new("SponsorBlock").size(14.5).strong());
                     ui.label(
                         RichText::new(
-                            "Optional and off by default. When enabled, RustTube asks sponsor.ink which parts of the current video are sponsor segments and jumps over them. Only the video ID and the chosen categories are sent — no account, history or watch position.",
+                            "On unless you turn it off. RustTube asks SponsorBlock (sponsor.ajay.app) which parts of the current video are sponsor segments and jumps over them. The request carries the chosen categories and four characters of a hash of the video ID, not the ID itself — no account, history or watch position.",
                         )
                         .size(11.8)
                         .color(t::dim_2()),

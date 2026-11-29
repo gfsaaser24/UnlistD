@@ -1,7 +1,7 @@
 //! AI summaries for long videos.
 //!
 //! This is one of only two features that send content to a third party (the
-//! other is opt-in SponsorBlock). It is off by default and only runs when the
+//! other is SponsorBlock). It is off by default and only runs when the
 //! user presses the button. The endpoint, model and key all belong to the user;
 //! anything OpenAI-compatible works, including a local server.
 
