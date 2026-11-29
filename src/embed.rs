@@ -603,6 +603,33 @@ impl Drop for Player {
 
 // ------------------------------------------------------------------- setup
 
+/// The options a player is created with. `preview` is the silent hover
+/// preview, which loops.
+fn startup_options(volume: i32, preview: bool) -> Vec<(&'static str, String)> {
+    // D3D11VA output into an OpenGL FBO occasionally hands back a black
+    // frame; CPU decode at 1080p is fast enough to avoid the flashes.
+    let hwdec = if cfg!(target_os = "windows") { "no" } else { "auto-safe" };
+    let mut options = vec![
+        ("vo", "libmpv".to_string()),
+        ("hwdec", hwdec.to_string()),
+        ("idle", "yes".to_string()),
+        ("keep-open", "no".to_string()),
+        ("terminal", "no".to_string()),
+        ("audio-display", "no".to_string()),
+        ("ytdl-format", "bv*[height<=?1080]+ba/b[height<=?1080]".to_string()),
+        // mpv's own yt-dlp, its fallback when a stream fails, must not read
+        // the user's yt-dlp configuration.
+        ("ytdl-raw-options", "ignore-config=".to_string()),
+        ("volume", volume.to_string()),
+    ];
+    if preview {
+        options.push(("mute", "yes".to_string()));
+        options.push(("aid", "no".to_string()));
+        options.push(("loop-file", "inf".to_string()));
+    }
+    options
+}
+
 impl Inner {
     fn start(volume: i32, ctx: egui::Context, preview: bool) -> Option<Arc<Inner>> {
         let mpv = unsafe { mpv_create() };
@@ -629,24 +656,8 @@ impl Inner {
             media: Mutex::new(None),
             preview,
         });
-        inner.set_option("vo", "libmpv");
-        if cfg!(target_os = "windows") {
-            // D3D11VA output into an OpenGL FBO occasionally hands back a black
-            // frame; CPU decode at 1080p is fast enough to avoid the flashes.
-            inner.set_option("hwdec", "no");
-        } else {
-            inner.set_option("hwdec", "auto-safe");
-        }
-        inner.set_option("idle", "yes");
-        inner.set_option("keep-open", "no");
-        inner.set_option("terminal", "no");
-        inner.set_option("audio-display", "no");
-        inner.set_option("ytdl-format", "bv*[height<=?1080]+ba/b[height<=?1080]");
-        inner.set_option("volume", &volume.to_string());
-        if preview {
-            inner.set_option("mute", "yes");
-            inner.set_option("aid", "no");
-            inner.set_option("loop-file", "inf");
+        for (name, value) in startup_options(volume, preview) {
+            inner.set_option(name, &value);
         }
         if unsafe { mpv_initialize(mpv) } < 0 {
             return None;
@@ -1308,5 +1319,23 @@ mod tests {
             }
         }
         assert_eq!(reloads, STALL_RETRIES);
+    }
+
+    /// Both players fall back to mpv's own yt-dlp when a stream fails, and
+    /// that yt-dlp must not read the user's configuration.
+    #[test]
+    fn both_players_keep_their_ytdlp_away_from_the_users_configuration() {
+        for preview in [false, true] {
+            let options = startup_options(80, preview);
+            assert!(
+                options.contains(&("ytdl-raw-options", "ignore-config=".to_string())),
+                "preview {preview}: {options:?}"
+            );
+        }
+        // Only the hover preview is silent.
+        let muted = ("mute", "yes".to_string());
+        assert!(startup_options(80, true).contains(&muted));
+        assert!(!startup_options(80, false).contains(&muted));
+        assert!(startup_options(80, false).contains(&("volume", "80".to_string())));
     }
 }

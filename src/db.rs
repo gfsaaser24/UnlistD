@@ -520,10 +520,12 @@ pub fn record_watch(conn: &Connection, update: &WatchUpdate<'_>) -> rusqlite::Re
         "INSERT INTO history(video_id, title, channel_id, channel_name, duration, watched_at, position, updated_at, deleted)
          VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?6, 0)
          ON CONFLICT(video_id) DO UPDATE SET
-            title        = excluded.title,
-            channel_id   = excluded.channel_id,
-            channel_name = excluded.channel_name,
-            duration     = excluded.duration,
+            title        = CASE WHEN excluded.title <> '' THEN excluded.title ELSE history.title END,
+            channel_id   = CASE WHEN excluded.channel_id <> '' THEN excluded.channel_id
+                                ELSE history.channel_id END,
+            channel_name = CASE WHEN excluded.channel_name <> '' THEN excluded.channel_name
+                                ELSE history.channel_name END,
+            duration     = CASE WHEN excluded.duration > 0 THEN excluded.duration ELSE history.duration END,
             watched_at   = excluded.watched_at,
             position     = excluded.position,
             updated_at   = MAX(excluded.updated_at, history.updated_at + 1),
@@ -1858,5 +1860,64 @@ mod tests {
         set_setting(&b, "sidebar_hover", "0").unwrap();
         merge_payload(&mut b, &payload).unwrap();
         assert_eq!(get_setting(&b, "sidebar_hover").as_deref(), Some("0"));
+    }
+
+    /// A video opened from a list that knows little about it, or from nothing
+    /// but its id, must not wipe what an earlier watch stored.
+    #[test]
+    fn a_sparse_card_does_not_blank_what_history_already_knows() {
+        let conn = memory_db();
+        let full = WatchUpdate {
+            video_id: "v1",
+            title: "One",
+            channel_id: "UC1",
+            channel_name: "Chan",
+            duration: 100,
+            position: 45,
+            seconds: 45,
+            new_view: true,
+        };
+        record_watch(&conn, &full).unwrap();
+        let sparse = WatchUpdate {
+            title: "",
+            channel_id: "",
+            channel_name: "",
+            duration: 0,
+            position: 60,
+            seconds: 15,
+            new_view: false,
+            ..full
+        };
+        record_watch(&conn, &sparse).unwrap();
+
+        let history = list_history(&conn, 10);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].title, "One");
+        assert_eq!(history[0].channel_id, "UC1");
+        assert_eq!(history[0].channel_name, "Chan");
+        assert_eq!(history[0].duration, 100);
+        assert_eq!(history[0].position, 60);
+
+        // What a later watch does know still replaces the stored values.
+        let renamed = WatchUpdate { title: "One, remastered", duration: 120, ..full };
+        record_watch(&conn, &renamed).unwrap();
+        let history = list_history(&conn, 10);
+        assert_eq!(history[0].title, "One, remastered");
+        assert_eq!(history[0].duration, 120);
+    }
+
+    /// Nothing reads the Trending region any more. It stays in the table and
+    /// still travels, so that installs of the older version keep syncing it
+    /// among themselves.
+    #[test]
+    fn the_region_of_the_removed_trending_page_still_syncs() {
+        let a = memory_db();
+        set_setting(&a, "region", "DE").unwrap();
+        let payload = export_payload(&a, "dev-a");
+        assert!(payload.settings.iter().any(|s| s.key == "region" && s.value == "DE"));
+
+        let mut b = memory_db();
+        merge_payload(&mut b, &payload).unwrap();
+        assert_eq!(get_setting(&b, "region").as_deref(), Some("DE"));
     }
 }

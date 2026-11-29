@@ -5,9 +5,6 @@
 //! content area, and a persistent player bar at the bottom once something is
 //! playing.
 
-use crate::api::{
-    Api, ChannelCard, ChannelSummary, RemotePlaylist, SearchResults, VideoCard, VideoDetail,
-};
 use crate::db::{self, HistoryEntry, StatsOverview, Subscription};
 use crate::stream::{self, Resolved, Streams};
 use crate::sync::{self, SyncReport, SyncSettings};
@@ -18,6 +15,10 @@ use eframe::egui::{
 };
 use futures::StreamExt;
 use rusqlite::Connection;
+use rusttube_youtube::{
+    ChannelCard, ChannelPage, ChannelSummary, Chapter, Page, PlaylistPage, RemotePlaylist, SearchPage,
+    SearchResults, VideoCard, VideoDetail, Watch, YouTube,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
@@ -30,14 +31,9 @@ use crate::update::{self, Release};
 /// their text and icons all start on the same edge.
 const SUB_ROW_INDENT: i8 = 12;
 
-const REGIONS: [&str; 14] = [
-    "US", "GB", "CA", "AU", "DE", "FR", "ES", "IT", "NL", "SE", "IN", "JP", "BR", "MX",
-];
-
 #[derive(Clone, PartialEq, Eq)]
 enum Route {
-    Trending,
-    Search(String, u32),
+    Search(String),
     Subscriptions,
     Saved,
     Playlists,
@@ -53,7 +49,6 @@ enum Route {
 impl Route {
     fn nav_key(&self) -> &'static str {
         match self {
-            Route::Trending => "trending",
             Route::Search(..) => "search",
             Route::Subscriptions => "subscriptions",
             Route::Saved => "saved",
@@ -71,7 +66,7 @@ impl Route {
     /// the top instead of inheriting the previous page's scroll offset.
     fn scroll_key(&self) -> String {
         match self {
-            Route::Search(query, page) => format!("search:{query}:{page}"),
+            Route::Search(query) => format!("search:{query}"),
             Route::Channel(id) => format!("channel:{id}"),
             Route::Playlist(id) => format!("playlist:{id}"),
             Route::RemotePlaylist(id) => format!("remote-playlist:{id}"),
@@ -109,19 +104,20 @@ fn loaded<T>(result: Result<T, String>) -> Load<T> {
 }
 
 enum Msg {
-    Trending(Result<Vec<VideoCard>, String>),
-    Search(String, u32, Result<SearchResults, String>),
+    Search(String, Result<SearchPage, String>),
+    SearchMore(String, Page<VideoCard>),
     Suggestions(String, (Vec<String>, Vec<ChannelCard>)),
-    RemotePlaylist(String, Result<RemotePlaylist, String>),
+    RemotePlaylist(u64, Result<PlaylistPage, String>),
+    RemotePlaylistMore(u64, Result<Page<VideoCard>, String>),
     Summary(String, Result<String, String>),
     Sponsor(String, Result<Vec<crate::sponsor::Segment>, String>),
     Recommendations(Vec<String>),
     AiTest(Result<String, String>),
     Stream(String, u32, Result<Resolved, String>),
     Feed(Result<Vec<VideoCard>, String>),
-    Channel(String, Result<ChannelSummary, String>),
-    ChannelMore(String, Vec<VideoCard>),
-    Detail(String, u64, Result<Box<VideoDetail>, String>),
+    Channel(String, Result<ChannelPage, String>),
+    ChannelMore(String, Page<VideoCard>),
+    Detail(String, u64, Result<Box<Watch>, String>),
     Description(String, u64, Result<Box<VideoDetail>, String>),
     SubAvatar(String, Option<String>),
     Sync(Result<SyncReport, String>),
@@ -132,15 +128,12 @@ enum Msg {
 
 #[derive(Clone, Default)]
 struct SettingsDraft {
-    region: String,
-    api_base: String,
     playback: String,
     wide_player: bool,
     playback_speed: f32,
     quality: String,
     previews: bool,
     mpv_path: String,
-    api_current: String,
     history_enabled: bool,
     ai_enabled: bool,
     ai_endpoint: String,
@@ -200,11 +193,9 @@ struct CloseAnim {
 const SIDEBAR_HOT_ZONE: f32 = 24.0;
 /// Sidebar slide duration at normal speed, in seconds.
 const SIDEBAR_DURATION: f32 = 0.26;
-/// How close to the end of a channel grid triggers the next page, in pixels.
+/// How close to the end of a channel or search grid triggers the next page,
+/// in pixels.
 const CHANNEL_PREFETCH_DISTANCE: f32 = 900.0;
-/// Safety cap: a broken instance that always returns a full page should not
-/// keep the client fetching forever.
-const CHANNEL_PAGE_LIMIT: u32 = 25;
 /// Duration of the thumbnail-to-player expand.
 const REVEAL_DURATION: f32 = 0.32;
 /// How quickly the top bar slides in and out. It is chrome rather than a page,
@@ -712,7 +703,7 @@ pub struct App {
     rx: Receiver<Msg>,
     ctx: egui::Context,
     db: Arc<Mutex<Connection>>,
-    api: Api,
+    youtube: YouTube,
     device: String,
     db_path: PathBuf,
     thumbs: Thumbs,
@@ -720,6 +711,10 @@ pub struct App {
     preview: crate::embed::Player,
     streams: Streams,
     pending_play: Option<PendingPlay>,
+    /// The card the last playback was started from. The watch page draws from
+    /// it until the details arrive, so a video opens the same way from every
+    /// list, including ones `find_card` does not search.
+    opened: Option<VideoCard>,
     hover_card: Option<(String, Instant)>,
     hover_now: Option<(String, bool, f64)>,
     preview_id: Option<String>,
@@ -736,11 +731,12 @@ pub struct App {
     route: Route,
     stack: Vec<Route>,
     forward_stack: Vec<Route>,
-    trending: Load<Vec<VideoCard>>,
     feed: Load<Vec<VideoCard>>,
     search: Load<SearchResults>,
     search_query: String,
-    search_page: u32,
+    /// The token that loads more videos for this search; `None` at the end.
+    search_next: Option<String>,
+    search_more_loading: bool,
     search_rect: Option<Rect>,
     /// 0–1 reveal of the whole top bar, which is chrome: it only shows up
     /// while the pointer is near the top of the window.
@@ -765,8 +761,12 @@ pub struct App {
     channel: Load<ChannelSummary>,
     channel_id: String,
     channel_videos: Vec<VideoCard>,
-    channel_page: u32,
+    /// The token that loads older uploads; `None` once the channel has no more.
+    channel_next: Option<String>,
     detail: Load<VideoDetail>,
+    /// YouTube's own chapter list for the video in `detail`; empty when it
+    /// has none.
+    detail_chapters: Vec<Chapter>,
     detail_id: String,
     detail_request: u64,
     description: Load<String>,
@@ -830,7 +830,6 @@ pub struct App {
     fullscreen_restore: Option<Vec2>,
     last_pointer_move: Instant,
     channel_more_loading: bool,
-    channel_exhausted: bool,
     search_input: String,
     toast: Option<(String, Instant)>,
     clear_armed: bool,
@@ -849,10 +848,14 @@ pub struct App {
     autoplay_first: bool,
     /// Last few submitted searches, newest first. Empty queries never land here.
     recent: Vec<db::SearchEntry>,
-    /// Autocomplete terms from the instance, shown above channel matches.
+    /// Autocomplete terms from YouTube, shown above channel matches.
     suggest_terms: Vec<String>,
     remote_playlist: Load<RemotePlaylist>,
     remote_playlist_id: String,
+    remote_playlist_request: u64,
+    /// A playlist arrives a hundred videos at a time; true while the pages
+    /// after the first are still on their way.
+    remote_playlist_rest: bool,
     summary: Load<String>,
     summary_for: String,
     summary_open: bool,
@@ -863,7 +866,7 @@ pub struct App {
     queue: Vec<VideoCard>,
     autoplay_next: bool,
     continue_watching: Load<Vec<HistoryEntry>>,
-    chapters: Vec<crate::api::Chapter>,
+    chapters: Vec<Chapter>,
     chapters_for: String,
     sponsor: HashMap<String, Load<Vec<crate::sponsor::Segment>>>,
     sleep_deadline: Option<Instant>,
@@ -896,7 +899,6 @@ impl App {
         }
         let conn = db::open(&db_path).expect("Could not open the RustTube database");
         let device = db::device_id(&conn).unwrap_or_else(|_| "unknown".to_string());
-        let api_base = db::get_setting(&conn, "api_base").unwrap_or_default();
         let volume = db::get_setting(&conn, "volume")
             .and_then(|v| v.parse::<i32>().ok())
             .unwrap_or(80);
@@ -963,7 +965,7 @@ impl App {
             tx,
             rx,
             ctx,
-            api: Api::new(if api_base.trim().is_empty() { None } else { Some(api_base) }),
+            youtube: YouTube::new(),
             db: Arc::new(Mutex::new(conn)),
             device,
             db_path,
@@ -971,6 +973,7 @@ impl App {
             preview,
             streams: Streams::default(),
             pending_play: None,
+            opened: None,
             hover_card: None,
             hover_now: None,
             preview_id: None,
@@ -981,16 +984,17 @@ impl App {
             route: Route::Subscriptions,
             stack: Vec::new(),
             forward_stack: Vec::new(),
-            trending: Load::Idle,
             feed: Load::Idle,
             search: Load::Idle,
             search_query: String::new(),
-            search_page: 0,
+            search_next: None,
+            search_more_loading: false,
             channel: Load::Idle,
             channel_id: String::new(),
             channel_videos: Vec::new(),
-            channel_page: 1,
+            channel_next: None,
             detail: Load::Idle,
+            detail_chapters: Vec::new(),
             detail_id: String::new(),
             detail_request: 0,
             description: Load::Idle,
@@ -1036,7 +1040,6 @@ impl App {
             fullscreen_restore: None,
             last_pointer_move: Instant::now(),
             channel_more_loading: false,
-            channel_exhausted: false,
             search_input: String::new(),
             toast: None,
             clear_armed: false,
@@ -1071,6 +1074,8 @@ impl App {
             suggest_terms: Vec::new(),
             remote_playlist: Load::Idle,
             remote_playlist_id: String::new(),
+            remote_playlist_request: 0,
+            remote_playlist_rest: false,
             summary: Load::Idle,
             summary_for: String::new(),
             summary_open: false,
@@ -1108,13 +1113,18 @@ impl App {
         if let Ok(query) = std::env::var("RUSTTUBE_SHOT_QUERY") {
             if !query.trim().is_empty() {
                 app.search_input = query.clone();
-                app.route = Route::Search(query.clone(), 1);
+                app.route = Route::Search(query.clone());
                 // Mimic a submitted search, so the dropdown does not cover the
                 // results in the capture.
                 app.suggest_dismissed = Some(query);
                 app.suggest_visible = false;
                 app.ensure_loaded();
             }
+        }
+        // Debug aid for captures: open a page other than the first one.
+        if let Some(route) = std::env::var("RUSTTUBE_START").ok().and_then(|value| start_route(&value)) {
+            app.route = route;
+            app.ensure_loaded();
         }
         // Warm the public YouTube visitor context alongside the first screen,
         // so the first play request does not pay for it.
@@ -1213,8 +1223,8 @@ impl App {
         });
     }
 
-    /// Seed search suggestions with the channels this device watches most. The
-    /// instance's own autocomplete supplies the actual terms; nothing more is
+    /// Seed search suggestions with the channels this device watches most.
+    /// YouTube's own autocomplete supplies the actual terms; nothing more is
     /// inferred about the user.
     fn load_recommendations(&mut self) {
         if self.recommended_loaded || self.recommended_pending {
@@ -1250,11 +1260,11 @@ impl App {
             return;
         }
         self.recommended_pending = true;
-        let api = self.api.clone();
+        let youtube = self.youtube.clone();
         self.spawn(async move {
             let mut terms: Vec<String> = Vec::new();
             for seed in seeds {
-                if let Ok(found) = api.search_terms(&seed).await {
+                if let Ok(found) = youtube.search_terms(&seed).await {
                     for term in found {
                         if !terms.iter().any(|existing| existing.eq_ignore_ascii_case(&term)) {
                             terms.push(term);
@@ -1595,10 +1605,10 @@ impl App {
         self.detail_request += 1;
         self.description = Load::Loading;
         let request = self.detail_request;
-        let api = self.api.clone();
+        let youtube = self.youtube.clone();
         let id = id.to_string();
         self.spawn(async move {
-            let result = tokio::time::timeout(Duration::from_secs(12), api.video(&id))
+            let result = tokio::time::timeout(Duration::from_secs(12), youtube.video(&id))
                 .await
                 .unwrap_or_else(|_| Err("The video API timed out".into()));
             Msg::Detail(id, request, result.map(Box::new))
@@ -1620,12 +1630,10 @@ impl App {
 
     fn ensure_loaded(&mut self) {
         match self.route.clone() {
-            Route::Trending if self.trending.is_idle() => self.load_trending(),
-            Route::Search(query, page) => {
+            Route::Search(query) => {
                 if self.search.is_idle() || query != self.search_query {
                     self.search_query = query.clone();
-                    self.search_page = page;
-                    self.load_search(query, page);
+                    self.load_search(query);
                 }
             }
             Route::Subscriptions => {
@@ -1652,10 +1660,7 @@ impl App {
                 if self.remote_playlist.is_idle() || self.remote_playlist_id != id {
                     self.remote_playlist_id = id.clone();
                     self.remote_playlist = Load::Loading;
-                    let api = self.api.clone();
-                    self.spawn(async move {
-                        Msg::RemotePlaylist(id.clone(), api.playlist(&id).await)
-                    });
+                    self.load_remote_playlist(id);
                 }
             }
             Route::Playlist(id) => {
@@ -1674,14 +1679,13 @@ impl App {
             Route::Channel(id) => {
                 if self.channel.is_idle() || self.channel_id != id {
                     self.channel_id = id.clone();
-                    self.channel_page = 1;
+                    self.channel_next = None;
                     self.channel_more_loading = false;
-                    self.channel_exhausted = false;
                     self.channel_videos.clear();
                     self.channel = Load::Loading;
-                    let api = self.api.clone();
+                    let youtube = self.youtube.clone();
                     self.spawn(async move {
-                        Msg::Channel(id.clone(), api.channel(&id).await)
+                        Msg::Channel(id.clone(), youtube.channel(&id).await)
                     });
                 }
             }
@@ -1714,21 +1718,35 @@ impl App {
         }
     }
 
-    fn load_trending(&mut self) {
-        self.trending = Load::Loading;
-        let api = self.api.clone();
-        let region = if self.settings.region.is_empty() {
-            "US".to_string()
-        } else {
-            self.settings.region.clone()
-        };
-        self.spawn(async move { Msg::Trending(api.trending(&region).await) });
+    fn load_search(&mut self, query: String) {
+        self.search = Load::Loading;
+        self.search_next = None;
+        self.search_more_loading = false;
+        let youtube = self.youtube.clone();
+        self.spawn(async move { Msg::Search(query.clone(), youtube.search(&query).await) });
     }
 
-    fn load_search(&mut self, query: String, page: u32) {
-        self.search = Load::Loading;
-        let api = self.api.clone();
-        self.spawn(async move { Msg::Search(query.clone(), page, api.search_all(&query, page).await) });
+    /// The first page of a playlist, then the rest of it a page at a time, so
+    /// that Play all and Queue all work on the whole list.
+    fn load_remote_playlist(&mut self, id: String) {
+        self.remote_playlist_request += 1;
+        self.remote_playlist_rest = false;
+        let request = self.remote_playlist_request;
+        let youtube = self.youtube.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let first = youtube.playlist(&id).await;
+            let mut next = first.as_ref().ok().and_then(|page| page.next.clone());
+            let _ = tx.send(Msg::RemotePlaylist(request, first));
+            ctx.request_repaint();
+            while let Some(token) = next {
+                let more = youtube.playlist_more(&token).await;
+                next = more.as_ref().ok().and_then(|page| page.next.clone());
+                let _ = tx.send(Msg::RemotePlaylistMore(request, more));
+                ctx.request_repaint();
+            }
+        });
     }
 
     fn load_feed(&mut self) {
@@ -1738,13 +1756,13 @@ impl App {
             self.feed = Load::Ready(Vec::new());
             return;
         }
-        let api = self.api.clone();
+        let youtube = self.youtube.clone();
         self.spawn(async move {
             let mut newest = ids;
             newest.truncate(12);
             let results = futures::stream::iter(newest.into_iter().map(|id| {
-                let api = api.clone();
-                async move { api.channel_videos(&id, 1).await.unwrap_or_default() }
+                let youtube = youtube.clone();
+                async move { youtube.channel(&id).await.map(|page| page.channel.videos).unwrap_or_default() }
             }))
             .buffer_unordered(4)
             .collect::<Vec<Vec<VideoCard>>>()
@@ -1762,14 +1780,16 @@ impl App {
         });
     }
 
-    fn history_card(item: &HistoryEntry) -> VideoCard {
+    /// The card of a row the database keeps (History, Saved, a local playlist),
+    /// which stores less about a video than a listing from YouTube shows.
+    fn stored_card(video_id: &str, title: &str, channel_id: &str, channel_name: &str, duration: i64) -> VideoCard {
         VideoCard {
-            id: item.video_id.clone(),
-            title: item.title.clone(),
-            channel_id: item.channel_id.clone(),
-            channel_name: item.channel_name.clone(),
+            id: video_id.to_string(),
+            title: title.to_string(),
+            channel_id: channel_id.to_string(),
+            channel_name: channel_name.to_string(),
             channel_avatar: String::new(),
-            duration: item.duration,
+            duration,
             views: 0,
             published: String::new(),
             published_unix: 0,
@@ -1778,9 +1798,15 @@ impl App {
         }
     }
 
+    fn history_card(item: &HistoryEntry) -> VideoCard {
+        Self::stored_card(&item.video_id, &item.title, &item.channel_id, &item.channel_name, item.duration)
+    }
+
     fn find_card(&self, id: &str) -> Option<VideoCard> {
+        if let Some(card) = self.opened.as_ref().filter(|card| card.id == id) {
+            return Some(card.clone());
+        }
         for list in [
-            self.trending.ready(),
             self.search.ready().map(|results| &results.videos),
             self.feed.ready(),
         ] {
@@ -1827,8 +1853,6 @@ impl App {
         let Some(mut draft) = self.with_db(|conn| {
             let sync = SyncSettings::load(conn).info(conn);
             SettingsDraft {
-                region: db::get_setting(conn, "region").unwrap_or_else(|| "US".into()),
-                api_base: db::get_setting(conn, "api_base").unwrap_or_default(),
                 playback: db::get_setting(conn, "playback")
                     .unwrap_or_else(|| "embedded".into()),
                 wide_player: db::get_setting(conn, "wide_player")
@@ -1859,7 +1883,6 @@ impl App {
                     .map(|value| value != "0")
                     .unwrap_or(true),
                 mpv_path: db::get_setting(conn, "mpv_path").unwrap_or_default(),
-                api_current: self.api.current_endpoint(),
                 history_enabled: db::get_setting(conn, "history_enabled")
                     .map(|v| v != "0")
                     .unwrap_or(true),
@@ -1898,7 +1921,6 @@ impl App {
         }) else {
             return;
         };
-        draft.api_current = self.api.current_endpoint();
         self.wide_player = draft.wide_player;
         self.preview_enabled = draft.previews;
         self.sidebar_hover = draft.sidebar_hover;
@@ -1928,8 +1950,6 @@ impl App {
         let mode_changed = new_mode != self.player.mode;
         let path_changed = new_path != self.player.mpv;
         let saved = self.with_db(|conn| {
-            let _ = db::set_setting(conn, "region", &draft.region);
-            let _ = db::set_setting(conn, "api_base", draft.api_base.trim());
             let _ = db::set_setting(conn, "playback", new_mode.setting());
             let _ = db::set_setting(
                 conn,
@@ -2012,11 +2032,6 @@ impl App {
             sync.auto = draft.sync_auto;
             sync.save(conn).is_ok()
         });
-        self.api.set_custom(if draft.api_base.trim().is_empty() {
-            None
-        } else {
-            Some(draft.api_base.trim().to_string())
-        });
         if mode_changed || path_changed {
             self.player.configure(new_mode, new_path);
             self.attempted = None;
@@ -2035,10 +2050,6 @@ impl App {
         self.player.set_speed(self.settings.playback_speed as f64);
         self.set_quality(Quality::from_setting(&self.settings.quality));
         self.refresh_sync_status();
-        self.trending = Load::Idle;
-        if matches!(self.route, Route::Trending) {
-            self.ensure_loaded();
-        }
         if saved != Some(true) {
             self.toast("Could not save settings");
         }
@@ -2121,6 +2132,14 @@ impl App {
         self.subs = self
             .with_db(|conn| db::list_subscriptions(conn))
             .unwrap_or_default();
+        // An avatar saved while an instance supplied the metadata can point at
+        // that instance's image proxy. It counts as missing: it is not fetched
+        // from there, and the lookup below replaces it.
+        for sub in &mut self.subs {
+            if !is_youtube_image(&sub.channel_avatar) {
+                sub.channel_avatar.clear();
+            }
+        }
 
         // Subscriptions saved before avatars were stored have no image.
         // Fetch each one once so the sidebar can show the real logo.
@@ -2134,11 +2153,11 @@ impl App {
             if !self.avatar_requests.insert(id.clone()) {
                 continue;
             }
-            let api = self.api.clone();
+            let youtube = self.youtube.clone();
             self.spawn(async move {
                 Msg::SubAvatar(
                     id.clone(),
-                    api.channel(&id).await.map(|channel| channel.avatar).ok(),
+                    youtube.channel(&id).await.map(|page| page.channel.avatar).ok(),
                 )
             });
         }
@@ -2434,6 +2453,7 @@ impl App {
     /// keeps the usual resume point.
     fn start_playback_at(&mut self, card: &VideoCard, at: Option<f64>) {
         self.flush_watch();
+        self.opened = Some(card.clone());
         let resume = self
             .with_db(|conn| db::history_position(conn, &card.id))
             .unwrap_or(0);
@@ -2787,7 +2807,8 @@ impl App {
             return;
         };
         let seconds = self.watch_acc.floor() as i64;
-        let position = self.player.snapshot().position as i64;
+        let snapshot = self.player.snapshot();
+        let position = snapshot.position as i64;
         self.watch_acc = 0.0;
         self.last_flush = Instant::now();
         let _ = self.with_db(|conn| {
@@ -2798,7 +2819,7 @@ impl App {
                     title: &now.title,
                     channel_id: &now.channel_id,
                     channel_name: &now.channel_name,
-                    duration: now.duration_hint,
+                    duration: watched_duration(now.duration_hint, snapshot.duration),
                     position,
                     seconds,
                     new_view: false,
@@ -2812,10 +2833,11 @@ impl App {
 
     fn handle(&mut self, message: Msg) {
         match message {
-            Msg::Trending(result) => self.trending = loaded(result),
-            Msg::Search(query, page, result) => {
-                if self.route == Route::Search(query, page) {
-                    self.search = loaded(result);
+            Msg::Search(query, result) => {
+                // An answer to a query the user has since replaced is dropped.
+                if self.search_query == query {
+                    self.search_next = result.as_ref().ok().and_then(|page| page.next.clone());
+                    self.search = loaded(result.map(|page| page.results));
                     // Debug aid for screenshots: open the first result so an
                     // embedded video can be inspected without a click.
                     if self.autoplay_first && !self.player.is_active() {
@@ -2832,6 +2854,20 @@ impl App {
                     }
                 }
             }
+            Msg::SearchMore(query, more) => {
+                if self.search_query == query {
+                    self.search_more_loading = false;
+                    if let Load::Ready(results) = &mut self.search {
+                        self.search_next = more.next;
+                        // Pages can repeat an item.
+                        for card in more.items {
+                            if !results.videos.iter().any(|existing| existing.id == card.id) {
+                                results.videos.push(card);
+                            }
+                        }
+                    }
+                }
+            }
             Msg::Suggestions(query, (terms, channels)) => {
                 if self.search_input.trim() == query {
                     self.suggest_terms = terms;
@@ -2844,9 +2880,27 @@ impl App {
                     self.ctx.request_repaint();
                 }
             }
-            Msg::RemotePlaylist(id, result) => {
-                if self.remote_playlist_id == id {
-                    self.remote_playlist = loaded(result);
+            Msg::RemotePlaylist(request, result) => {
+                if request == self.remote_playlist_request {
+                    self.remote_playlist_rest = result.as_ref().is_ok_and(|page| page.next.is_some());
+                    self.remote_playlist = loaded(result.map(|page| page.playlist));
+                }
+            }
+            Msg::RemotePlaylistMore(request, result) => {
+                if request != self.remote_playlist_request {
+                    return;
+                }
+                match result {
+                    Ok(page) => {
+                        self.remote_playlist_rest = page.next.is_some();
+                        if let Load::Ready(playlist) = &mut self.remote_playlist {
+                            playlist.videos.extend(page.items);
+                        }
+                    }
+                    Err(_) => {
+                        self.remote_playlist_rest = false;
+                        self.toast("The rest of this playlist could not be loaded");
+                    }
                 }
             }
             Msg::Summary(id, result) => {
@@ -2899,36 +2953,30 @@ impl App {
                 }
             }
             Msg::Feed(result) => self.feed = loaded(result),
-            Msg::ChannelMore(id, mut more) => {
+            Msg::ChannelMore(id, more) => {
                 self.channel_more_loading = false;
-                if more.is_empty() {
-                    self.channel_exhausted = true;
-                }
                 // A page that arrives after the user left must not leak into
                 // another channel's list, and pages can repeat an item.
                 let still_open = matches!(&self.route, Route::Channel(open) if open == &id);
                 if id == self.channel_id && still_open {
-                    let arrived = more.len();
-                    let mut appended = 0;
-                    for card in more.drain(..) {
+                    self.channel_next = more.next;
+                    for card in more.items {
                         if !self
                             .channel_videos
                             .iter()
                             .any(|existing| existing.id == card.id)
                         {
                             self.channel_videos.push(card);
-                            appended += 1;
                         }
-                    }
-                    // An instance that ignores the page parameter repeats the
-                    // first page forever; stop instead of fetching 25 copies.
-                    if arrived > 0 && appended == 0 {
-                        self.channel_exhausted = true;
                     }
                 }
             }
             Msg::Channel(id, result) => {
                 if self.route == Route::Channel(id.clone()) {
+                    if let Ok(page) = &result {
+                        self.channel_next = page.next.clone();
+                    }
+                    let result = result.map(|page| page.channel);
                     if let Ok(channel) = &result {
                         if self.channel_videos.is_empty() {
                             self.channel_videos = channel.videos.clone();
@@ -2951,18 +2999,26 @@ impl App {
                 if !self.expects_detail(&id, request) {
                     return;
                 }
-                if let Ok(mut detail) = result {
-                    if detail.card.channel_avatar.is_empty() {
-                        if let Some(previous) = self.find_card(&id) {
+                self.detail_chapters.clear();
+                if let Ok(watch) = result {
+                    let Watch { mut detail, chapters, .. } = *watch;
+                    if let Some(previous) = self.find_card(&id) {
+                        if detail.card.channel_avatar.is_empty() {
                             detail.card.channel_avatar = previous.channel_avatar;
                         }
+                        // The watch page does not say how long the video is;
+                        // the card it was opened from does.
+                        if detail.card.duration == 0 {
+                            detail.card.duration = previous.duration;
+                        }
                     }
+                    self.detail_chapters = chapters;
                     let card = detail.card.clone();
                     let has_description = !detail.description.trim().is_empty();
                     if has_description {
                         self.description = Load::Ready(detail.description.clone());
                     }
-                    self.detail = Load::Ready(*detail);
+                    self.detail = Load::Ready(detail);
                     self.maybe_start(&card);
                     if has_description {
                         return;
@@ -2971,7 +3027,7 @@ impl App {
                 self.spawn(async move {
                     let started = Instant::now();
                     let result = stream::video_metadata(&id).await
-                        .and_then(|value| crate::api::ytdlp_detail(&value, &id));
+                        .and_then(|value| rusttube_youtube::text::ytdlp_detail(&value, &id));
                     if stream::timing_enabled() && result.is_ok() {
                         eprintln!("yt-dlp metadata recovered for {id} in {:?}", started.elapsed());
                     }
@@ -3201,7 +3257,7 @@ impl App {
                             self.suggest_terms.clear();
                             self.record_search(&query);
                             self.suggest_dismissed = Some(query.clone());
-                            self.navigate(Route::Search(query, 1));
+                            self.navigate(Route::Search(query));
                             response.surrender_focus();
                         }
                     }
@@ -3860,7 +3916,7 @@ impl App {
     /// Start the card-to-player motion. Playback and the detail fetch begin in
     /// this same frame, so the animation covers the load instead of adding to
     /// it, and the watch page is not drawn until the card has arrived.
-    fn begin_open(&mut self, id: String, from: Rect) {
+    fn begin_open(&mut self, card: VideoCard, from: Rect) {
         if self.opening.is_some() || self.closing.is_some() {
             return;
         }
@@ -3868,13 +3924,10 @@ impl App {
         // if this page is left before its own poster has been drawn.
         self.last_poster = None;
         if !self.watch_zoom {
-            self.navigate(Route::Watch(id));
+            self.open_without_motion(&card);
             return;
         }
-        let Some(card) = self.find_card(&id) else {
-            self.navigate(Route::Watch(id));
-            return;
-        };
+        let id = card.id.clone();
         // Ask for the 1280 px still now (hover usually fetched it already) and
         // use it for the whole flight when it is ready. The card's thumb is the
         // fallback, so the animation never starts from a blank image.
@@ -3889,11 +3942,11 @@ impl App {
             format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"),
         );
         let Some(texture) = hq.or(mq) else {
-            self.navigate(Route::Watch(id));
+            self.open_without_motion(&card);
             return;
         };
         let Some(target) = self.watch_target_rect() else {
-            self.navigate(Route::Watch(id));
+            self.open_without_motion(&card);
             return;
         };
         self.hover_now = None;
@@ -3910,6 +3963,15 @@ impl App {
             texture,
         });
         self.ctx.request_repaint();
+    }
+
+    /// Open a video with no card-to-player motion. Playback still starts from
+    /// the card, before the details arrive.
+    fn open_without_motion(&mut self, card: &VideoCard) {
+        // Navigate first: leaving one watch page for another stops the player,
+        // which would kill a stream started before it.
+        self.navigate(Route::Watch(card.id.clone()));
+        self.maybe_start(card);
     }
 
     /// Swap to the watch page once the card has reached the player rect. Until
@@ -4142,7 +4204,6 @@ impl App {
                     ("subscriptions", "Subscriptions", Route::Subscriptions),
                     ("saved", "Saved", Route::Saved),
                     ("playlists", "Playlists", Route::Playlists),
-                    ("trending", "Trending", Route::Trending),
                     ("history", "History", Route::History),
                     ("stats", "Statistics", Route::Stats),
                     ("settings", "Settings", Route::Settings),
@@ -4274,39 +4335,9 @@ impl App {
 
     // -------------------------------------------------------------------- views
 
-    fn view_trending(&mut self, ui: &mut Ui) {
-        t::h1(ui, "Trending");
-        t::sub(
-            ui,
-            &format!(
-                "YouTube's trending list for {} · change it under Settings > Trending region",
-                self.settings.region
-            ),
-        );
-        ui.add_space(14.0);
-
-        let failure = match &self.trending {
-            Load::Failed(err) => Some(err.clone()),
-            _ => None,
-        };
-        if let Some(err) = failure {
-            self.error_block(ui, &err, Which::Trending);
-            return;
-        }
-        let Some(cards) = self.trending.ready().cloned() else {
-            ui.spinner();
-            return;
-        };
-        if cards.is_empty() {
-            ui.label(RichText::new("Nothing came back from the video source.").color(t::dim()));
-            return;
-        }
-        self.video_grid(ui, cards);
-    }
-
-    fn view_search(&mut self, ui: &mut Ui, query: String, page: u32) {
+    fn view_search(&mut self, ui: &mut Ui, query: String) {
         t::h1(ui, &format!("Results for \"{query}\""));
-        t::sub(ui, "Channels, playlists and videos from the metadata source");
+        t::sub(ui, "Channels, playlists and videos from YouTube");
         ui.add_space(14.0);
 
         let failure = match &self.search {
@@ -4528,12 +4559,33 @@ impl App {
 
         t::section(ui, "Videos");
         self.video_grid(ui, results.videos.clone());
-        ui.add_space(10.0);
-        if t::quiet_button(ui, "Load more").clicked() {
-            let next = page + 1;
-            self.search = Load::Loading;
-            self.search_page = next;
-            self.load_search(query.clone(), next);
+
+        if self.search_more_loading {
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Loading more…").size(11.5).color(t::dim_2()));
+            });
+        } else if let (true, Some(token)) = (
+            wants_more_page(
+                ui.clip_rect().bottom(),
+                ui.min_rect().bottom(),
+                self.search_more_loading,
+                self.search_next.is_some(),
+            ),
+            self.search_next.clone(),
+        ) {
+            self.search_more_loading = true;
+            let youtube = self.youtube.clone();
+            self.spawn(async move {
+                // A failed request ends the results the way the last page
+                // does, rather than asking again every frame.
+                let more = youtube
+                    .search_videos_more(&token)
+                    .await
+                    .unwrap_or(Page { items: Vec::new(), next: None });
+                Msg::SearchMore(query, more)
+            });
         }
     }
 
@@ -4545,17 +4597,17 @@ impl App {
         let resume = self.continue_watching.ready().cloned().unwrap_or_default();
         if !resume.is_empty() {
             t::section(ui, "Continue watching");
-            let mut open: Option<(String, Rect)> = None;
+            let mut open: Option<(VideoCard, Rect)> = None;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 for entry in resume.iter().take(6) {
                     if let Some(thumb) = self.continue_card(ui, entry, 230.0) {
-                        open = Some((entry.video_id.clone(), thumb));
+                        open = Some((Self::history_card(entry), thumb));
                     }
                 }
             });
-            if let Some((id, rect)) = open {
-                self.begin_open(id, rect);
+            if let Some((card, rect)) = open {
+                self.begin_open(card, rect);
                 return;
             }
             ui.add_space(18.0);
@@ -4677,29 +4729,33 @@ impl App {
                     ui.spinner();
                     ui.label(RichText::new("Loading more…").size(11.5).color(t::dim_2()));
                 });
-            } else if wants_more_page(
-                ui.clip_rect().bottom(),
-                ui.min_rect().bottom(),
-                self.channel_more_loading,
-                self.channel_exhausted,
-                self.channel_page,
+            } else if let (true, Some(token)) = (
+                wants_more_page(
+                    ui.clip_rect().bottom(),
+                    ui.min_rect().bottom(),
+                    self.channel_more_loading,
+                    self.channel_next.is_some(),
+                ),
+                self.channel_next.clone(),
             ) {
-                let next = self.channel_page + 1;
-                self.channel_page = next;
                 self.channel_more_loading = true;
-                let api = self.api.clone();
-                let channel_id = id.clone();
-                let tx = self.tx.clone();
-                let ctx = self.ctx.clone();
-                self.rt.spawn(async move {
-                    // An empty page ends the feed; a failed request behaves the
-                    // same way rather than hammering the instance every frame.
-                    let more = api
-                        .channel_videos(&channel_id, next)
+                let youtube = self.youtube.clone();
+                // A channel's own page leaves its name and avatar off each
+                // video, so the next page is told whose uploads these are.
+                let owner = ChannelCard {
+                    id: id.clone(),
+                    name: channel.name.clone(),
+                    avatar: channel.avatar.clone(),
+                    ..Default::default()
+                };
+                self.spawn(async move {
+                    // A failed request ends the list the way the last page
+                    // does, rather than asking again every frame.
+                    let more = youtube
+                        .channel_more(&owner, &token)
                         .await
-                        .unwrap_or_default();
-                    let _ = tx.send(Msg::ChannelMore(channel_id.clone(), more));
-                    ctx.request_repaint();
+                        .unwrap_or(Page { items: Vec::new(), next: None });
+                    Msg::ChannelMore(owner.id, more)
                 });
             }
         }
@@ -5496,13 +5552,13 @@ impl App {
         self.summary_for = card.id.clone();
         self.summary = Load::Loading;
         self.summary_open = true;
-        let api = self.api.clone();
+        let youtube = self.youtube.clone();
         let db_handle = self.db.clone();
         let id = card.id.clone();
         let title = card.title.clone();
         let channel = card.channel_name.clone();
         self.spawn(async move {
-            let result = crate::summary::summarize(&api, &config, &id, &title, &channel).await;
+            let result = crate::summary::summarize(&youtube, &config, &id, &title, &channel).await;
             if let Ok(text) = &result {
                 if let Ok(conn) = db_handle.lock() {
                     let _ = db::save_summary(&conn, &id, text, &config.model);
@@ -5556,7 +5612,7 @@ impl App {
             .map(|d| d.card.clone())
             .or_else(|| self.find_card(&id));
 
-        let Some(card) = card else {
+        let Some(mut card) = card else {
             // No poster on screen yet, so there is no rect for an expand (or a
             // return) to start from.
             self.last_poster = None;
@@ -5578,17 +5634,26 @@ impl App {
             .map(|now| now.video_id == id)
             .unwrap_or(false);
         let snapshot = self.player.snapshot();
+        // A video opened without a card has no length until the player finds it.
+        if playing_this && !card.live {
+            card.duration = watched_duration(card.duration, snapshot.duration);
+        }
 
         self.load_sponsor(&id);
         if self.chapters_for != id {
             self.chapters.clear();
-            if let Some(text) = self.description.ready() {
-                self.chapters = crate::api::parse_chapters(text);
+            if detail.is_some() && !self.detail_chapters.is_empty() {
+                self.chapters = self.detail_chapters.clone();
+                self.chapters_for = id.clone();
+            } else if let Some(text) = self.description.ready() {
+                // No chapter list from YouTube: read the timestamps people
+                // write in descriptions.
+                self.chapters = rusttube_youtube::text::parse_chapters(text);
                 self.chapters_for = id.clone();
             }
         }
         let next_episode = detail.as_ref().and_then(|detail| {
-            crate::api::next_episode(
+            rusttube_youtube::text::next_episode(
                 &detail.card.title,
                 &detail.related,
                 &detail.card.channel_id,
@@ -5842,7 +5907,7 @@ impl App {
                         .show(ui, |ui| {
                             for video in related.iter().take(20) {
                                 if let Some(thumb) = self.related_row(ui, video) {
-                                    self.begin_open(video.id.clone(), thumb);
+                                    self.begin_open(video.clone(), thumb);
                                 }
                             }
                         });
@@ -6060,7 +6125,7 @@ impl App {
                     if (response.interact(Sense::click()).clicked() || open_title)
                         && remove.is_none()
                     {
-                        self.begin_open(item.video_id.clone(), thumb_rect);
+                        self.begin_open(Self::history_card(item), thumb_rect);
                     }
                     ui.separator();
                 }
@@ -6294,7 +6359,7 @@ impl App {
                     );
                     return;
                 }
-                let mut open: Option<(String, Rect)> = None;
+                let mut open: Option<(VideoCard, Rect)> = None;
                 let mut remove: Option<String> = None;
                 for item in &items {
                     let (clicked, action, rect) = self.media_row(
@@ -6305,7 +6370,14 @@ impl App {
                         "Remove",
                     );
                     if clicked {
-                        open = Some((item.video_id.clone(), rect));
+                        let card = Self::stored_card(
+                            &item.video_id,
+                            &item.title,
+                            &item.channel_id,
+                            &item.channel_name,
+                            item.duration,
+                        );
+                        open = Some((card, rect));
                     }
                     if action {
                         remove = Some(item.video_id.clone());
@@ -6318,8 +6390,8 @@ impl App {
                     });
                     self.saved = Load::Idle;
                     self.ensure_loaded();
-                } else if let Some((id, rect)) = open {
-                    self.begin_open(id, rect);
+                } else if let Some((card, rect)) = open {
+                    self.begin_open(card, rect);
                 }
             }
         }
@@ -6527,7 +6599,7 @@ impl App {
         });
         ui.add_space(10.0);
 
-        let mut open: Option<(String, Rect)> = None;
+        let mut open: Option<(VideoCard, Rect)> = None;
         let mut remove: Option<String> = None;
         for item in &items {
             let (clicked, action, rect) = self.media_row(
@@ -6538,7 +6610,14 @@ impl App {
                 "Remove",
             );
             if clicked {
-                open = Some((item.video_id.clone(), rect));
+                let card = Self::stored_card(
+                    &item.video_id,
+                    &item.title,
+                    &item.channel_id,
+                    &item.channel_name,
+                    item.duration,
+                );
+                open = Some((card, rect));
             }
             if action {
                 remove = Some(item.video_id.clone());
@@ -6550,8 +6629,8 @@ impl App {
             self.playlist_items = Load::Idle;
             self.playlists = Load::Idle;
             self.ensure_loaded();
-        } else if let Some((video_id, rect)) = open {
-            self.begin_open(video_id, rect);
+        } else if let Some((card, rect)) = open {
+            self.begin_open(card, rect);
         }
     }
 
@@ -6620,24 +6699,33 @@ impl App {
             self.empty_block(
                 ui,
                 "This playlist is empty",
-                "The instance returned no videos for it.",
+                "YouTube lists no videos for it.",
             );
             return;
         }
 
         let mut play_all = false;
         let mut queue_all = false;
+        // Both act on the whole list, so they wait for the pages after the
+        // first to arrive.
+        let rest_loading = self.remote_playlist_rest;
         ui.horizontal(|ui| {
-            if t::accent_button(ui, "Play all").clicked() {
-                play_all = true;
-            }
-            if t::quiet_button(ui, "Queue all").clicked() {
-                queue_all = true;
-            }
+            ui.add_enabled_ui(!rest_loading, |ui| {
+                if t::accent_button(ui, "Play all").clicked() {
+                    play_all = true;
+                }
+                if t::quiet_button(ui, "Queue all").clicked() {
+                    queue_all = true;
+                }
+            });
             ui.label(
-                RichText::new("Autoplays in order when queue autoplay is enabled.")
-                    .size(11.0)
-                    .color(t::dim_2()),
+                RichText::new(if rest_loading {
+                    "Loading the rest of the playlist…"
+                } else {
+                    "Autoplays in order when queue autoplay is enabled."
+                })
+                .size(11.0)
+                .color(t::dim_2()),
             );
         });
         ui.add_space(10.0);
@@ -6657,7 +6745,7 @@ impl App {
             return;
         }
 
-        let mut open: Option<(String, Rect)> = None;
+        let mut open: Option<(VideoCard, Rect)> = None;
         let mut queued: Option<VideoCard> = None;
         for video in &playlist.videos {
             let (clicked, action, rect) = self.media_row(
@@ -6668,7 +6756,7 @@ impl App {
                 "Queue",
             );
             if clicked {
-                open = Some((video.id.clone(), rect));
+                open = Some((video.clone(), rect));
             }
             if action {
                 queued = Some(video.clone());
@@ -6679,8 +6767,8 @@ impl App {
             self.queue.push(video);
             self.persist_queue();
             self.toast("Added to queue");
-        } else if let Some((video_id, rect)) = open {
-            self.begin_open(video_id, rect);
+        } else if let Some((card, rect)) = open {
+            self.begin_open(card, rect);
         }
     }
 
@@ -6880,7 +6968,7 @@ impl App {
 
     fn view_settings(&mut self, ui: &mut Ui) {
         t::h1(ui, "Settings");
-        t::sub(ui, "Playback, video source, AI summaries, cloud sync and local data");
+        t::sub(ui, "Playback, watch history, AI summaries, cloud sync and local data");
         ui.add_space(14.0);
 
         ui.allocate_ui_with_layout(
@@ -7174,62 +7262,16 @@ impl App {
 
                 ui.add_space(14.0);
 
-                // Video source
+                // Watch history
                 t::card_frame().show(ui, |ui| {
-                    ui.label(RichText::new("Video source").size(14.5).strong());
-                    ui.label(
-                        RichText::new(
-                            "Metadata comes from Invidious or Piped instances. Playback goes through mpv and yt-dlp.",
-                        )
-                        .size(11.8)
-                        .color(t::dim_2()),
-                    );
+                    // The other cards are stretched by their descriptions.
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("Watch history").size(14.5).strong());
                     ui.add_space(10.0);
-                    ui.label(RichText::new("Instance URL").size(12.0).color(t::dim()));
-                    let width = ui.available_width();
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.settings.api_base)
-                            .hint_text("Automatic (recommended)")
-                            .desired_width(width),
+                    ui.checkbox(
+                        &mut self.settings.history_enabled,
+                        "Record history and watch time",
                     );
-                    ui.label(
-                        RichText::new(format!(
-                            "Currently answering: {}",
-                            if self.settings.api_current.is_empty() {
-                                "not contacted yet"
-                            } else {
-                                &self.settings.api_current
-                            }
-                        ))
-                        .size(11.0)
-                        .color(t::dim_2()),
-                    );
-
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new("Trending region").size(12.0).color(t::dim()));
-                            egui::ComboBox::from_id_salt("region")
-                                .selected_text(self.settings.region.clone())
-                                .show_ui(ui, |ui| {
-                                    for region in REGIONS {
-                                        ui.selectable_value(
-                                            &mut self.settings.region,
-                                            region.to_string(),
-                                            region,
-                                        );
-                                    }
-                                });
-                        });
-                        ui.add_space(18.0);
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new("Watch history").size(12.0).color(t::dim()));
-                            ui.checkbox(
-                                &mut self.settings.history_enabled,
-                                "Record history and watch time",
-                            );
-                        });
-                    });
                 });
 
                 ui.add_space(14.0);
@@ -7783,7 +7825,7 @@ impl App {
                         Layout::top_down(Align::Min),
                         |ui| {
                             if let Some(thumb) = self.card(ui, &card, card_width) {
-                                self.begin_open(card.id.clone(), thumb);
+                                self.begin_open(card.clone(), thumb);
                             }
                         },
                     );
@@ -8079,8 +8121,8 @@ impl App {
         }
         self.suggest_pending = None;
         self.suggest_for = query.clone();
-        let api = self.api.clone();
-        self.spawn(async move { Msg::Suggestions(query.clone(), api.suggest(&query).await) });
+        let youtube = self.youtube.clone();
+        self.spawn(async move { Msg::Suggestions(query.clone(), youtube.suggest(&query).await) });
     }
 
     fn suggestions_layer(&mut self, ctx: &egui::Context) {
@@ -8333,7 +8375,7 @@ impl App {
             self.search_input = term.clone();
             self.record_search(&term);
             self.suggest_dismissed = Some(term.clone());
-            self.navigate(Route::Search(term, 1));
+            self.navigate(Route::Search(term));
         } else if let Some(id) = chosen {
             self.suggest_visible = false;
             self.suggest_dismissed = Some(self.search_input.trim().to_string());
@@ -8397,10 +8439,9 @@ impl App {
         ui.add_space(10.0);
         if t::quiet_button(ui, "Try again").clicked() {
             match which {
-                Which::Trending => self.load_trending(),
                 Which::Search => {
                     self.search = Load::Idle;
-                    self.load_search(self.search_query.clone(), self.search_page.max(1));
+                    self.load_search(self.search_query.clone());
                 }
                 Which::Feed => {
                     self.feed = Load::Idle;
@@ -8418,9 +8459,6 @@ impl App {
                 Which::Stats => self.stats = Load::Idle,
             }
             self.ensure_loaded();
-        }
-        if t::quiet_button(ui, "Video source settings").clicked() {
-            self.navigate(Route::Settings);
         }
     }
 
@@ -8449,7 +8487,6 @@ impl App {
 }
 
 enum Which {
-    Trending,
     Search,
     Feed,
     Channel,
@@ -8572,8 +8609,7 @@ impl eframe::App for App {
                             ui.set_opacity(opacity);
                         }
                         match self.route.clone() {
-                            Route::Trending => self.view_trending(ui),
-                            Route::Search(query, page) => self.view_search(ui, query, page),
+                            Route::Search(query) => self.view_search(ui, query),
                             Route::Subscriptions => self.view_subscriptions(ui),
                             Route::Saved => self.view_saved(ui),
                             Route::Playlists => self.view_playlists(ui),
@@ -8726,19 +8762,55 @@ fn sidebar_target(
     0.0
 }
 
-/// True when the next channel page should already be on its way: the end of
-/// the loaded grid is close to the bottom of the viewport.
-fn wants_more_page(
-    viewport_bottom: f32,
-    content_bottom: f32,
-    loading: bool,
-    exhausted: bool,
-    page: u32,
-) -> bool {
-    !loading
-        && !exhausted
-        && page < CHANNEL_PAGE_LIMIT
-        && content_bottom - viewport_bottom < CHANNEL_PREFETCH_DISTANCE
+/// True when the next page of a channel or a search should already be on its
+/// way: YouTube gave a token for one, and the end of the loaded grid is close
+/// to the bottom of the viewport.
+fn wants_more_page(viewport_bottom: f32, content_bottom: f32, loading: bool, has_next: bool) -> bool {
+    !loading && has_next && content_bottom - viewport_bottom < CHANNEL_PREFETCH_DISTANCE
+}
+
+/// The page `RUSTTUBE_START` names: `channel:<id>`, `playlist:<id>`,
+/// `video:<id>`, or one of the pages that need no id. Anything else is ignored.
+fn start_route(value: &str) -> Option<Route> {
+    let value = value.trim();
+    match value.split_once(':') {
+        Some(("channel", id)) if rusttube_youtube::is_channel_id(id) => Some(Route::Channel(id.to_string())),
+        Some(("playlist", id)) if rusttube_youtube::is_playlist_id(id) => {
+            Some(Route::RemotePlaylist(id.to_string()))
+        }
+        Some(("video", id)) if rusttube_youtube::is_video_id(id) => Some(Route::Watch(id.to_string())),
+        Some(_) => None,
+        None => match value {
+            "settings" => Some(Route::Settings),
+            "history" => Some(Route::History),
+            "saved" => Some(Route::Saved),
+            "playlists" => Some(Route::Playlists),
+            "stats" => Some(Route::Stats),
+            _ => None,
+        },
+    }
+}
+
+/// Whether an image address is on one of YouTube's own image hosts.
+fn is_youtube_image(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or_default();
+    url.scheme() == "https"
+        && [".ggpht.com", ".googleusercontent.com", ".ytimg.com"]
+            .iter()
+            .any(|site| host.ends_with(site))
+}
+
+/// The length to store for a video: the one its card gave, and otherwise the
+/// one the player reports, which is 0 until it has opened the stream.
+fn watched_duration(card: i64, reported: f64) -> i64 {
+    if card > 0 {
+        card
+    } else {
+        reported as i64
+    }
 }
 
 #[cfg(test)]
@@ -8869,21 +8941,94 @@ mod tests {
     }
 
     #[test]
-    fn channel_prefetch_waits_until_the_end_is_near() {
+    fn the_next_page_waits_until_the_end_is_near() {
         // Content far below the viewport: nothing to do yet.
-        assert!(!wants_more_page(1000.0, 4000.0, false, false, 1));
+        assert!(!wants_more_page(1000.0, 4000.0, false, true));
         // Within two card rows of the end.
-        assert!(wants_more_page(1000.0, 1500.0, false, false, 1));
-        // Never while a page is in flight, when exhausted, or at the cap.
-        assert!(!wants_more_page(1000.0, 1100.0, true, false, 1));
-        assert!(!wants_more_page(1000.0, 1100.0, false, true, 1));
-        assert!(!wants_more_page(
-            1000.0,
-            1100.0,
-            false,
-            false,
-            CHANNEL_PAGE_LIMIT
-        ));
+        assert!(wants_more_page(1000.0, 1500.0, false, true));
+        // Never while a page is in flight, or when YouTube gave no token for
+        // another one.
+        assert!(!wants_more_page(1000.0, 1100.0, true, true));
+        assert!(!wants_more_page(1000.0, 1100.0, false, false));
+    }
+
+    /// A search has one page that grows, so its scroll position belongs to
+    /// the query and nothing else.
+    #[test]
+    fn a_search_keeps_one_scroll_position_per_query() {
+        assert_eq!(Route::Search("rust egui".into()).scroll_key(), "search:rust egui");
+        assert_eq!(Route::Search("rust egui".into()).nav_key(), "search");
+        assert!(Route::Search("rust".into()) != Route::Search("rust egui".into()));
+    }
+
+    #[test]
+    fn the_start_route_opens_the_page_it_names() {
+        let channel = "UCuAXFkgsw1L7xaCfnd5JJOw";
+        let playlist = "PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI";
+        let video = "dQw4w9WgXcQ";
+        assert!(start_route(&format!("channel:{channel}")) == Some(Route::Channel(channel.into())));
+        assert!(start_route(&format!("playlist:{playlist}")) == Some(Route::RemotePlaylist(playlist.into())));
+        assert!(start_route(&format!("video:{video}")) == Some(Route::Watch(video.into())));
+        assert!(start_route("settings") == Some(Route::Settings));
+        assert!(start_route("history") == Some(Route::History));
+        assert!(start_route("saved") == Some(Route::Saved));
+        assert!(start_route("playlists") == Some(Route::Playlists));
+        assert!(start_route("stats") == Some(Route::Stats));
+        assert!(start_route(" settings ") == Some(Route::Settings));
+    }
+
+    #[test]
+    fn the_start_route_ignores_what_it_does_not_know() {
+        for value in [
+            "",
+            "trending",
+            "downloads",
+            "channel:",
+            "channel:not-a-channel",
+            "video:../../../ab",
+            "playlist:has space",
+            "settings:extra",
+            "search:cats",
+        ] {
+            assert!(start_route(value).is_none(), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn only_youtubes_own_image_hosts_count_as_an_avatar() {
+        for url in [
+            "https://yt3.ggpht.com/abc=s176-c-k-c0x00ffffff-no-rj",
+            "https://yt3.googleusercontent.com/abc=s160",
+            "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg",
+            "https://lh3.googleusercontent.com/a/abc",
+        ] {
+            assert!(is_youtube_image(url), "{url}");
+        }
+        for url in [
+            "",
+            // What an instance's image proxy handed out.
+            "https://proxy.example.org/abc=s176?host=yt3.ggpht.com",
+            "https://instance.example/ggpht/abc=s176",
+            // The name of a YouTube host inside another host's name.
+            "https://yt3.ggpht.com.example.org/abc",
+            "https://notggpht.com/abc",
+            "https://ggpht.com.evil.example/abc",
+            "https://yt3.ggpht.com@evil.example/abc",
+            "//yt3.ggpht.com/abc",
+            "not a url",
+        ] {
+            assert!(!is_youtube_image(url), "{url}");
+        }
+    }
+
+    /// The watch page does not say how long a video is, so a video opened
+    /// without a card is stored with the length the player found.
+    #[test]
+    fn history_keeps_the_duration_the_player_reports_when_the_card_has_none() {
+        assert_eq!(watched_duration(0, 212.6), 212);
+        assert_eq!(watched_duration(213, 212.6), 213);
+        // Nothing known yet, or a live stream.
+        assert_eq!(watched_duration(0, 0.0), 0);
     }
 }
 

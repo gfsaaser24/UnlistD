@@ -5,7 +5,7 @@
 //! user presses the button. The endpoint, model and key all belong to the user;
 //! anything OpenAI-compatible works, including a local server.
 
-use crate::api::Api;
+use rusttube_youtube::YouTube;
 use serde_json::Value;
 use std::time::Duration;
 
@@ -31,13 +31,13 @@ Use only what the transcript says. If something is unclear, say so instead of \
 inventing it. No preamble, no closing pleasantries.";
 
 pub async fn summarize(
-    api: &Api,
+    youtube: &YouTube,
     config: &SummaryConfig,
     video_id: &str,
     title: &str,
     channel: &str,
 ) -> Result<String, String> {
-    let transcript = api.transcript(video_id).await?;
+    let transcript = youtube.transcript(video_id).await?;
     let transcript = clip(&transcript, 60_000);
     complete(
         config,

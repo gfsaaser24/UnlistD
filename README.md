@@ -9,7 +9,7 @@ you already own.
 
 No Google account, no RustTube account, no telemetry, no webview, no server of
 its own. Privacy is structural: the only outbound requests are the metadata and
-stream lookups against public instances and YouTube, plus the updater's public
+stream lookups against YouTube, plus the updater's public
 GitHub release check — no identifiers, no analytics, and the update check can be
 turned off in Settings. Two features talk to a third party: SponsorBlock, on
 unless you turn it off (four characters of a hash of the video ID and the
@@ -45,7 +45,6 @@ does not license the symbols; use Reel there.
 
 | Area | What it does |
 | --- | --- |
-| Trending | Region-based card grid with thumbnails, duration badges and view counts |
 | Search | Channels and videos, live suggestions as you type, and recommended searches from the channels you watch most |
 | Subscriptions | Latest uploads plus a Continue watching shelf with resume points |
 | Channel | Banner, avatar, subscriber count, subscribe toggle, full upload list |
@@ -53,7 +52,7 @@ does not license the symbols; use Reel there.
 | Playlists | Local playlists with watched progress, YouTube playlist search, and a queue that survives restarts |
 | History | Resume points, per-item progress, remove and clear |
 | Statistics | Total/weekly watch time, videos opened, streak, 30-day chart, top channels |
-| Settings | Playback defaults, interface and gamepad, instance, region, history, SponsorBlock, AI, cloud sync, local data |
+| Settings | Playback defaults, interface and gamepad, history, SponsorBlock, AI, cloud sync, local data |
 
 Settings > Interface has two optional transitions: the sidebar can reveal itself
 when the pointer touches the left edge (the top-bar button then pins it open),
@@ -106,8 +105,8 @@ itself is clickable, and its overlay has a slim seek bar with a hover timestamp,
 play/pause, 10-second skips, mute, fullscreen and a **Playback settings** menu
 for volume, quality and speed. The bookmark menu saves videos or adds them to a
 playlist. The wide-player toggle lives in Settings. Speed, mute and quality
-persist in the settings table. When the instance APIs fail or return no
-description, RustTube asks the bundled yt-dlp for public metadata without
+persist in the settings table. When YouTube's watch page cannot be read or has
+no description, RustTube asks the bundled yt-dlp for public metadata without
 interrupting playback.
 
 Hover previews use a separate muted, looping libmpv instance. After 140 ms the
@@ -339,22 +338,23 @@ src/theme.rs   palette, painted icons, cards, progress bar, formatters
 src/embed.rs   libmpv instance, OpenGL FBO renderer, egui paint callback
 src/player.rs  separate mpv process, IPC commands and playback snapshots
 src/stream.rs  InnerTube/yt-dlp stream resolution, memory cache, deduplicated prefetch
-src/api.rs     Invidious + Piped client, chapters and next-part matching
+crates/youtube direct YouTube client: search, watch pages, channels, playlists,
+               captions, chapters and next-part matching
 src/db.rs      SQLite schema, watch writes, continue-watching, merge logic
 src/summary.rs AI summaries through an OpenAI-compatible endpoint
 src/sponsor.rs SponsorBlock segment lookup by hash prefix, and skipping
 src/sync.rs    folder + WebDAV backends, sync orchestration
 ```
 
-Metadata comes from a chain of public instances (`invidious.materialio.us`,
-`api.piped.private.coffee`, …) and fails over per request; the instance that
-answered last is tried first next time. Any instance can be pinned in Settings.
+Metadata comes from YouTube directly, through `crates/youtube`: anonymous
+requests to the endpoints YouTube's own apps use, with no account and no
+cookies. No other server sits in between.
 
 ## Known limitations
 
-- Metadata availability depends on public instances; YouTube rate-limits them
-  and disables individual endpoints. Playback still works when detail calls
-  fail.
+- Metadata comes from endpoints YouTube does not document and changes without
+  notice. A page YouTube has reshaped shows an error until RustTube is updated.
+  Playback still works when detail calls fail.
 - No Google account features (likes, comments, subscribing on YouTube), no
   downloads. Local playlists and the saved queue cover watching order; YouTube
   playlists can be searched and played but not edited.
@@ -376,10 +376,10 @@ parsing, next-part matching, SponsorBlock segment filtering, merge semantics
 (tombstones, stale records, idempotent stats) and a two-device folder sync round
 trip.
 
-Three opt-in tests need the outside world:
+These opt-in tests need the outside world:
 
 ```bash
 cargo test mpv_plays_a_video_quickly -- --ignored --nocapture # real playback
 cargo test forced_innertube_failure_plays_through_the_ytdlp_fallback -- --ignored --nocapture
-cargo test live_instance_smoke_test -- --ignored --nocapture # real metadata
+cargo test -p rusttube-youtube -- --ignored --nocapture # real metadata
 ```

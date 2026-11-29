@@ -14,7 +14,7 @@
 use crate::embed::{NowPlaying, Snapshot};
 use serde_json::json;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -404,6 +404,26 @@ fn command_payloads(command: &Cmd) -> Vec<serde_json::Value> {
     }
 }
 
+/// What the external mpv is started with.
+fn mpv_args(volume: i32, endpoint: &Path) -> Vec<String> {
+    vec![
+        "--no-terminal".to_string(),
+        "--really-quiet".to_string(),
+        "--idle=yes".to_string(),
+        "--force-window=no".to_string(),
+        "--keep-open=no".to_string(),
+        "--cache=yes".to_string(),
+        "--hwdec=auto-safe".to_string(),
+        "--ytdl-format=bv*[height<=?1080]+ba/b[height<=?1080]".to_string(),
+        // mpv's own yt-dlp, its fallback when a stream fails, must not read
+        // the user's yt-dlp configuration.
+        "--ytdl-raw-options=ignore-config=".to_string(),
+        "--title=RustTube".to_string(),
+        format!("--volume={volume}"),
+        format!("--input-ipc-server={}", endpoint.display()),
+    ]
+}
+
 #[allow(clippy::too_many_arguments)]
 fn controller(
     endpoint: PathBuf,
@@ -420,17 +440,7 @@ fn controller(
 ) {
     let mut command = Command::new(&mpv);
     command
-        .arg("--no-terminal")
-        .arg("--really-quiet")
-        .arg("--idle=yes")
-        .arg("--force-window=no")
-        .arg("--keep-open=no")
-        .arg("--cache=yes")
-        .arg("--hwdec=auto-safe")
-        .arg("--ytdl-format=bv*[height<=?1080]+ba/b[height<=?1080]")
-        .arg("--title=RustTube")
-        .arg(format!("--volume={volume}"))
-        .arg(format!("--input-ipc-server={}", endpoint.display()))
+        .args(mpv_args(volume, &endpoint))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -945,5 +955,15 @@ mod tests {
             "first frame took {first_frame:?}, expected under 5s"
         );
         println!("first frame after {first_frame:?}");
+    }
+
+    /// mpv falls back to its own yt-dlp when a stream fails, and that yt-dlp
+    /// must not read the user's configuration either.
+    #[test]
+    fn external_mpv_keeps_its_ytdlp_away_from_the_users_configuration() {
+        let args = mpv_args(80, Path::new("rusttube-test.sock"));
+        assert!(args.contains(&"--ytdl-raw-options=ignore-config=".to_string()), "{args:?}");
+        assert!(args.contains(&"--volume=80".to_string()), "{args:?}");
+        assert!(args.contains(&"--input-ipc-server=rusttube-test.sock".to_string()), "{args:?}");
     }
 }

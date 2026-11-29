@@ -396,9 +396,13 @@ fn ytdlp() -> std::path::PathBuf {
     std::path::PathBuf::from("yt-dlp")
 }
 
+/// Every yt-dlp call is built here, and none reads the user's yt-dlp
+/// configuration: a file there can add cookies, a proxy or an account to a
+/// request the app means to make anonymously.
 fn ytdlp_command(args: &[&str], url: &str) -> Command {
     let mut command = Command::new(ytdlp());
     command
+        .arg("--ignore-config")
         .args(args)
         .arg(url)
         .stdin(Stdio::null())
@@ -428,7 +432,7 @@ pub async fn video_metadata(id: &str) -> Result<serde_json::Value, String> {
 
         let mut child = ytdlp_command(
             &[
-                "--ignore-config", "--no-playlist", "--skip-download", "--no-warnings",
+                "--no-playlist", "--skip-download", "--no-warnings",
                 "--socket-timeout", "5", "--retries", "0", "--extractor-retries", "0",
                 "--print", "%(.{id,title,channel,channel_id,duration,view_count,upload_date,description})j",
             ],
@@ -929,5 +933,15 @@ https://host/1080/index.m3u8
             !streams.claim("abc", 1080),
             "a cached video is not claimed again"
         );
+    }
+
+    /// A yt-dlp configuration file can add cookies or a proxy to every call it
+    /// makes, so no call reads one.
+    #[test]
+    fn every_ytdlp_call_ignores_the_users_configuration() {
+        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let command = ytdlp_command(&["--no-playlist", "-g"], url);
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args, ["--ignore-config", "--no-playlist", "-g", url]);
     }
 }
