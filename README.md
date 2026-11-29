@@ -176,6 +176,36 @@ cargo test           # unit + two-device sync tests
 cargo build --release
 ```
 
+### Build on Windows
+
+`scripts/build-windows.ps1` builds, tests and runs with the GNU toolchain, the
+same target the release uses. It needs Rust from rustup
+(`stable-x86_64-pc-windows-gnu`) and one folder holding what cargo cannot fetch:
+
+| Folder | Contents | From |
+| --- | --- | --- |
+| `mingw64\bin` | MinGW-w64 gcc | [WinLibs](https://winlibs.com) or MSYS2 |
+| `libmpv` | `libmpv.dll.a`, `libmpv-2.dll` | the non-v3 `mpv-dev-x86_64` package in the [mpv-player-windows](https://sourceforge.net/projects/mpv-player-windows/files/libmpv/) `libmpv` folder |
+| `yt-dlp` | `yt-dlp.exe` | [yt-dlp releases](https://github.com/yt-dlp/yt-dlp/releases) |
+| `mpv` (optional) | `mpv.exe` | the same project's `64bit` folder; needed for the separate-window mode and the opt-in playback tests |
+
+```powershell
+.\scripts\build-windows.ps1 -Deps C:\rusttube-deps build
+.\scripts\build-windows.ps1 -Deps C:\rusttube-deps test
+.\scripts\build-windows.ps1 -Deps C:\rusttube-deps run -Sandbox
+```
+
+The script sets `PATH` and `LIBMPV_DIR` for its own process and changes nothing
+on the machine. `run` copies `libmpv-2.dll` and `yt-dlp.exe` beside the exe.
+Use `-Sandbox` for test launches: it points the app at a throwaway profile,
+because a first launch on a machine with exactly one cloud client signed in
+turns on cloud sync and writes into that cloud folder.
+
+Every pull request, and every push to `main`, runs the same build and the full
+test suite on a Windows runner (`.github/workflows/ci.yml`). The workflow can
+also be started by hand for any branch, which additionally checks that the
+macOS build still compiles.
+
 ### Cold-start benchmark
 
 The cold-start proof is a repo script rather than a set of shell incantations.

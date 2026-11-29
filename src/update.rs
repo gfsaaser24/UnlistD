@@ -22,9 +22,12 @@ use std::path::{Path, PathBuf};
 
 const WINDOWS_EXE: &str = "RustTube.exe";
 
-pub const REPO_OWNER: &str = "throwin5s";
+// This build only ever updates from its own fork: a release of the original
+// project would replace the app with a different program.
+pub const REPO_OWNER: &str = "gfsaaser24";
 pub const REPO_NAME: &str = "RustTube";
-const LATEST_RELEASE: &str = "https://api.github.com/repos/throwin5s/RustTube/releases/latest";
+const LATEST_RELEASE: &str = "https://api.github.com/repos/gfsaaser24/RustTube/releases/latest";
+const RELEASE_DOWNLOADS: &str = "https://github.com/gfsaaser24/RustTube/releases/download/";
 
 /// A published release that is newer than this build.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,19 +122,33 @@ pub async fn check() -> Result<Option<Release>, String> {
         .send()
         .await
         .map_err(|err| err.to_string())?;
-    if !response.status().is_success() {
-        return Err(format!("GitHub returned {}", response.status()));
-    }
+    let status = response.status().as_u16();
     let body = response.text().await.map_err(|err| err.to_string())?;
-    let release: ApiRelease = serde_json::from_str(&body).map_err(|err| err.to_string())?;
+    release_from_response(status, &body, &current_version())
+}
+
+/// Turn GitHub's answer into a release worth offering, if there is one.
+fn release_from_response(status: u16, body: &str, current: &str) -> Result<Option<Release>, String> {
+    // A repository with no published release answers 404: nothing newer exists.
+    if status == 404 {
+        return Ok(None);
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("GitHub returned {status}"));
+    }
+    let release: ApiRelease = serde_json::from_str(body).map_err(|err| err.to_string())?;
 
     let version = release.tag_name.trim().trim_start_matches('v').to_string();
-    if version.is_empty() || !is_newer(&version, &current_version()) {
+    if version.is_empty() || !is_newer(&version, current) {
         return Ok(None);
     }
 
     let wanted = asset_name(&version);
-    let asset = release.assets.iter().find(|item| item.name == wanted);
+    // Only a file attached to this fork's own releases may be installed.
+    let asset = release
+        .assets
+        .iter()
+        .find(|item| item.name == wanted && item.browser_download_url.starts_with(RELEASE_DOWNLOADS));
     Ok(Some(Release {
         version,
         notes: release.body,
@@ -720,6 +737,46 @@ fn downloads_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn release_json(version: &str, asset_url: &str) -> String {
+        serde_json::json!({
+            "tag_name": format!("v{version}"),
+            "html_url": "https://github.com/gfsaaser24/RustTube/releases/tag/x",
+            "body": "notes",
+            "assets": [{ "name": asset_name(version), "browser_download_url": asset_url }],
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn updates_come_from_this_fork_only() {
+        assert_eq!(REPO_OWNER, "gfsaaser24");
+        assert!(LATEST_RELEASE.contains("/repos/gfsaaser24/RustTube/"));
+        assert!(!LATEST_RELEASE.contains("throwin5s"));
+    }
+
+    #[test]
+    fn an_asset_hosted_anywhere_else_is_not_offered_for_install() {
+        let own = format!("{RELEASE_DOWNLOADS}v9.0.0/{}", asset_name("9.0.0"));
+        let release = release_from_response(200, &release_json("9.0.0", &own), "0.3.15").unwrap().unwrap();
+        assert_eq!(release.asset_url.as_deref(), Some(own.as_str()));
+
+        for foreign in [
+            "https://github.com/throwin5s/RustTube/releases/download/v9.0.0/RustTube.zip",
+            "https://example.com/gfsaaser24/RustTube/releases/download/v9.0.0/RustTube.zip",
+            "http://github.com/gfsaaser24/RustTube/releases/download/v9.0.0/RustTube.zip",
+        ] {
+            let release =
+                release_from_response(200, &release_json("9.0.0", foreign), "0.3.15").unwrap().unwrap();
+            assert_eq!(release.asset_url, None, "{foreign}");
+        }
+    }
+
+    #[test]
+    fn a_fork_without_releases_reads_as_up_to_date() {
+        assert_eq!(release_from_response(404, "{\"message\":\"Not Found\"}", "0.3.15"), Ok(None));
+        assert!(release_from_response(500, "", "0.3.15").is_err());
+    }
 
     #[test]
     fn versions_compare_by_their_numeric_core() {

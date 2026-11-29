@@ -2298,11 +2298,11 @@ impl App {
             };
             ui.painter().line_segment(
                 [point(0.1, 0.55), point(0.42, 0.85)],
-                egui::Stroke::new(1.8, color),
+                egui::Stroke::new(1.8_f32, color),
             );
             ui.painter().line_segment(
                 [point(0.42, 0.85), point(0.92, 0.18)],
-                egui::Stroke::new(1.8, color),
+                egui::Stroke::new(1.8_f32, color),
             );
         } else {
             ui.painter().circle_filled(icon.center(), 3.5, color);
@@ -2363,11 +2363,11 @@ impl App {
             };
             painter.line_segment(
                 [point(0.1, 0.55), point(0.42, 0.85)],
-                egui::Stroke::new(1.8, color),
+                egui::Stroke::new(1.8_f32, color),
             );
             painter.line_segment(
                 [point(0.42, 0.85), point(0.92, 0.18)],
-                egui::Stroke::new(1.8, color),
+                egui::Stroke::new(1.8_f32, color),
             );
         } else {
             painter.circle_filled(rect.center(), 3.5, color);
