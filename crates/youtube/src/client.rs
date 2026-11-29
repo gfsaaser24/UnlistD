@@ -813,12 +813,14 @@ mod tests {
                 }
                 let request = String::from_utf8_lossy(&request);
                 let path = request.split(' ').nth(1).unwrap_or_default().to_string();
-                let answer = "HTTP/1.1 302 Found\r\nLocation: /followed\r\nContent-Length: 0\r\n\
-                              Connection: close\r\n\r\n";
-                let _ = stream.write_all(answer.as_bytes());
+                // Recorded before the answer goes out: the test reads the list
+                // the moment it has the answer.
                 if asked.send(path).is_err() {
                     break;
                 }
+                let answer = "HTTP/1.1 302 Found\r\nLocation: /followed\r\nContent-Length: 0\r\n\
+                              Connection: close\r\n\r\n";
+                let _ = stream.write_all(answer.as_bytes());
             }
         });
         (address, paths)
