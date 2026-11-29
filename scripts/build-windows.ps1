@@ -19,8 +19,8 @@
 #                 opt-in playback tests
 #
 # Rust comes from rustup with the stable-x86_64-pc-windows-gnu toolchain.
-# Nothing here changes the machine: PATH and LIBMPV_DIR are set for this
-# process only.
+# Nothing here changes the machine or the calling shell: the environment
+# variables it sets are put back when it ends.
 
 param(
     [Parameter(Mandatory = $true)][string]$Deps,
@@ -45,6 +45,14 @@ foreach ($need in @("mingw64\bin\gcc.exe", "libmpv\libmpv.dll.a", "libmpv\libmpv
     }
 }
 
+# Everything set below is undone at the end, so a second call from the same
+# shell starts from the real profile and PATH again.
+$touched = "PATH", "LIBMPV_DIR", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOME",
+    "OneDrive", "OneDriveConsumer", "OneDriveCommercial"
+$before = @{}
+foreach ($name in $touched) { $before[$name] = [Environment]::GetEnvironmentVariable($name, "Process") }
+
+try {
 $env:PATH = @(
     (Join-Path $Deps "mingw64\bin"),
     (Join-Path $env:USERPROFILE ".cargo\bin"),
@@ -96,4 +104,7 @@ switch ($Action) {
         & (Join-Path $out "rusttube.exe") @Rest
         exit $LASTEXITCODE
     }
+}
+} finally {
+    foreach ($name in $touched) { [Environment]::SetEnvironmentVariable($name, $before[$name], "Process") }
 }
