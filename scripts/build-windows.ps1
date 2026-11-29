@@ -4,6 +4,10 @@
 #   .\scripts\build-windows.ps1 -Deps C:\path\to\deps test
 #   .\scripts\build-windows.ps1 -Deps C:\path\to\deps test update::tests
 #   .\scripts\build-windows.ps1 -Deps C:\path\to\deps run -Sandbox
+#   .\scripts\build-windows.ps1 -Deps C:\path\to\deps probe search "rust programming"
+#
+# "probe" runs the core crate's command-line tool (crates\youtube\examples\probe.rs)
+# with its account commands built in; everything after it goes to the tool.
 #
 # -Deps is one folder holding the things cargo cannot fetch:
 #
@@ -20,7 +24,7 @@
 
 param(
     [Parameter(Mandatory = $true)][string]$Deps,
-    [Parameter(Position = 0)][ValidateSet("build", "test", "run")][string]$Action = "build",
+    [Parameter(Position = 0)][ValidateSet("build", "test", "run", "probe")][string]$Action = "build",
     [Parameter(Position = 1, ValueFromRemainingArguments = $true)][string[]]$Rest,
     [switch]$Release,
     # Run against a throwaway profile. A plain first launch adopts the one cloud
@@ -67,6 +71,10 @@ switch ($Action) {
     "test" {
         cargo test --workspace @cargoArgs @Rest
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+    "probe" {
+        cargo run -q -p rusttube-youtube --example probe --features probe @cargoArgs -- @Rest
+        exit $LASTEXITCODE
     }
     "run" {
         cargo build @cargoArgs
