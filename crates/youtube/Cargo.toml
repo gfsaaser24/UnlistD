@@ -18,3 +18,8 @@ tokio = { version = "1", features = ["rt", "time", "macros"] }
 # Reads a Google Takeout archive in memory. The same version the app's updater
 # already brings in.
 zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[features]
+# Hands signed answers, as YouTube sent them, to `examples/probe.rs`, which a
+# person runs once against their own account. The app never enables it.
+probe = []

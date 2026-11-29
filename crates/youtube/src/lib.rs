@@ -19,6 +19,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::Arc;
 
+pub mod account;
 mod captions;
 mod channel;
 mod client;

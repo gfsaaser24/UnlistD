@@ -6,19 +6,40 @@
 //! cargo run -p rusttube-youtube --example probe -- search "rust programming"
 //! cargo run -p rusttube-youtube --example probe -- video dQw4w9WgXcQ
 //! ```
+//!
+//! Built with `--features probe` it also has a signed mode, for one sitting
+//! with a person's own account before any account screen is built. It saves
+//! what YouTube answers that account, makes three changes and takes each one
+//! back, and reports one playback. It asks before every change.
+//!
+//! ```text
+//! cargo run -p rusttube-youtube --example probe --features probe -- account <cookies.txt> <session folder> <output folder> <video id> <channel id>
+//! cargo run -p rusttube-youtube --example probe --features probe -- account-again <session folder> <output folder>
+//! cargo run -p rusttube-youtube --example probe --features probe -- sign-out <session folder>
+//! ```
 
 use rusttube_youtube::{ChannelCard, VideoCard, YouTube};
 
-const USAGE: &str = "usage: probe <search|suggest|video|channel|feed|playlist|transcript> <query or id>";
+const USAGE: &str = "usage: probe <search|suggest|video|channel|feed|playlist|transcript> <query or id>
+with --features probe:
+       probe account <cookies.txt> <session folder> <output folder> <video id> <channel id>
+       probe account-again <session folder> <output folder>
+       probe sign-out <session folder>";
 
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let [command, argument] = arguments.as_slice() else {
-        eprintln!("{USAGE}");
-        std::process::exit(2);
-    };
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a tokio runtime");
-    if let Err(error) = runtime.block_on(run(command, argument)) {
+    let outcome = match arguments.as_slice() {
+        [command, ..] if ["account", "account-again", "sign-out"].contains(&command.as_str()) => {
+            runtime.block_on(account::run(&arguments))
+        }
+        [command, argument] => runtime.block_on(run(command, argument)),
+        _ => {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
+    };
+    if let Err(error) = outcome {
         eprintln!("{error}");
         std::process::exit(1);
     }
@@ -121,5 +142,502 @@ fn print_videos(videos: &[VideoCard]) {
     for video in videos.iter().take(3) {
         println!("  {}  {}  by {}", video.id, video.title, video.channel_name);
         println!("      {}s  {} views  {}", video.duration, video.views, video.published);
+    }
+}
+
+#[cfg(not(feature = "probe"))]
+mod account {
+    pub async fn run(_arguments: &[String]) -> Result<(), String> {
+        Err("The account commands are left out of this build: build with --features probe".to_string())
+    }
+}
+
+/// The signed mode: one sitting with a real account, run by the person whose
+/// account it is. It never shows a cookie and keeps none itself: the cookies
+/// go to the core's sign-in, which stores the session. It changes nothing on
+/// the account without a `y` for that one change, and says so whenever a
+/// change was not taken back.
+#[cfg(feature = "probe")]
+mod account {
+    use rusttube_youtube::account::probe::{self, Action};
+    use rusttube_youtube::{SessionState, YouTube, is_channel_id, is_video_id, parse};
+    use serde_json::{Value, json};
+    use std::io::Write as _;
+    use std::path::{Path, PathBuf};
+
+    const RESULTS: &str = "results.txt";
+
+    /// How far into the video the history ping says the person watched.
+    const WATCHED_SECONDS: u32 = 30;
+
+    pub async fn run(arguments: &[String]) -> Result<(), String> {
+        let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+        match arguments.as_slice() {
+            ["account", cookies, session, output, video, channel] => {
+                account(cookies, session, output, video, channel).await
+            }
+            ["account-again", session, output] => again(session, output).await,
+            ["sign-out", session] => sign_out(session),
+            _ => Err(super::USAGE.to_string()),
+        }
+    }
+
+    async fn account(
+        cookies_file: &str,
+        session: &str,
+        output: &str,
+        video: &str,
+        channel: &str,
+    ) -> Result<(), String> {
+        if !is_video_id(video) {
+            return Err(format!("{video} is not a video id"));
+        }
+        if !is_channel_id(channel) {
+            return Err(format!("{channel} is not a channel id"));
+        }
+        let (session, output) = (absolute(session)?, absolute(output)?);
+        outside_repositories("session", &session)?;
+        outside_repositories("output", &output)?;
+        if session == output {
+            return Err("The session folder and the output folder must be two folders: signing out deletes every \
+                        file in the session folder"
+                .to_string());
+        }
+
+        // A session from an earlier run can be used again, and then the
+        // cookies file is not read at all.
+        let youtube = YouTube::new();
+        let stored = youtube.load_session(&session) == SessionState::SignedIn;
+        let mut cookies = if stored { None } else { Some(read_cookies(cookies_file)?) };
+        create_output(&output)?;
+        keep_private(&output);
+        if stored && !yes("The session folder already holds a signed-in session. Use it, and not the cookies file?") {
+            cookies = Some(read_cookies(cookies_file)?);
+        }
+        let browser = answer("Which browser were the cookies exported from?");
+
+        let run = Run { youtube, output };
+        run.record("");
+        run.record(&format!("RustTube account probe, {}", probe::utc(parse::unix_now())));
+        run.record(&format!("video {video}, channel {channel}"));
+        run.record(&format!("cookies exported from: {browser}"));
+
+        println!("1. Signing in");
+        let signed_in = match cookies {
+            Some(cookies) => run.youtube.sign_in(&cookies, &session).await.map(|()| "sign-in: ok"),
+            None => Ok("sign-in: skipped: the stored session is used"),
+        };
+        match signed_in {
+            Ok(line) => run.outcome(line),
+            Err(error) => {
+                run.record(&format!("sign-in: failed: {error}"));
+                return Err(error);
+            }
+        }
+        run.outcome(&format!("session state: {:?}", run.youtube.session_state()));
+
+        println!("2. Reading the account's pages");
+        let browse = |id: &str| json!({ "browseId": id });
+        let home = run.read("home", "browse", browse("FEwhat_to_watch")).await;
+        run.more("home-more", home.as_ref()).await;
+        run.read("subscriptions", "browse", browse("FEsubscriptions")).await;
+        let history = run.read("history", "browse", browse("FEhistory")).await;
+        run.more("history-more", history.as_ref()).await;
+        let channels = run.read("channels", "browse", browse("FEchannels")).await;
+        run.channels("channels", channels.as_ref());
+        run.read("playlists", "browse", browse("FEplaylist_aggregation")).await;
+        let watch_later = run.read("watch-later", "browse", browse("VLWL")).await;
+        let liked = run.read("liked", "browse", browse("VLLL")).await;
+        let guide = run.read("guide", "guide", json!({})).await;
+        run.channels("guide", guide.as_ref());
+        let viewer_state = json!({ "videoId": video, "contentCheckOk": true, "racyCheckOk": true });
+        let viewer_state = run.read("viewer-state", "next", viewer_state).await;
+        let player = run.read("player", "player", json!({ "videoId": video })).await;
+        let tracking = player.as_ref().and_then(|player| {
+            let tracking = &player["playbackTracking"];
+            let playback = tracking["videostatsPlaybackUrl"]["baseUrl"].as_str()?;
+            Some((playback, tracking["videostatsWatchtimeUrl"]["baseUrl"].as_str()?))
+        });
+        if let Some(player) = &player {
+            let playable = player["playabilityStatus"]["status"].as_str().unwrap_or("not given");
+            let found = if tracking.is_some() { "found" } else { "NOT FOUND" };
+            run.outcome(&format!("player: playability {playable}, the two tracking addresses {found}"));
+        }
+
+        println!("3. Three changes to the account, each taken back straight away");
+        let viewer_state = viewer_state.as_ref();
+        let rated = probe::rated(viewer_state, liked.as_ref(), video);
+        let state = format!("the video {video} is already liked or disliked on this account");
+        run.change(Action::Like, Action::RemoveLike, video, rated, &state).await;
+        let subscribed = probe::subscribed(viewer_state, channels.as_ref(), channel);
+        let state = format!("this account is already subscribed to the channel {channel}");
+        run.change(Action::Subscribe, Action::Unsubscribe, channel, subscribed, &state).await;
+        let listed = probe::listed(watch_later.as_ref(), video);
+        let state = format!("the video {video} is already in this account's Watch later");
+        run.change(Action::AddToWatchLater, Action::RemoveFromWatchLater, video, listed, &state).await;
+
+        println!("4. One playback reported to the account's history");
+        run.ping(video, tracking, history.as_ref()).await;
+
+        println!("5. Results");
+        run.outcome(&format!("session state at the end: {:?}", run.youtube.session_state()));
+        println!("   They are in {}", run.output.join(RESULTS).display());
+        println!("   The session folder is left in place, because the repeat run needs it. A day from now, run:");
+        println!("     probe account-again \"{}\" \"{}\"", session.display(), run.output.display());
+        println!("   It reads the home feed once and adds a dated line to {RESULTS}.");
+        println!("   When the account checks are over, this deletes the session folder:");
+        println!("     probe sign-out \"{}\"", session.display());
+        keep_private(&run.output);
+        Ok(())
+    }
+
+    /// The repeat run, a day later: whether the stored session still loads
+    /// the home feed. It adds one line to the results and saves nothing else.
+    async fn again(session: &str, output: &str) -> Result<(), String> {
+        let output = absolute(output)?;
+        outside_repositories("output", &output)?;
+        create_output(&output)?;
+        let youtube = YouTube::new();
+        let mut titles = Vec::new();
+        let outcome = match youtube.load_session(Path::new(session)) {
+            SessionState::SignedIn => {
+                match probe::signed_call(&youtube, "browse", json!({ "browseId": "FEwhat_to_watch" })).await {
+                    Ok(home) => {
+                        let (summary, first, videos) = summarize(&home);
+                        titles = first;
+                        if probe::looks_signed_out(&home, videos) {
+                            format!("THE SESSION NO LONGER WORKS: home answered as to someone signed out ({summary})")
+                        } else if videos == 0 {
+                            format!("home answered, and no videos were read from it ({summary})")
+                        } else {
+                            format!("the session still works: home has {summary}")
+                        }
+                    }
+                    Err(error) => format!("home failed: {error}"),
+                }
+            }
+            _ => "no signed-in session is stored in that folder".to_string(),
+        };
+        let now = probe::utc(parse::unix_now());
+        let line = format!("{now} account-again: session state {:?}; {outcome}", youtube.session_state());
+        println!("{line}");
+        for title in titles {
+            println!("   {title}");
+        }
+        record(&output, &line);
+        println!("Added to {}", output.join(RESULTS).display());
+        Ok(())
+    }
+
+    fn sign_out(session: &str) -> Result<(), String> {
+        let youtube = YouTube::new();
+        if youtube.load_session(Path::new(session)) == SessionState::Private {
+            println!("No session is stored in {session}");
+            return Ok(());
+        }
+        youtube.sign_out()?;
+        println!("Signed out: the session folder {session} and the files in it are deleted.");
+        println!("The browser the cookies came from is still signed in; this only removed the copy kept here.");
+        Ok(())
+    }
+
+    /// One sitting: the session it runs as and the folder its files go to.
+    struct Run {
+        youtube: YouTube,
+        output: PathBuf,
+    }
+
+    impl Run {
+        /// One signed read: saved as YouTube sent it, and summed up on screen
+        /// and in the results by what the core's list reader makes of it.
+        async fn read(&self, name: &str, endpoint: &str, body: Value) -> Option<Value> {
+            let answer = match probe::signed_call(&self.youtube, endpoint, body).await {
+                Ok(answer) => answer,
+                Err(error) => {
+                    self.outcome(&format!("read {name}: failed: {error}"));
+                    return None;
+                }
+            };
+            self.save(name, &answer);
+            let (summary, titles, videos) = summarize(&answer);
+            let signed_out = if probe::looks_signed_out(&answer, videos) {
+                ", AND IT LOOKS SIGNED OUT: it offers a sign-in and no video was read from it"
+            } else {
+                ""
+            };
+            self.outcome(&format!("read {name}: ok, {summary}{signed_out}"));
+            for title in titles {
+                println!("      {title}");
+            }
+            Some(answer)
+        }
+
+        /// The page after `first`, when the core finds the token that loads it.
+        async fn more(&self, name: &str, first: Option<&Value>) {
+            let Some(first) = first else {
+                self.outcome(&format!("read {name}: skipped: the page before it was not read"));
+                return;
+            };
+            match parse::continuation(first) {
+                Some(token) => {
+                    self.read(name, "browse", json!({ "continuation": token })).await;
+                }
+                None => self.outcome(&format!("read {name}: skipped: no token for a next page was found")),
+            }
+        }
+
+        /// How many channels an answer names, for the two answers that list
+        /// the account's subscriptions.
+        fn channels(&self, name: &str, answer: Option<&Value>) {
+            if let Some(answer) = answer {
+                let named = probe::channel_ids(answer).len();
+                self.outcome(&format!("{name}: {named} different channel ids are named in it"));
+            }
+        }
+
+        /// One change to the account and the one that takes it back, each
+        /// only after a `y`.
+        ///
+        /// `already` is whether the account was in the changed state before
+        /// the run, as far as the saved answers say, and `state` is that state
+        /// in words. Taking the change back would then take away what was
+        /// there before, so nothing is sent. When the answers do not say, the
+        /// person is asked, and anything but a plain no holds the change back.
+        async fn change(&self, action: Action, undo: Action, id: &str, already: Option<bool>, state: &str) {
+            let name = file_name(action);
+            let known = match already {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "the saved answers do not say",
+            };
+            self.outcome(&format!("write {name}: checked whether {state}: {known}"));
+            let held_back = match already {
+                Some(true) => Some(state.to_string()),
+                Some(false) => None,
+                None => {
+                    let sure = answer(&format!("   Is it so that {state}? Type n only if you are sure it is not:"));
+                    (!sure.eq_ignore_ascii_case("n")).then(|| format!("it could not be ruled out that {state}"))
+                }
+            };
+            if let Some(reason) = held_back {
+                self.outcome(&format!("write {name}: skipped: {reason}"));
+                return;
+            }
+            if !yes(&format!("   This will {} on your account. Do it?", describe(action, id))) {
+                self.outcome(&format!("write {name}: skipped: not agreed to"));
+                return;
+            }
+
+            let sent = self.write(action, id).await;
+            if !sent {
+                println!("   The request failed, so the change may or may not have been made.");
+                println!("   Taking it back is offered all the same: it does no harm when nothing changed.");
+            }
+            let agreed = yes(&format!("   Take it back now ({})?", describe(undo, id)));
+            let taken_back = agreed && self.write(undo, id).await;
+            if !taken_back {
+                let is = if sent { "IS" } else { "MAY BE" };
+                let by_hand = describe(undo, id);
+                let undo = file_name(undo);
+                self.outcome(&format!(
+                    "write {undo}: NOT TAKEN BACK. Your account {is} LEFT CHANGED by this run. To put it back by \
+                     hand: {by_hand}, at youtube.com."
+                ));
+            }
+        }
+
+        /// Sends one change and saves the reply. Whether YouTube answered it.
+        async fn write(&self, action: Action, id: &str) -> bool {
+            let name = file_name(action);
+            match probe::signed_call(&self.youtube, action.endpoint(), action.body(id)).await {
+                Ok(reply) => {
+                    self.save(name, &reply);
+                    let said = match action.confirmed(&reply) {
+                        Some(true) => "the reply confirms it".to_string(),
+                        Some(false) => "THE REPLY DOES NOT CONFIRM IT".to_string(),
+                        None => {
+                            let keys = reply.as_object().into_iter().flatten().map(|(key, _)| key.as_str());
+                            let keys = keys.collect::<Vec<_>>().join(", ");
+                            format!("reply saved, shape not recognised (it holds: {keys})")
+                        }
+                    };
+                    self.outcome(&format!("write {name}: ok, {said}"));
+                    true
+                }
+                Err(error) => {
+                    self.outcome(&format!("write {name}: failed: {error}"));
+                    false
+                }
+            }
+        }
+
+        /// Reports one playback of `video` with the two addresses of the
+        /// signed `player` answer, then asks the person what YouTube shows.
+        async fn ping(&self, video: &str, tracking: Option<(&str, &str)>, history: Option<&Value>) {
+            let Some((playback, watch_time)) = tracking else {
+                self.outcome("ping: skipped: the player answer holds no tracking addresses");
+                return;
+            };
+            println!("   This will tell YouTube that this account watched the first {WATCHED_SECONDS} seconds of the");
+            println!("   video {video}. The video then shows in your watch history, and the probe cannot take that");
+            println!("   back: you can remove the entry yourself at https://www.youtube.com/feed/history.");
+            if !yes("   Send it?") {
+                self.outcome("ping: skipped: not agreed to");
+                return;
+            }
+            let nonce = probe::nonce();
+            let pings = [
+                ("playback", probe::playback_ping(playback, &nonce, WATCHED_SECONDS)),
+                ("watch-time", probe::watch_time_ping(watch_time, &nonce, WATCHED_SECONDS)),
+            ];
+            for (name, url) in pings {
+                let outcome = match url {
+                    Ok(url) => {
+                        let host = url.host_str().unwrap_or("no host");
+                        match probe::signed_get(&self.youtube, url.as_str()).await {
+                            Ok(_) => format!("ok, {host} answered HTTP 2xx"),
+                            Err(error) => format!("failed: {error} (the address is on {host})"),
+                        }
+                    }
+                    Err(error) => format!("failed: {error}"),
+                };
+                self.outcome(&format!("ping {name}: {outcome}"));
+            }
+            self.outcome("ping: a history entry made by this run stays on the account until you remove it");
+
+            if history.is_some_and(|history| probe::mentions(history, video)) {
+                self.outcome("ping: the video was in the history before this run (see history.json)");
+                println!("   So look at where it is now: an entry made just now is at the top, under Today.");
+            }
+            println!("   Now open https://www.youtube.com/feed/history in your browser. It can take a minute:");
+            println!("   reload the page if the video is not there yet.");
+            let in_history = said(&answer("   Is the video in your history? (y/n)"));
+            let resume_bar = said(&answer("   Does its thumbnail show a red resume bar? (y/n)"));
+            self.record(&format!("ping, as the person saw it: in history: {in_history}; resume bar: {resume_bar}"));
+        }
+
+        /// Saves an answer as it came, under a fixed name.
+        fn save(&self, name: &str, answer: &Value) {
+            let file = format!("{name}.json");
+            let written = serde_json::to_string_pretty(answer)
+                .map_err(|error| error.to_string())
+                .and_then(|text| std::fs::write(self.output.join(&file), text).map_err(|error| error.to_string()));
+            if let Err(error) = written {
+                self.outcome(&format!("{file} could not be saved: {error}"));
+            }
+        }
+
+        /// A result, shown and written to the results.
+        fn outcome(&self, line: &str) {
+            println!("   {line}");
+            self.record(line);
+        }
+
+        fn record(&self, line: &str) {
+            record(&self.output, line);
+        }
+    }
+
+    /// Adds a line to the results. They are written as the run goes, so a run
+    /// that is cut short has still said how far it came.
+    fn record(output: &Path, line: &str) {
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(output.join(RESULTS));
+        if let Err(error) = file.and_then(|mut file| writeln!(file, "{line}")) {
+            eprintln!("Could not write to {RESULTS}: {error}");
+        }
+    }
+
+    /// What the core's list reader makes of an answer: a few words on it, the
+    /// first three titles, and the number of videos. An answer it cannot read
+    /// is part of what the run is for, so that is said and is not an error.
+    fn summarize(answer: &Value) -> (String, Vec<String>, usize) {
+        match parse::videos(answer, parse::unix_now()) {
+            Ok(videos) => {
+                let titles = videos.iter().take(3).map(|video| video.card.title.clone()).collect();
+                (format!("{} videos", videos.len()), titles, videos.len())
+            }
+            Err(error) => (format!("extractor: {error}"), Vec::new(), 0),
+        }
+    }
+
+    /// The file a reply is saved in, and the action's name in the results.
+    fn file_name(action: Action) -> &'static str {
+        match action {
+            Action::Like => "like",
+            Action::RemoveLike => "unlike",
+            Action::Subscribe => "subscribe",
+            Action::Unsubscribe => "unsubscribe",
+            Action::AddToWatchLater => "watch-later-add",
+            Action::RemoveFromWatchLater => "watch-later-remove",
+        }
+    }
+
+    /// What an action does, in the words the person agrees to.
+    fn describe(action: Action, id: &str) -> String {
+        match action {
+            Action::Like => format!("LIKE the video {id}"),
+            Action::RemoveLike => format!("remove the like from the video {id}"),
+            Action::Subscribe => format!("SUBSCRIBE to the channel {id}"),
+            Action::Unsubscribe => format!("unsubscribe from the channel {id}"),
+            Action::AddToWatchLater => format!("ADD the video {id} to Watch later"),
+            Action::RemoveFromWatchLater => format!("remove the video {id} from Watch later"),
+        }
+    }
+
+    /// The text of the cookies file. It goes to the core's sign-in and
+    /// nowhere else: it is never shown, and the file is never copied.
+    fn read_cookies(file: &str) -> Result<String, String> {
+        std::fs::read_to_string(file).map_err(|error| format!("Could not read the cookies file {file}: {error}"))
+    }
+
+    fn absolute(folder: &str) -> Result<PathBuf, String> {
+        std::path::absolute(folder).map_err(|error| format!("{folder} cannot be used as a folder: {error}"))
+    }
+
+    fn outside_repositories(what: &str, folder: &Path) -> Result<(), String> {
+        match probe::git_repository_holding(folder) {
+            Some(repository) => Err(format!(
+                "The {what} folder {} is inside the git repository at {}. It holds your account's data, which must \
+                 stay outside every repository: name a folder somewhere else.",
+                folder.display(),
+                repository.display()
+            )),
+            None => Ok(()),
+        }
+    }
+
+    fn create_output(output: &Path) -> Result<(), String> {
+        let failed = |error| format!("Could not create the output folder {}: {error}", output.display());
+        std::fs::create_dir_all(output).map_err(failed)?;
+        // A link on the way can lead into a repository the path does not show.
+        outside_repositories("output", &output.canonicalize().map_err(failed)?)
+    }
+
+    fn keep_private(output: &Path) {
+        println!("The files in {} hold your own account's data: your feed, history,", output.display());
+        println!("subscriptions and playlists. Keep them on this machine, copy them nowhere, and delete them when");
+        println!("they are no longer needed.");
+    }
+
+    /// What the person types at a question. Nothing, when no one is there to
+    /// ask, and nothing is never a yes.
+    fn answer(question: &str) -> String {
+        print!("{question} ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        line.trim().to_string()
+    }
+
+    fn yes(question: &str) -> bool {
+        answer(&format!("{question} (y/n)")).eq_ignore_ascii_case("y")
+    }
+
+    fn said(answer: &str) -> &'static str {
+        match answer.to_ascii_lowercase().as_str() {
+            "y" => "yes",
+            "n" => "no",
+            _ => "not answered",
+        }
     }
 }
