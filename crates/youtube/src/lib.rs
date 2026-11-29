@@ -36,7 +36,7 @@ pub use channel::ChannelPage;
 pub use feed::{ChannelFeed, FeedError, FeedSource};
 pub use playlist::PlaylistPage;
 pub use search::SearchPage;
-pub use watch::Watch;
+pub use watch::{Comment, Watch};
 
 /// The handle the app keeps and clones into every request it spawns. A clone
 /// shares the connection pool and the client version.

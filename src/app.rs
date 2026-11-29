@@ -16,7 +16,7 @@ use eframe::egui::{
 use futures::StreamExt;
 use rusqlite::Connection;
 use rusttube_youtube::{
-    ChannelCard, ChannelFeed, ChannelPage, ChannelSummary, Chapter, FeedError, FeedSource, Page,
+    ChannelCard, ChannelFeed, ChannelPage, ChannelSummary, Chapter, Comment, FeedError, FeedSource, Page,
     PlaylistPage, RemotePlaylist, SearchPage, SearchResults, VideoCard, VideoDetail, Watch, YouTube,
 };
 use std::collections::{HashMap, HashSet};
@@ -122,6 +122,10 @@ enum Msg {
     ChannelMore(String, Page<VideoCard>),
     Detail(String, u64, Result<Box<Watch>, String>),
     Description(String, u64, Result<Box<VideoDetail>, String>),
+    /// A page of the comments under a video, or of the replies to the comment
+    /// whose id comes second, with the token it was asked for. The page is
+    /// `None` when comments are turned off.
+    Comments(String, Option<String>, String, Result<Option<Page<Comment>>, String>),
     SubAvatar(String, Option<String>),
     /// The avatar backfill ended. True when YouTube turned it away.
     AvatarsDone(bool),
@@ -132,6 +136,55 @@ enum Msg {
     UpdateCheck(Result<Option<Release>, String>),
     UpdateInstalled(Release, Result<(), String>),
     UpdateDownloaded(Release, Result<PathBuf, String>),
+}
+
+/// A list of comments that arrives a page at a time: the comments under a
+/// video, or the replies to one of them.
+#[derive(Default)]
+struct CommentList {
+    items: Vec<Comment>,
+    /// The token of the next page; `None` once every comment is here.
+    next: Option<String>,
+    /// The next page was asked for and has not arrived.
+    loading: bool,
+    /// Why the next page did not arrive. Asking again uses the same token.
+    failed: Option<String>,
+}
+
+impl CommentList {
+    /// A list whose first page is behind `token`.
+    fn starting(token: String) -> Self {
+        Self { next: Some(token), ..Default::default() }
+    }
+
+    /// The token to send now: the list has a next page and is not already
+    /// waiting for it.
+    fn ask(&mut self) -> Option<String> {
+        if self.loading {
+            return None;
+        }
+        let token = self.next.clone()?;
+        self.loading = true;
+        self.failed = None;
+        Some(token)
+    }
+
+    /// Takes the answer to `token`. One the list is not waiting for is
+    /// dropped: when a video is opened again while its comments load, the
+    /// answer to the first request is still on its way.
+    fn receive(&mut self, token: &str, result: Result<Page<Comment>, String>) {
+        if !self.loading || self.next.as_deref() != Some(token) {
+            return;
+        }
+        self.loading = false;
+        match result {
+            Ok(page) => {
+                self.items.extend(page.items);
+                self.next = page.next;
+            }
+            Err(error) => self.failed = Some(error),
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -829,6 +882,12 @@ pub struct App {
     detail_id: String,
     detail_request: u64,
     description: Load<String>,
+    /// The comments under the video `comments_for`, the one whose watch page
+    /// arrived last. `None` when they are turned off.
+    comments: Option<CommentList>,
+    comments_for: String,
+    /// The replies the user opened, by the id of the comment they answer.
+    replies: HashMap<String, CommentList>,
     history: Load<Vec<HistoryEntry>>,
     stats: Load<StatsOverview>,
     saved: Load<Vec<db::SavedEntry>>,
@@ -1067,6 +1126,9 @@ impl App {
             detail_id: String::new(),
             detail_request: 0,
             description: Load::Idle,
+            comments: None,
+            comments_for: String::new(),
+            replies: HashMap::new(),
             history: Load::Idle,
             stats: Load::Idle,
             saved: Load::Idle,
@@ -1704,6 +1766,36 @@ impl App {
                 .await
                 .unwrap_or_else(|_| Err("The video API timed out".into()));
             Msg::Detail(id, request, result.map(Box::new))
+        });
+    }
+
+    /// Starts the comments of the video whose watch page just arrived. A page
+    /// without a token for them means they are turned off.
+    fn start_comments(&mut self, id: &str, token: Option<String>) {
+        self.comments_for = id.to_string();
+        self.comments = token.map(CommentList::starting);
+        self.replies.clear();
+        self.load_comments(None);
+    }
+
+    /// Asks for the next page of the comments, or of the replies to the
+    /// comment `parent`. Comments are read without the account in every mode.
+    fn load_comments(&mut self, parent: Option<String>) {
+        let list = match &parent {
+            None => self.comments.as_mut(),
+            Some(comment) => self.replies.get_mut(comment),
+        };
+        let Some(token) = list.and_then(CommentList::ask) else {
+            return;
+        };
+        let youtube = self.youtube.clone();
+        let id = self.comments_for.clone();
+        self.spawn(async move {
+            let result = match &parent {
+                None => youtube.comments(&token).await,
+                Some(_) => youtube.replies(&token).await.map(Some),
+            };
+            Msg::Comments(id, parent, token, result)
         });
     }
 
@@ -3278,7 +3370,7 @@ impl App {
                 }
                 self.detail_chapters.clear();
                 if let Ok(watch) = result {
-                    let Watch { mut detail, chapters, .. } = *watch;
+                    let Watch { mut detail, chapters, comments, .. } = *watch;
                     if let Some(previous) = self.find_card(&id) {
                         if detail.card.channel_avatar.is_empty() {
                             detail.card.channel_avatar = previous.channel_avatar;
@@ -3290,6 +3382,7 @@ impl App {
                         }
                     }
                     self.detail_chapters = chapters;
+                    self.start_comments(&id, comments);
                     let card = detail.card.clone();
                     let has_description = !detail.description.trim().is_empty();
                     if has_description {
@@ -3310,6 +3403,23 @@ impl App {
                     }
                     Msg::Description(id, request, result.map(Box::new))
                 });
+            }
+            Msg::Comments(id, parent, token, result) => {
+                // The user has moved on to another video.
+                if id != self.comments_for {
+                    return;
+                }
+                let Some(result) = result.transpose() else {
+                    self.comments = None;
+                    return;
+                };
+                let list = match &parent {
+                    None => self.comments.as_mut(),
+                    Some(comment) => self.replies.get_mut(comment),
+                };
+                if let Some(list) = list {
+                    list.receive(&token, result);
+                }
             }
             Msg::Description(id, request, result) => {
                 if !self.expects_detail(&id, request) {
@@ -5821,6 +5931,64 @@ impl App {
         }
     }
 
+    /// The comments under the video, from the moment its watch page has said
+    /// whether there are any to load.
+    fn watch_comments(&mut self, ui: &mut Ui, id: &str) {
+        if self.comments_for != id {
+            return;
+        }
+        t::section(ui, "Comments");
+        let Some(comments) = &self.comments else {
+            ui.label(RichText::new("Comments are turned off").size(12.5).color(t::dim()));
+            return;
+        };
+        if comments.items.is_empty() && comments.next.is_none() {
+            ui.label(RichText::new("No comments yet").size(12.5).color(t::dim()));
+        }
+        // What the user asked for in this frame: the replies of a comment,
+        // and the list that should load its next page.
+        let mut opened = None;
+        let mut more = None;
+        for comment in &comments.items {
+            comment_row(ui, comment);
+            let replies = self.replies.get(&comment.id);
+            if replies.is_some() || comment.replies.is_some() {
+                ui.indent(("replies", &comment.id), |ui| match (replies, &comment.replies) {
+                    (Some(replies), _) => {
+                        for reply in &replies.items {
+                            comment_row(ui, reply);
+                        }
+                        if comments_footer(ui, replies, "Loading replies…", "Show more replies") {
+                            more = Some(Some(comment.id.clone()));
+                        }
+                    }
+                    (None, Some(token)) => {
+                        let label = if comment.reply_count.is_empty() {
+                            "Show replies".to_string()
+                        } else {
+                            format!("Show replies ({})", comment.reply_count)
+                        };
+                        if ui.link(RichText::new(label).size(12.0)).clicked() {
+                            opened = Some((comment.id.clone(), token.clone()));
+                        }
+                    }
+                    (None, None) => {}
+                });
+            }
+            ui.add_space(8.0);
+        }
+        if comments_footer(ui, comments, "Loading comments…", "Load more") {
+            more = Some(None);
+        }
+        if let Some((comment, token)) = opened {
+            self.replies.insert(comment.clone(), CommentList::starting(token));
+            more = Some(Some(comment));
+        }
+        if let Some(parent) = more {
+            self.load_comments(parent);
+        }
+    }
+
     fn open_summary(&mut self, card: &VideoCard, force: bool) {
         if !self.settings.ai_enabled {
             self.toast("AI summaries are off. Turn them on in Settings.");
@@ -6191,6 +6359,8 @@ impl App {
                     }
                     ui.add_space(10.0);
                     self.watch_summary(ui, &card);
+                    ui.add_space(10.0);
+                    self.watch_comments(ui, &id);
 
                 },
             );
@@ -9111,6 +9281,46 @@ fn sidebar_target(
     0.0
 }
 
+/// One comment: who wrote it, when, how many liked it, and what it says.
+fn comment_row(ui: &mut Ui, comment: &Comment) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(&comment.author).font(t::semibold(12.5)));
+        let mut meta = Vec::new();
+        if !comment.published.is_empty() {
+            meta.push(comment.published.clone());
+        }
+        if !comment.likes.is_empty() {
+            let noun = if comment.likes == "1" { "like" } else { "likes" };
+            meta.push(format!("{} {noun}", comment.likes));
+        }
+        ui.label(RichText::new(meta.join(" · ")).size(11.5).color(t::dim_2()));
+    });
+    ui.add(egui::Label::new(RichText::new(&comment.text).size(12.8)).wrap());
+    ui.add_space(4.0);
+}
+
+/// What ends a list of comments: a line while its next page is on its way,
+/// why that page did not arrive, or the way to ask for it. True when the user
+/// asked.
+fn comments_footer(ui: &mut Ui, list: &CommentList, loading: &str, more: &str) -> bool {
+    if list.loading {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(RichText::new(loading).size(11.5).color(t::dim_2()));
+        });
+        return false;
+    }
+    if let Some(error) = &list.failed {
+        return ui
+            .horizontal(|ui| {
+                ui.label(RichText::new(error).size(12.0).color(t::dim()));
+                ui.link("Retry").clicked()
+            })
+            .inner;
+    }
+    list.next.is_some() && t::quiet_button(ui, more).clicked()
+}
+
 /// True when the next page of a channel or a search should already be on its
 /// way: YouTube gave a token for one, and the end of the loaded grid is close
 /// to the bottom of the viewport.
@@ -9502,6 +9712,84 @@ mod tests {
         // another one.
         assert!(!wants_more_page(1000.0, 1100.0, true, true));
         assert!(!wants_more_page(1000.0, 1100.0, false, false));
+    }
+
+    fn comment(id: &str) -> Comment {
+        Comment {
+            id: id.into(),
+            author: "@someone".into(),
+            text: "A comment".into(),
+            likes: String::new(),
+            published: "1 day ago".into(),
+            replies: None,
+            reply_count: String::new(),
+        }
+    }
+
+    fn comment_page(ids: &[&str], next: Option<&str>) -> Result<Page<Comment>, String> {
+        Ok(Page { items: ids.iter().map(|id| comment(id)).collect(), next: next.map(str::to_owned) })
+    }
+
+    fn comment_ids(list: &CommentList) -> Vec<&str> {
+        list.items.iter().map(|comment| comment.id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_comment_list_grows_a_page_at_a_time() {
+        let mut list = CommentList::starting("first".into());
+        assert_eq!(list.ask().as_deref(), Some("first"));
+        // While that page is on its way, asking again sends nothing.
+        assert!(list.loading);
+        assert_eq!(list.ask(), None);
+
+        list.receive("first", comment_page(&["a", "b"], Some("second")));
+        assert_eq!(comment_ids(&list), ["a", "b"]);
+        assert!(!list.loading);
+        assert_eq!(list.ask().as_deref(), Some("second"));
+        list.receive("second", comment_page(&["c"], None));
+        assert_eq!(comment_ids(&list), ["a", "b", "c"]);
+
+        // The last page leaves nothing to ask for: no "Load more".
+        assert_eq!(list.next, None);
+        assert_eq!(list.ask(), None);
+        assert!(!list.loading);
+    }
+
+    /// A video opened twice in a row asks for its first comments twice.
+    #[test]
+    fn a_comment_list_drops_an_answer_it_is_not_waiting_for() {
+        let mut list = CommentList::starting("first".into());
+        list.ask();
+        list.receive("first", comment_page(&["a", "b"], Some("second")));
+        // The user asks for more, and the other first page arrives instead.
+        list.ask();
+        list.receive("first", comment_page(&["a", "b"], Some("second")));
+        assert_eq!(comment_ids(&list), ["a", "b"]);
+        assert!(list.loading);
+        list.receive("second", comment_page(&["c"], None));
+        assert_eq!(comment_ids(&list), ["a", "b", "c"]);
+
+        // Nothing was asked for, so nothing is taken.
+        list.receive("second", comment_page(&["c"], None));
+        assert_eq!(comment_ids(&list), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_comment_page_that_failed_can_be_asked_for_again() {
+        let mut list = CommentList::starting("first".into());
+        list.ask();
+        list.receive("first", comment_page(&["a"], Some("second")));
+        list.ask();
+        list.receive("second", Err("Could not connect to YouTube".into()));
+        // What was loaded stays, with the reason and the same token.
+        assert_eq!(comment_ids(&list), ["a"]);
+        assert_eq!(list.failed.as_deref(), Some("Could not connect to YouTube"));
+        assert!(!list.loading);
+
+        assert_eq!(list.ask().as_deref(), Some("second"));
+        assert_eq!(list.failed, None);
+        list.receive("second", comment_page(&["b"], None));
+        assert_eq!(comment_ids(&list), ["a", "b"]);
     }
 
     /// A search has one page that grows, so its scroll position belongs to
