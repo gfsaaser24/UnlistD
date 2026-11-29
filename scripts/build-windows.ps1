@@ -29,6 +29,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# A script error must not leave the caller looking at exit code 0.
+trap { Write-Host "build-windows.ps1: $_" -ForegroundColor Red; exit 1 }
 $target = "x86_64-pc-windows-gnu"
 $repo = Split-Path -Parent $PSScriptRoot
 $Deps = (Resolve-Path $Deps).Path
@@ -50,6 +52,10 @@ $env:PATH = @(
 $env:LIBMPV_DIR = Join-Path $Deps "libmpv"
 
 Set-Location $repo
+# cargo reports progress on stderr. Under "Stop", Windows PowerShell 5.1 treats
+# the first such line as a failure once output is redirected, so from here on
+# the exit code decides.
+$ErrorActionPreference = "Continue"
 $cargoArgs = @("--target", $target)
 if ($Release) { $cargoArgs += "--release" }
 
@@ -70,12 +76,13 @@ switch ($Action) {
         # The exe looks for these beside itself.
         Copy-Item (Join-Path $Deps "libmpv\libmpv-2.dll"), (Join-Path $Deps "yt-dlp\yt-dlp.exe") $out -Force
         if ($Sandbox) {
-            $sandbox = Join-Path $Deps "launch-sandbox"
-            New-Item -ItemType Directory -Force (Join-Path $sandbox "AppData\Roaming"), (Join-Path $sandbox "AppData\Local") | Out-Null
-            $env:APPDATA = Join-Path $sandbox "AppData\Roaming"
-            $env:LOCALAPPDATA = Join-Path $sandbox "AppData\Local"
-            $env:USERPROFILE = $sandbox
-            $env:HOME = $sandbox
+            # Not "$sandbox": PowerShell names ignore case, and that is the switch.
+            $profileRoot = Join-Path $Deps "launch-sandbox"
+            New-Item -ItemType Directory -Force (Join-Path $profileRoot "AppData\Roaming"), (Join-Path $profileRoot "AppData\Local") | Out-Null
+            $env:APPDATA = Join-Path $profileRoot "AppData\Roaming"
+            $env:LOCALAPPDATA = Join-Path $profileRoot "AppData\Local"
+            $env:USERPROFILE = $profileRoot
+            $env:HOME = $profileRoot
             Remove-Item Env:OneDrive, Env:OneDriveConsumer, Env:OneDriveCommercial -ErrorAction SilentlyContinue
         }
         & (Join-Path $out "rusttube.exe") @Rest
