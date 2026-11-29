@@ -47,7 +47,7 @@ The app was written for macOS and Windows but had only been released, never deve
 **Platform**
 
 - R1. The app builds, passes its tests and opens a window on Windows 10 and 11 x64 by following a recipe in the repository.
-- R2. Every push and pull request builds the app and runs its tests on a Windows runner, and runs the core module's tests on Linux.
+- R2. Every pull request, and every push to `main`, builds the app and runs its tests on a Windows runner, and runs the core module's tests on Linux. The repository is private, so branch pushes without a pull request do not spend runner minutes.
 - R3. The self-updater installs releases of this fork only.
 
 **Metadata from YouTube**
@@ -417,7 +417,7 @@ U13 and U14 depend on U18 only for `src/tools.rs`. If either runs first, it crea
 - **Files:** `scripts/build-windows.ps1` (new), `.github/workflows/ci.yml` (new), `src/update.rs`, `src/app.rs`, `README.md`.
 - **Approach:**
   1. Add a PowerShell script that takes a dependencies folder, sets `PATH` and `LIBMPV_DIR` for the session, and runs build or test for `x86_64-pc-windows-gnu`. It mirrors the recipe that already works on the Windows desktop (Appendix).
-  2. Add a CI workflow with three jobs. Linux runs the core crate's tests once U2 exists. Windows mirrors the `windows` job of `release.yml` and runs the build and the tests of the whole workspace. macOS compiles the app, nothing more. The workflow triggers on pushes and pull requests, has read-only permissions, uses no secrets and never `pull_request_target`.
+  2. Add a CI workflow with three jobs. Linux runs the core crate's tests once U2 exists. Windows mirrors the `windows` job of `release.yml` and runs the build and the tests of the whole workspace. macOS compiles the app, nothing more, and only when the workflow is started by hand. The workflow triggers per R2, has read-only permissions, uses no secrets and never `pull_request_target`.
   3. Point `REPO_OWNER`, `REPO_NAME` and `LATEST_RELEASE` in `src/update.rs` at `gfsaaser24/RustTube`. Accept a download only when its URL starts with the fork's release download prefix. Treat "no release yet" (404) as up to date.
   4. Fix the `float_literal_f32_fallback` warnings (`egui::Stroke::new(1.8, color)` and its neighbours). Rust 1.100 says they become hard errors.
 - **Execution note:** Mostly configuration. Prove it by a green CI run and a build through the script on the Windows desktop rather than by unit tests.
