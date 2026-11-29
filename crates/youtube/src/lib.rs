@@ -5,8 +5,9 @@
 //! the types it shows come from here. It has no GUI dependency, so it builds
 //! and tests on Linux, where the app itself cannot.
 //!
-//! Every request here is anonymous: the transport in `client.rs` has no way to
-//! attach a cookie or an `Authorization` header.
+//! Every request is anonymous unless the user signed in, and then only the
+//! calls for their own account carry the session: `client.rs` is the one
+//! place that can attach it, and the pages below have no signed variant.
 //!
 //! The calls are methods of [`YouTube`], one file per page of the app:
 //! `search.rs`, `watch.rs`, `channel.rs`, `playlist.rs`, `captions.rs`. A call
@@ -15,6 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::path::Path;
 use std::sync::Arc;
 
 mod captions;
@@ -24,6 +26,7 @@ mod feed;
 pub mod parse;
 mod playlist;
 mod search;
+mod session;
 pub mod text;
 mod watch;
 
@@ -38,11 +41,91 @@ pub use watch::Watch;
 #[derive(Clone)]
 pub struct YouTube {
     client: Arc<client::Client>,
+    /// The signed-in user's session, shared by every clone. The pages of the
+    /// app that anyone can see never ask for it.
+    session: Arc<session::Session>,
 }
 
 impl YouTube {
     pub fn new() -> Self {
-        Self { client: Arc::new(client::Client::new()) }
+        Self { client: Arc::new(client::Client::new()), session: Arc::new(session::Session::new()) }
+    }
+
+    pub fn session_state(&self) -> SessionState {
+        self.session.state()
+    }
+
+    /// Picks up the session an earlier launch stored in `folder`, without
+    /// asking YouTube anything. With no stored session the state stays as it
+    /// is.
+    pub fn load_session(&self, folder: &Path) -> SessionState {
+        let state = self.session.load(folder);
+        if state != SessionState::Private {
+            self.client.reset_visitor();
+        }
+        state
+    }
+
+    /// Signs in with the cookies of a browser that is signed in to YouTube,
+    /// given as the text of a Netscape cookie file, and stores the session in
+    /// `folder`. YouTube's home page is fetched once with them: it says
+    /// whether they are a sign-in, and whose. Until that has succeeded nothing
+    /// is stored and the state does not change.
+    pub async fn sign_in(&self, cookies: &str, folder: &Path) -> Result<(), String> {
+        let candidate = session::Session::from_netscape(cookies)?;
+        let home = client::signed_get(&self.client, &candidate, "https://www.youtube.com/").await?;
+        self.complete_sign_in(candidate, session::parse_bootstrap(&home)?, folder)
+    }
+
+    fn complete_sign_in(
+        &self,
+        candidate: session::Session,
+        bootstrap: session::Bootstrap,
+        folder: &Path,
+    ) -> Result<(), String> {
+        self.session.adopt(candidate, bootstrap, folder)?;
+        self.client.reset_visitor();
+        Ok(())
+    }
+
+    /// Back to Private. The cookies are dropped and the session folder is
+    /// deleted with every file in it; an error means only that deleting
+    /// failed.
+    pub fn sign_out(&self) -> Result<(), String> {
+        let deleted = self.session.sign_out();
+        self.client.reset_visitor();
+        deleted
+    }
+
+    /// One InnerTube call as the signed-in user. The number beside the answer
+    /// is for [`YouTube::session_ended`].
+    // U20 and U10 make the first signed calls.
+    #[allow(dead_code)]
+    pub(crate) async fn signed_call(&self, endpoint: &str, body: Value) -> Result<(Value, u64), String> {
+        client::signed_call(&self.client, &self.session, endpoint, body).await
+    }
+
+    /// A page fetched with the session's cookies. Only the addresses that
+    /// report what was watched are allowed, and the home page.
+    // U11 sends the history pings with this.
+    #[allow(dead_code)]
+    pub(crate) async fn signed_get(&self, url: &str) -> Result<String, String> {
+        client::signed_get(&self.client, &self.session, url).await
+    }
+
+    /// Whether `answer` to a signed call is the page YouTube shows someone who
+    /// is not signed in, given how many `items` were read from it. If it is,
+    /// the session that asked is Expired from here on.
+    // U10 passes every signed list through this.
+    #[allow(dead_code)]
+    pub(crate) fn session_ended(&self, answer: &Value, items: usize, epoch: u64) -> bool {
+        if !session::is_signed_out_page(answer, items) {
+            return false;
+        }
+        if self.session.expire(epoch) {
+            self.client.reset_visitor();
+        }
+        true
     }
 
     /// One anonymous InnerTube call: `endpoint` is the path after
@@ -66,6 +149,18 @@ impl Default for YouTube {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Whose YouTube the app shows. It says which mode the app is in and holds
+/// nothing of the session itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionState {
+    /// No account: nothing the app sends says who is asking.
+    Private,
+    SignedIn,
+    /// Signed in with a session YouTube no longer accepts. Requests go out as
+    /// in `Private` until the user signs in again or signs out.
+    Expired,
 }
 
 /// Video ids end up in URLs, command lines and folder names, and they reach the
@@ -202,7 +297,8 @@ pub(crate) fn thumbnail(id: &str) -> String {
 
 /// A captured response from `tests/fixtures`. Each is a real anonymous
 /// answer cut down to a few entries, without tracking tokens, menus, or
-/// anything that named the machine it was captured on.
+/// anything that named the machine it was captured on. `bootstrap.html` is the
+/// exception: it is written by hand, with made-up ids.
 #[cfg(test)]
 pub(crate) fn fixture_text(name: &str) -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
