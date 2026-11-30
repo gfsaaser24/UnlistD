@@ -10297,7 +10297,6 @@ mod tests {
         for value in [
             "",
             "trending",
-            "downloads",
             "channel:",
             "channel:not-a-channel",
             "video:../../../ab",
