@@ -458,6 +458,7 @@ fn each_line(pipe: impl Read, mut each: impl FnMut(&str)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     fn text(args: &[OsString]) -> Vec<String> {
         args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect()
@@ -787,6 +788,195 @@ mod tests {
             assert!(folder.ends_with(Path::new("Videos").join("RustTube")), "{}", folder.display());
         } else {
             assert!(folder.ends_with(Path::new("Movies").join("RustTube")), "{}", folder.display());
+        }
+    }
+
+    // ------------------------------------------------------ real downloads
+    //
+    // Run by hand on a machine with yt-dlp, ffmpeg and a network:
+    // `cargo test <name> -- --ignored --nocapture`.
+
+    /// The row every real download is given. Its temp folder is `.rusttube-7`.
+    const REAL_ROW: i64 = 7;
+
+    /// A download by the worker the app starts, with the real yt-dlp and
+    /// ffmpeg, into a folder of its own. Dropping it ends the download and
+    /// removes the folder, so a failed assertion leaves nothing behind.
+    struct RealDownload {
+        folder: PathBuf,
+        handle: Handle,
+        events: std::sync::mpsc::Receiver<Event>,
+    }
+
+    impl RealDownload {
+        fn start(name: &str, video_id: &str, max_height: u32) -> RealDownload {
+            let ffmpeg = tools::locate("ffmpeg")
+                .expect("this test needs ffmpeg: put ffmpeg.exe next to the test program or on PATH");
+            let folder = scratch(name);
+            let (sender, events) = std::sync::mpsc::channel();
+            let request = Request {
+                row_id: REAL_ROW,
+                video_id: video_id.to_string(),
+                folder: folder.clone(),
+                max_height,
+                ytdlp: tools::ytdlp(),
+                ffmpeg,
+            };
+            let handle = super::start(request, move |event| {
+                let _ = sender.send(event);
+            });
+            RealDownload { folder, handle, events }
+        }
+
+        /// The worker's next event, or `None` when it sent none by `deadline`.
+        fn next(&self, deadline: Instant) -> Option<Event> {
+            self.events.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()
+        }
+
+        /// Where the worker keeps this download's unfinished files.
+        fn temp(&self) -> PathBuf {
+            self.folder.join(format!(".rusttube-{REAL_ROW}"))
+        }
+    }
+
+    impl Drop for RealDownload {
+        fn drop(&mut self) {
+            self.handle.cancel();
+            // Windows can hold a file for a moment after its process has ended.
+            for _ in 0..25 {
+                let _ = std::fs::remove_dir_all(&self.folder);
+                if !self.folder.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+
+    fn ending(outcome: &Outcome) -> String {
+        match outcome {
+            Outcome::Done(file) => format!("Done({})", file.display()),
+            Outcome::Failed(error) => format!("Failed({error})"),
+            Outcome::Cancelled => "Cancelled".to_string(),
+        }
+    }
+
+    /// The ids of the running processes with this image name.
+    #[cfg(windows)]
+    fn process_ids(image: &str) -> std::collections::BTreeSet<u32> {
+        let output = Command::new("tasklist")
+            .args(["/FO", "CSV", "/NH", "/FI", &format!("IMAGENAME eq {image}")])
+            .output()
+            .expect("tasklist runs");
+        assert!(output.status.success(), "tasklist failed: {}", String::from_utf8_lossy(&output.stderr));
+        // One process a line: "yt-dlp.exe","1234","Console","1","12,345 K".
+        // With none running the one line is a sentence without a comma.
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.split(',').nth(1)?.trim_matches('"').parse().ok())
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "downloads a real video with yt-dlp and ffmpeg"]
+    fn a_real_video_is_downloaded_as_an_mp4_in_the_download_folder() {
+        let started = Instant::now();
+        // "Me at the zoo": nineteen seconds long and public.
+        let download = RealDownload::start("real", "jNQXAC9IVRw", 360);
+        let deadline = started + Duration::from_secs(300);
+        let mut percents = Vec::new();
+        let outcome = loop {
+            match download.next(deadline) {
+                Some(Event::Progress(progress)) => percents.push(progress.percent),
+                Some(Event::Finished(outcome)) => break outcome,
+                None => panic!("the worker reported no ending within five minutes ({} progress events)", percents.len()),
+            }
+        };
+        let elapsed = started.elapsed();
+        let Outcome::Done(file) = outcome else {
+            panic!("the download ended as {}", ending(&outcome));
+        };
+        assert!(file.is_file(), "{} is not a file", file.display());
+        let size = std::fs::metadata(&file).unwrap().len();
+        eprintln!(
+            "saved {:?}, {size} bytes, after {} progress events, in {:.1} s",
+            file.file_name().unwrap_or_default(),
+            percents.len(),
+            elapsed.as_secs_f32()
+        );
+
+        assert!(percents.iter().any(|percent| (0.0..=100.0).contains(percent)), "{percents:?}");
+        // Compared as the system resolves them: the temp folder can be
+        // spelled with a short name that yt-dlp need not keep.
+        assert_eq!(
+            file.canonicalize().unwrap().parent(),
+            Some(download.folder.canonicalize().unwrap().as_path()),
+            "{} is not directly inside {}",
+            file.display(),
+            download.folder.display()
+        );
+        assert!(size > 100 * 1024, "{size} bytes");
+        assert_eq!(file.extension().and_then(|extension| extension.to_str()), Some("mp4"), "{}", file.display());
+        assert!(!download.temp().exists(), "{} was left behind", download.temp().display());
+    }
+
+    #[test]
+    #[ignore = "downloads part of a real video with yt-dlp and ffmpeg"]
+    fn cancelling_a_real_download_ends_yt_dlp_and_removes_its_temp_folder() {
+        #[cfg(windows)]
+        let before = [process_ids("yt-dlp.exe"), process_ids("ffmpeg.exe")];
+        // Three hours long at 1080p: it cannot finish before it is cancelled.
+        let download = RealDownload::start("real-cancel", "rQ_J9WH6CGk", 1080);
+        let first = match download.next(Instant::now() + Duration::from_secs(60)) {
+            Some(Event::Progress(progress)) => progress,
+            Some(Event::Finished(outcome)) => panic!("the download ended before any progress, as {}", ending(&outcome)),
+            None => panic!("no progress arrived within 60 seconds of starting the download"),
+        };
+        eprintln!("downloading: {first:?}");
+        assert!(download.temp().is_dir(), "{} is not there while downloading", download.temp().display());
+        #[cfg(windows)]
+        {
+            let running: Vec<u32> = process_ids("yt-dlp.exe").difference(&before[0]).copied().collect();
+            eprintln!("yt-dlp.exe processes started for this download: {running:?}");
+            // Without one, finding none after the cancel would prove nothing.
+            assert!(!running.is_empty(), "the process list shows no yt-dlp.exe for a download that is running");
+        }
+
+        let cancelled = Instant::now();
+        download.handle.cancel();
+        let deadline = cancelled + Duration::from_secs(15);
+        let outcome = loop {
+            match download.next(deadline) {
+                Some(Event::Progress(_)) => {}
+                Some(Event::Finished(outcome)) => break outcome,
+                None => panic!("the worker reported no ending within 15 seconds of the cancel"),
+            }
+        };
+        eprintln!("ended as {} {:.2} s after the cancel", ending(&outcome), cancelled.elapsed().as_secs_f32());
+        assert!(matches!(outcome, Outcome::Cancelled), "the download ended as {}", ending(&outcome));
+
+        assert!(!download.temp().exists(), "{} was left behind", download.temp().display());
+        let left: Vec<PathBuf> = std::fs::read_dir(&download.folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        eprintln!("left in the download folder: {left:?}");
+        let finished: Vec<&PathBuf> = left
+            .iter()
+            .filter(|path| path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("mp4")))
+            .collect();
+        assert!(finished.is_empty(), "a cancelled download left {finished:?}");
+
+        #[cfg(windows)]
+        {
+            std::thread::sleep(Duration::from_secs(3));
+            for (image, before) in ["yt-dlp.exe", "ffmpeg.exe"].into_iter().zip(&before) {
+                // Only the ones that started during this test: another
+                // download on this machine is not this test's to judge.
+                let running: Vec<u32> = process_ids(image).difference(before).copied().collect();
+                eprintln!("{image} processes still running three seconds after the cancel: {running:?}");
+                assert!(running.is_empty(), "{image} outlived the cancel: {running:?}");
+            }
         }
     }
 }
