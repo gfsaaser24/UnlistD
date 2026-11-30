@@ -363,8 +363,13 @@ fn run(request: &Request, control: &Mutex<Control>, report: &impl Fn(Event)) -> 
     }
 
     let mut command = Command::new(&request.ytdlp);
+    // yt-dlp.exe unpacks itself into the system temp folder and cannot tidy
+    // up when it is ended, so a cancel would leave a copy behind each time.
+    // Unpacked into the entry's own temp folder, it is removed with it.
     command
         .args(&args)
+        .env("TEMP", &temp)
+        .env("TMP", &temp)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
