@@ -124,6 +124,14 @@ decode video in the built-in player and in previews: **Auto** lets it, **Off**
 decodes on the processor, for a machine where the picture goes black or
 stutters. The choice stays on the device and applies at once.
 
+On Windows, Auto copies each decoded frame back from the graphics card
+(`hwdec=auto-copy`). Checked on one machine (Core i9-13900KS, RTX 4090,
+2026-11-29) with a 4K 60 fps video played for a minute at 1080p and at 2160p,
+Auto and Off were equally smooth: one to three dropped frames either way, none
+skipped by the decoder, no black or broken picture. Auto used a little more
+processor time at 1080p and a little less at 2160p, so on a fast processor the
+two differ little; a slower one should gain more from Auto at 1440p and above.
+
 Live streams play through the same built-in path, with no resume point, chapters
 or SponsorBlock lookup, and a stream that has not started shows when it is
 scheduled instead of trying to play. When
