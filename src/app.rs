@@ -1079,6 +1079,13 @@ impl App {
         // No download survives the app: what the last session left waiting or
         // running is listed as interrupted, with Retry.
         let _ = db::interrupt_downloads(&conn, db::now_ms());
+        // Debug aid: RUSTTUBE_SET="quality=2160,hardware_decoding=off" stores
+        // those settings before they are read, for a launch nobody can click in.
+        if let Ok(pairs) = std::env::var("RUSTTUBE_SET") {
+            for (key, value) in pairs.split(',').filter_map(|pair| pair.split_once('=')) {
+                let _ = db::set_setting(&conn, key.trim(), value.trim());
+            }
+        }
         let download_folder = db::get_setting(&conn, "download_folder")
             .filter(|folder| !folder.trim().is_empty())
             .map(PathBuf::from)
