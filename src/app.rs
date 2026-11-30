@@ -895,13 +895,13 @@ pub struct App {
     /// it until the details arrive, so a video opens the same way from every
     /// list, including ones `find_card` does not search.
     opened: Option<VideoCard>,
-    hover_card: Option<(String, Instant)>,
+    /// The video the pointer rests on, since when, and whether its watch
+    /// page was asked for: once per rest, so a fetch that fails is not sent
+    /// again on every frame.
+    hover_card: Option<(String, Instant, bool)>,
     /// The video under the pointer in this frame, whether it is live, and
     /// where its preview starts when the pointer is on its thumbnail.
     hover_now: Option<(String, bool, Option<f64>)>,
-    /// The watch page of the video the pointer rests on was asked for. Once
-    /// per rest, so a fetch that fails is not sent again on every frame.
-    hover_asked: bool,
     /// Watch pages fetched on hover or on open, kept for five minutes.
     details: DetailCache,
     preview_id: Option<String>,
@@ -1238,7 +1238,6 @@ impl App {
             opened: None,
             hover_card: None,
             hover_now: None,
-            hover_asked: false,
             details: DetailCache::default(),
             preview_id: None,
             avatar_requests: HashSet::new(),
@@ -1551,13 +1550,13 @@ impl App {
         self.recommended_pending = true;
         let youtube = self.youtube.clone();
         self.spawn(async move {
+            // The seeds are asked together; their answers are read in seed order.
+            let answers = futures::future::join_all(seeds.iter().map(|seed| youtube.search_terms(seed))).await;
             let mut terms: Vec<String> = Vec::new();
-            for seed in seeds {
-                if let Ok(found) = youtube.search_terms(&seed).await {
-                    for term in found {
-                        if !terms.iter().any(|existing| existing.eq_ignore_ascii_case(&term)) {
-                            terms.push(term);
-                        }
+            for found in answers.into_iter().flatten() {
+                for term in found {
+                    if !terms.iter().any(|existing| existing.eq_ignore_ascii_case(&term)) {
+                        terms.push(term);
                     }
                 }
             }
@@ -2844,9 +2843,8 @@ impl App {
         self.subs = self
             .with_db(|conn| db::list_subscriptions(conn))
             .unwrap_or_default();
-        // An avatar saved while an instance supplied the metadata can point at
-        // that instance's image proxy. It counts as missing: it is not fetched
-        // from there, and the backfill replaces it.
+        // An avatar that is not on one of YouTube's image hosts counts as
+        // missing: it is not fetched, and the backfill replaces it.
         for sub in &mut self.subs {
             if !is_youtube_image(&sub.channel_avatar) {
                 sub.channel_avatar.clear();
@@ -3315,21 +3313,22 @@ impl App {
         // Without this the end of the frame takes the pointer to have left,
         // and restarts the timer. A hovered thumbnail adds its preview after.
         self.hover_now = Some((id.to_string(), live, None));
-        if self.hover_card.as_ref().map(|(hovered, _)| hovered.as_str()) != Some(id) {
-            self.hover_card = Some((id.to_string(), Instant::now()));
-            self.hover_asked = false;
+        if self.hover_card.as_ref().map(|(hovered, ..)| hovered.as_str()) != Some(id) {
+            self.hover_card = Some((id.to_string(), Instant::now(), false));
         }
-        let rested = self
-            .hover_card
-            .as_ref()
-            .is_some_and(|(_, since)| since.elapsed() >= Duration::from_millis(140));
-        if rested && !self.hover_asked {
-            self.hover_asked = true;
+        let mut ask = false;
+        if let Some((_, since, asked)) = &mut self.hover_card {
+            if !*asked && since.elapsed() >= Duration::from_millis(140) {
+                *asked = true;
+                ask = true;
+            }
+        }
+        if ask {
             self.fetch_detail(id);
         }
         let height = self.player.quality.height();
         if !live && self.streams.get(id, height).is_none() {
-            if let Some((_, since)) = &self.hover_card {
+            if let Some((_, since, _)) = &self.hover_card {
                 if since.elapsed() >= Duration::from_millis(140)
                     && !self.prefetched.contains(&(id.to_string(), height))
                 {
@@ -3377,7 +3376,7 @@ impl App {
             return;
         }
         let elapsed = match &self.hover_card {
-            Some((hovered, since)) if hovered == &id => since.elapsed(),
+            Some((hovered, since, _)) if hovered == &id => since.elapsed(),
             _ => {
                 self.stop_preview();
                 return;
@@ -10296,7 +10295,7 @@ fn feed_row(card: &VideoCard, exact: bool) -> db::FeedVideo {
 /// time, because the row may be days old.
 fn feed_card(video: db::FeedVideo, channel_avatar: &str) -> VideoCard {
     VideoCard {
-        thumbnail: format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", video.video_id),
+        thumbnail: rusttube_youtube::thumbnail(&video.video_id),
         published: if video.published > 0 {
             t::format_relative(video.published * 1000)
         } else {
@@ -10713,7 +10712,7 @@ mod tests {
         }
         for url in [
             "",
-            // What an instance's image proxy handed out.
+            // Image hosts that are not YouTube's own.
             "https://proxy.example.org/abc=s176?host=yt3.ggpht.com",
             "https://instance.example/ggpht/abc=s176",
             // The name of a YouTube host inside another host's name.
@@ -10857,10 +10856,10 @@ mod tests {
             .expect("a stamp")
     }
 
-    /// The pace the plan sets: eight feed requests in flight, two per
-    /// channel, and three Videos tabs.
+    /// A refresh keeps eight feed requests in flight, two per channel, and
+    /// three Videos tabs.
     #[test]
-    fn a_refresh_is_paced_as_planned() {
+    fn a_refresh_keeps_eight_feed_requests_and_three_tabs_in_flight() {
         assert_eq!(FEED_RSS_CHANNELS * 2, 8);
         assert_eq!(FEED_TAB_CHANNELS, 3);
         assert_eq!(FEED_LIMIT, 200);

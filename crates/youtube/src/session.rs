@@ -16,7 +16,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-const ORIGIN: &str = "https://www.youtube.com";
+pub(crate) const ORIGIN: &str = "https://www.youtube.com";
 
 /// The two files of a session folder: the cookies, and the values the home
 /// page gave at sign-in.
@@ -1004,7 +1004,7 @@ SAPISID3PHASH 1700000000_898be6c615e322770fcdc5dd5d0a8a799ff7f1d6_u";
         assert_eq!(parse_bootstrap("<html></html>").err().as_deref(), Some("YouTube sent an unreadable answer"));
     }
 
-    /// KTD8: what can be printed ends up in a log sooner or later.
+    /// What can be printed ends up in a log sooner or later.
     #[test]
     fn nothing_here_can_be_printed_or_serialized() {
         let source = include_str!("session.rs");

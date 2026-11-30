@@ -34,7 +34,7 @@ const TTL: Duration = Duration::from_secs(45 * 60);
 pub const DEFAULT_MAX_HEIGHT: u32 = 1080;
 
 /// How long Streamlink gets to print a URL before the built-in path takes
-/// over (KTD15).
+/// over.
 const STREAMLINK_LIMIT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Debug)]
@@ -241,7 +241,7 @@ async fn resolve_with(
     let request = id.to_string();
     // Streamlink first, where it may run. Whatever goes wrong with it, the
     // steps below are what would have run without it.
-    let streamlink = {
+    let streamlink = if streamlink_may_run(&options) {
         let request = request.clone();
         tokio::task::spawn_blocking(move || {
             let program = streamlink_program(&options, || crate::tools::locate("streamlink"))?;
@@ -250,6 +250,8 @@ async fn resolve_with(
         .await
         .ok()
         .flatten()
+    } else {
+        None
     };
     if let Some(video) = streamlink {
         log_timing("stream resolution total", started);
@@ -313,24 +315,25 @@ async fn resolve_with(
         .map_err(NoStream::Failed)
 }
 
-/// The Streamlink to resolve with, when it may run at all (KTD15): only for a
-/// play, only of a video already known to be live, and only while the user's
-/// setting allows it. A hover never starts it, and it is looked for only once
-/// everything else allows it.
+/// Whether Streamlink may run at all: only for a play, only of a video
+/// already known to be live, and only while the user's setting allows it. A
+/// hover never starts it.
+fn streamlink_may_run(options: &Options) -> bool {
+    options.intent == Intent::Play && options.known_live && options.streamlink
+}
+
+/// The Streamlink to resolve with. It is looked for only once everything
+/// else allows it.
 fn streamlink_program(
     options: &Options,
     locate: impl FnOnce() -> Option<PathBuf>,
 ) -> Option<PathBuf> {
-    if options.intent == Intent::Play && options.known_live && options.streamlink {
-        locate()
-    } else {
-        None
-    }
+    if streamlink_may_run(options) { locate() } else { None }
 }
 
 /// Streamlink's arguments. `--no-config` comes first: the user's own
 /// Streamlink configuration can hold cookies and headers, and streams are
-/// always asked for anonymously (KTD11). `None` for anything that is not a
+/// always asked for anonymously. `None` for anything that is not a
 /// video id, which reaches the app from the sync file and library imports too
 /// and ends up on this command line.
 fn streamlink_args(id: &str, max_height: u32) -> Option<Vec<String>> {
@@ -692,7 +695,7 @@ struct Variant {
     audio_group: Option<String>,
 }
 
-/// Where a variant stands among those at or below the height cap (KTD16). The
+/// Where a variant stands among those at or below the height cap. The
 /// fields are in the order they count, so the derived ordering is the ranking.
 /// A variant that leaves an attribute out gets its lowest value (SDR for the
 /// range), so a playlist that states none of them is ranked by height alone.
@@ -1340,7 +1343,7 @@ https://host/avc1-1440p30/index.m3u8
     }
 
     /// The user's own Streamlink configuration can hold cookies and headers,
-    /// and none of them may reach YouTube from here (KTD11, KTD15).
+    /// and none of them may reach YouTube from here.
     #[test]
     fn streamlink_is_told_to_read_no_configuration_and_given_no_cookie_or_header() {
         let args = streamlink_args("dQw4w9WgXcQ", 720).expect("a valid id");

@@ -101,7 +101,7 @@ impl YouTube {
 
     /// One InnerTube call as the signed-in user. The number beside the answer
     /// is for [`YouTube::session_ended`].
-    // U20 and U10 make the first signed calls.
+    // The app makes no signed call yet; `account::probe` does.
     #[allow(dead_code)]
     pub(crate) async fn signed_call(&self, endpoint: &str, body: Value) -> Result<(Value, u64), String> {
         client::signed_call(&self.client, &self.session, endpoint, body).await
@@ -109,7 +109,7 @@ impl YouTube {
 
     /// A page fetched with the session's cookies. Only the addresses that
     /// report what was watched are allowed, and the home page.
-    // U11 sends the history pings with this.
+    // The app makes no signed call yet; `account::probe` does.
     #[allow(dead_code)]
     pub(crate) async fn signed_get(&self, url: &str) -> Result<String, String> {
         client::signed_get(&self.client, &self.session, url).await
@@ -118,7 +118,7 @@ impl YouTube {
     /// Whether `answer` to a signed call is the page YouTube shows someone who
     /// is not signed in, given how many `items` were read from it. If it is,
     /// the session that asked is Expired from here on.
-    // U10 passes every signed list through this.
+    // The app reads no signed list yet; `account::probe` does.
     #[allow(dead_code)]
     pub(crate) fn session_ended(&self, answer: &Value, items: usize, epoch: u64) -> bool {
         if !session::is_signed_out_page(answer, items) {
@@ -293,7 +293,7 @@ pub struct Page<T> {
 }
 
 /// The address the app has always stored on a card for its thumbnail.
-pub(crate) fn thumbnail(id: &str) -> String {
+pub fn thumbnail(id: &str) -> String {
     format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg")
 }
 

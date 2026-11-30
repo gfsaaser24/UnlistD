@@ -14,7 +14,7 @@
 //! for what is not an InnerTube call.
 
 use crate::parse::unix_now;
-use crate::session::Session;
+use crate::session::{ORIGIN, Session};
 use reqwest::Method;
 use reqwest::header::{HeaderMap, SET_COOKIE};
 use reqwest::redirect::Policy;
@@ -23,7 +23,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const ORIGIN: &str = "https://www.youtube.com";
 
 /// The web client's version when this build was written. YouTube refuses
 /// versions that are too old, so each launch asks for the current one once.
@@ -136,9 +135,7 @@ pub(crate) async fn signed_get(client: &Client, session: &Session, url: &str) ->
         Request { url: url.to_string(), headers: vec![("User-Agent", USER_AGENT.to_string())], body: String::new() };
     let signed = sign(&Method::GET, &mut request, session, unix_now())?;
     let (status, text) = send_signed(client, session, Method::GET, request, &signed).await?;
-    if !(200..300).contains(&status) {
-        return Err(format!("YouTube answered HTTP {status}"));
-    }
+    ensure_success(status)?;
     Ok(text)
 }
 
@@ -159,10 +156,19 @@ async fn fetch(client: &Client, url: &str, user_agent: &str) -> Result<String, S
     let request = client.http.get(url).header("User-Agent", user_agent);
     let response = request.send().await.map_err(|error| transport_error(&error))?;
     let status = response.status().as_u16();
-    if !(200..300).contains(&status) {
-        return Err(format!("YouTube answered HTTP {status}"));
-    }
+    ensure_success(status)?;
     response.text().await.map_err(|error| transport_error(&error))
+}
+
+/// Every refused request is worded the same way, and `http_status` reads the
+/// number back, so the two stay next to each other.
+pub(crate) fn ensure_success(status: u16) -> Result<(), String> {
+    if (200..300).contains(&status) { Ok(()) } else { Err(format!("YouTube answered HTTP {status}")) }
+}
+
+/// The HTTP status in an error `ensure_success` made.
+pub(crate) fn http_status(error: &str) -> Option<u16> {
+    error.strip_prefix("YouTube answered HTTP ")?.parse().ok()
 }
 
 /// Sends a request. A 429 or 403 is tried once more after a short pause;
@@ -348,9 +354,7 @@ fn apply_signed_response_headers(client: &Client, session: &Session, signed: &Si
 /// Step three. The error never repeats the address or what YouTube sent back:
 /// it is shown to the user as it is.
 fn parse_body(status: u16, body: &str) -> Result<Value, String> {
-    if !(200..300).contains(&status) {
-        return Err(format!("YouTube answered HTTP {status}"));
-    }
+    ensure_success(status)?;
     serde_json::from_str(body).map_err(|_| "YouTube sent an unreadable answer".to_string())
 }
 
@@ -607,7 +611,7 @@ mod tests {
         assert_eq!(client.version(), "2.20270101.00.00");
     }
 
-    /// Covers AE8. The list of KTD19 is the whole of where a session may go.
+    /// The list is the whole of where a session may go.
     #[test]
     fn signs_only_the_destinations_on_the_list() {
         let granted = |method: Method, url: &str| {
@@ -882,7 +886,7 @@ mod tests {
         assert!(completed.is_ok() && stored && signed_out.is_ok() && deleted);
     }
 
-    /// KTD19: one function sets the account headers. Outside the tests this
+    /// One function sets the account headers. Outside the tests this
     /// file names each of them once, and that is in `sign`.
     #[test]
     fn names_each_account_header_once() {

@@ -267,7 +267,7 @@ pub mod probe {
             serde_json::from_str(text).expect("the test's own JSON")
         }
 
-        /// The Appendix of the plan, "InnerTube requests".
+        /// Each action goes to its own path with the body YouTube expects.
         #[test]
         fn sends_the_documented_body_to_the_documented_path() {
             let documented = [

@@ -345,13 +345,11 @@ pub(crate) fn walk<'a>(value: &'a Value, visit: &mut impl FnMut(&'a serde_json::
 
 /// The first value stored under `key`, wherever it sits in `value`.
 pub(crate) fn find<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
-    let mut found = None;
-    walk(value, &mut |object| {
-        if found.is_none() {
-            found = object.get(key);
-        }
-    });
-    found
+    match value {
+        Value::Object(map) => map.get(key).or_else(|| map.values().find_map(|v| find(v, key))),
+        Value::Array(items) => items.iter().find_map(|v| find(v, key)),
+        _ => None,
+    }
 }
 
 /// The channel a watch page or a playlist page says it belongs to.

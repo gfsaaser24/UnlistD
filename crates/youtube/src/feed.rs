@@ -7,6 +7,7 @@
 //! the size and only says "3 weeks ago".
 
 use crate::channel::ChannelPage;
+use crate::client::http_status;
 use crate::parse::unix_date;
 use crate::{VideoCard, YouTube, is_channel_id, is_video_id, thumbnail};
 
@@ -111,16 +112,16 @@ enum Feeds {
 fn both_feeds(channel: &str, videos: Result<String, String>, live: Result<String, String>) -> Feeds {
     let read = |answer: Result<String, String>| answer.and_then(|xml| parse_feed(&xml, channel));
     match (read(videos), read(live)) {
-        (Err(error), _) | (_, Err(error)) if status(&error) == Some(429) => Feeds::Blocked,
+        (Err(error), _) | (_, Err(error)) if http_status(&error) == Some(429) => Feeds::Blocked,
         (Ok(mut videos), Ok(streams)) => {
             videos.extend(streams);
             videos.sort_by_key(|card| std::cmp::Reverse(card.published_unix));
             Feeds::Answered(videos)
         }
         (Ok(videos), Err(_)) => Feeds::Answered(videos),
-        (Err(error), _) if status(&error) != Some(404) => Feeds::Failed(error),
+        (Err(error), _) if http_status(&error) != Some(404) => Feeds::Failed(error),
         (Err(_), Ok(streams)) => Feeds::Answered(streams),
-        (Err(_), Err(error)) if status(&error) == Some(404) => Feeds::BothMissing,
+        (Err(_), Err(error)) if http_status(&error) == Some(404) => Feeds::BothMissing,
         (Err(_), Err(error)) => Feeds::Failed(error),
     }
 }
@@ -144,13 +145,7 @@ fn from_tab(page: Result<ChannelPage, String>) -> Result<ChannelFeed, FeedError>
 }
 
 fn failure(error: String) -> FeedError {
-    if status(&error) == Some(429) { FeedError::Blocked } else { FeedError::Failed(error) }
-}
-
-/// The HTTP status in an error of the transport, which words every refused
-/// request as "YouTube answered HTTP 404".
-fn status(error: &str) -> Option<u16> {
-    error.strip_prefix("YouTube answered HTTP ")?.parse().ok()
+    if http_status(&error) == Some(429) { FeedError::Blocked } else { FeedError::Failed(error) }
 }
 
 /// The videos of one feed, in the feed's order, which is newest first.
@@ -197,6 +192,9 @@ fn element<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
 /// Text as it was before XML escaped it. `&amp;` goes last, so that an
 /// escaped `&lt;` in a title is not read as `<`.
 fn unescape(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_owned();
+    }
     text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
 }
 
@@ -227,7 +225,7 @@ mod tests {
     const RICK: &str = "UCuAXFkgsw1L7xaCfnd5JJOw";
 
     fn refused(status: u16) -> Result<String, String> {
-        Err(format!("YouTube answered HTTP {status}"))
+        crate::client::ensure_success(status).map(|()| String::new())
     }
 
     fn ids(cards: &[VideoCard]) -> Vec<&str> {
