@@ -116,7 +116,7 @@ enum Msg {
     Sponsor(String, Result<Vec<crate::sponsor::Segment>, String>),
     Recommendations(Vec<String>),
     AiTest(Result<String, String>),
-    Stream(String, u32, Result<Resolved, String>),
+    Stream(String, u32, Result<Resolved, stream::NoStream>),
     /// What some of the channels of a feed refresh answered.
     FeedBatch(Vec<(String, Result<ChannelFeed, String>)>),
     /// The feed refresh ended. True when YouTube turned it away.
@@ -940,6 +940,12 @@ pub struct App {
     /// Where ffmpeg is. The outer `None` means it has not been looked for in
     /// this session.
     ffmpeg: Option<Option<PathBuf>>,
+    /// Live streams the user opens are resolved through Streamlink when it is
+    /// installed. Stays on this device.
+    streamlink_enabled: bool,
+    /// Where Streamlink is, for the line in Settings. The outer `None` means
+    /// it has not been looked for since Settings was last opened.
+    streamlink_found: Option<Option<PathBuf>>,
     /// Last background sync attempt, so auto-sync does not hammer the cloud
     /// client every frame.
     last_auto_sync: Instant,
@@ -1000,6 +1006,11 @@ pub struct App {
     last_pos: f64,
     last_flush: Instant,
     attempted: Option<String>,
+    /// The video that was last started, when it is live. Its card says so,
+    /// or the player response or the watch page did afterwards: a card from
+    /// history, the saved list or the queue cannot know. A length of 0 never
+    /// means live; feed and library cards have that for ordinary videos.
+    live_id: Option<String>,
     autoplay_first: bool,
     /// Last few submitted searches, newest first. Empty queries never land here.
     recent: Vec<db::SearchEntry>,
@@ -1075,6 +1086,9 @@ impl App {
             &db::get_setting(&conn, "quality").unwrap_or_default(),
         );
         let preview_enabled = db::get_setting(&conn, "previews")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        let streamlink_enabled = db::get_setting(&conn, "streamlink")
             .map(|v| v != "0")
             .unwrap_or(true);
         let mode = PlaybackMode::from_setting(
@@ -1192,6 +1206,8 @@ impl App {
             download_folder,
             folder_picking: false,
             ffmpeg: None,
+            streamlink_enabled,
+            streamlink_found: None,
             last_auto_sync: Instant::now(),
             update: UpdateState::Idle,
             wide_player: false,
@@ -1249,6 +1265,7 @@ impl App {
             last_pos: 0.0,
             last_flush: Instant::now(),
             attempted: None,
+            live_id: None,
             autoplay_first: std::env::var_os("RUSTTUBE_AUTOPLAY").is_some(),
             recent,
             suggest_terms: Vec::new(),
@@ -1645,6 +1662,33 @@ impl App {
         self.ffmpeg
             .get_or_insert_with(|| crate::tools::locate("ffmpeg"))
             .clone()
+    }
+
+    /// The Streamlink switch of the Playback card, with a line saying whether
+    /// Streamlink is installed. It belongs to this device, where Streamlink is
+    /// or is not installed, so it is stored at once and is not synced.
+    fn streamlink_setting(&mut self, ui: &mut Ui) {
+        let mut enabled = self.streamlink_enabled;
+        if ui
+            .checkbox(&mut enabled, "Use Streamlink for live streams when installed")
+            .changed()
+        {
+            let value = if enabled { "1" } else { "0" };
+            if self.with_db(|conn| db::set_setting(conn, "streamlink", value).is_ok()) == Some(true) {
+                self.streamlink_enabled = enabled;
+            } else {
+                self.toast("Could not save the Streamlink setting");
+            }
+        }
+        let found = self
+            .streamlink_found
+            .get_or_insert_with(|| crate::tools::locate("streamlink"));
+        let note = match found {
+            Some(path) => format!("Streamlink found at {}. This applies at once.", path.display()),
+            None => "Streamlink was not found next to RustTube or on PATH, so live streams play the built-in way. This applies at once."
+                .to_string(),
+        };
+        ui.label(RichText::new(note).size(11.0).color(t::dim_2()));
     }
 
     /// Read the download list again, and which finished files can be opened.
@@ -2080,12 +2124,17 @@ impl App {
             }
             Route::Watch(id) => {
                 self.load_detail(&id);
-                self.load_sponsor(&id);
                 if self.notes_for != id {
                     self.load_notes(&id);
                 }
                 if let Some(card) = self.find_card(&id) {
                     self.maybe_start(&card);
+                    // A live stream has no segments to ask SponsorBlock for.
+                    // A video opened without a card waits for its watch
+                    // page, which says whether it is live.
+                    if !card.live && !self.is_live(&id) {
+                        self.load_sponsor(&id);
+                    }
                 }
             }
             Route::History if self.history.is_idle() => {
@@ -2104,6 +2153,8 @@ impl App {
             Route::Settings => {
                 self.load_settings_draft();
                 self.refresh_sync_status();
+                // Streamlink may have been installed since the last look.
+                self.streamlink_found = None;
             }
             _ => {}
         }
@@ -2995,16 +3046,11 @@ impl App {
     fn start_playback_at(&mut self, card: &VideoCard, at: Option<f64>) {
         self.flush_watch();
         self.opened = Some(card.clone());
+        self.live_id = card.live.then(|| card.id.clone());
         let resume = self
             .with_db(|conn| db::history_position(conn, &card.id))
             .unwrap_or(0);
-        let start_at = at.unwrap_or_else(|| {
-            if resume > 5 && (card.duration == 0 || resume < card.duration - 10) {
-                resume as f64
-            } else {
-                0.0
-            }
-        });
+        let start_at = at.unwrap_or_else(|| resume_point(card.live, resume, card.duration));
         // The player bar appears now, before the stream URL is even known.
         if let Err(err) = self.player.begin(
             &card.id,
@@ -3040,42 +3086,76 @@ impl App {
                 height,
                 restore_pause: false,
             });
-            self.resolve(&card.id, height);
+            self.resolve(&card.id, height, stream::Intent::Play);
         }
     }
 
+    /// Hand a resolved stream to the player. What was resolved is the latest
+    /// word on whether the video is live: a card can be older than the end of
+    /// a stream, and a card from the library never knew.
     fn load_stream(&mut self, id: &str, stream: &Resolved, start_at: f64) {
         if let Some(probe) = &mut self.load_probe {
             if probe.id == id {
                 probe.loaded_at = Some(Instant::now());
             }
         }
+        self.live_id = stream.live.then(|| id.to_string());
+        // What loads has started, whatever the watch page said a moment ago.
+        if self.detail_id == id {
+            self.detail_upcoming = false;
+        }
+        // A live stream starts where it is now, never at a stored position.
+        let start_at = if stream.live { 0.0 } else { start_at };
         self.player
             .load(&stream.video, stream.audio.as_deref(), id, start_at);
     }
 
+    /// Whether the video that was last started is this one and is live.
+    fn is_live(&self, id: &str) -> bool {
+        self.live_id.as_deref() == Some(id)
+    }
+
+    /// End what was started for a stream that turned out not to have begun.
+    /// Nothing failed, so nothing is said: the watch page shows when it
+    /// starts. `attempted` stays set, so nothing starts it again by itself.
+    fn stop_unstarted(&mut self, id: &str) {
+        if self.pending_play.as_ref().is_some_and(|pending| pending.card.id == id) {
+            self.pending_play = None;
+            self.player.stop();
+        }
+    }
+
     /// Resolve a video's stream URLs in the background. Deduplicated by the
     /// cache, so hovering and then clicking only ever runs yt-dlp once.
-    fn resolve(&mut self, id: &str, height: u32) {
+    fn resolve(&mut self, id: &str, height: u32, intent: stream::Intent) {
         if !self.streams.claim(id, height) {
             return;
         }
         self.player.warm();
+        let options = stream::Options {
+            intent,
+            known_live: self.is_live(id),
+            streamlink: self.streamlink_enabled,
+            ..stream::Options::from(height)
+        };
         let id = id.to_string();
         self.spawn(async move {
-            let result = stream::resolve(&id, height).await;
+            let result = stream::resolve(&id, options).await;
             Msg::Stream(id, height, result)
         });
     }
 
     /// Prefetch once the pointer has rested on a card, so sweeping across the
     /// grid does not launch a resolver per card. The same timer gates previews.
-    fn prefetch_hover(&mut self, id: &str) {
+    ///
+    /// A card marked live is left alone: prefetched, it would sit in the
+    /// cache from the built-in path and a click would never reach Streamlink.
+    fn prefetch_hover(&mut self, id: &str, live: bool) {
         if self.hover_card.as_ref().map(|(hovered, _)| hovered.as_str()) != Some(id) {
             self.hover_card = Some((id.to_string(), Instant::now()));
         }
         let height = self.player.quality.height();
-        if self.streams.get(id, height).is_none() {
+        if !live && self.streams.get(id, height).is_none() {
             if let Some((_, since)) = &self.hover_card {
                 if since.elapsed() >= Duration::from_millis(140)
                     && !self.prefetched.contains(&(id.to_string(), height))
@@ -3088,7 +3168,7 @@ impl App {
                         );
                     }
                     self.prefetched.insert((id.to_string(), height));
-                    self.resolve(id, height);
+                    self.resolve(id, height, stream::Intent::Prefetch);
                     // The card grid only shows the 320 px thumb; having the
                     // full still ready is what makes the expand sharp.
                     self.thumbs.get(
@@ -3208,7 +3288,7 @@ impl App {
                 height: quality.height(),
                 restore_pause,
             });
-            self.resolve(&card.id, quality.height());
+            self.resolve(&card.id, quality.height(), stream::Intent::Play);
         }
     }
 
@@ -3268,7 +3348,9 @@ impl App {
         }
 
         if self.settings.sponsor_enabled && !snapshot.paused {
-            if let Some(id) = self.player.now().map(|now| now.video_id.clone()) {
+            // Segments can have arrived before the video was found to be live.
+            let recorded = self.player.now().map(|now| now.video_id.clone()).filter(|id| !self.is_live(id));
+            if let Some(id) = recorded {
                 let target = self.sponsor.get(&id).and_then(|state| match state {
                     Load::Ready(segments) => {
                         crate::sponsor::skip_target(segments, snapshot.position)
@@ -3351,7 +3433,12 @@ impl App {
         };
         let seconds = self.watch_acc.floor() as i64;
         let snapshot = self.player.snapshot();
-        let position = snapshot.position as i64;
+        let (position, duration) = watch_progress(
+            self.is_live(&now.video_id),
+            now.duration_hint,
+            snapshot.position,
+            snapshot.duration,
+        );
         self.watch_acc = 0.0;
         self.last_flush = Instant::now();
         let _ = self.with_db(|conn| {
@@ -3362,7 +3449,7 @@ impl App {
                     title: &now.title,
                     channel_id: &now.channel_id,
                     channel_name: &now.channel_name,
-                    duration: watched_duration(now.duration_hint, snapshot.duration),
+                    duration,
                     position,
                     seconds,
                     new_view: false,
@@ -3484,7 +3571,14 @@ impl App {
                             }
                         }
                     }
-                    Err(err) => {
+                    Err(stream::NoStream::Upcoming) => {
+                        self.streams.release(&id, height);
+                        if self.detail_id == id {
+                            self.detail_upcoming = true;
+                        }
+                        self.stop_unstarted(&id);
+                    }
+                    Err(stream::NoStream::Failed(err)) => {
                         self.streams.release(&id, height);
                         if waiting {
                             self.pending_play = None;
@@ -3597,7 +3691,16 @@ impl App {
                         self.description = Load::Ready(detail.description.clone());
                     }
                     self.detail = Load::Ready(detail);
-                    self.maybe_start(&card);
+                    if upcoming {
+                        self.stop_unstarted(&id);
+                    } else {
+                        // The watch page knows a live stream that a card from
+                        // the library was started as an ordinary video.
+                        if card.live && self.player.now().is_some_and(|now| now.video_id == id) {
+                            self.live_id = Some(id.clone());
+                        }
+                        self.maybe_start(&card);
+                    }
                     if has_description {
                         return;
                     }
@@ -5491,7 +5594,12 @@ impl App {
         hud.set_opacity(alpha);
         hud.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
 
-        let duration = if snapshot.duration > 0.0 {
+        // A live stream has no length. With none, the bar below stays empty
+        // and seeks nowhere, and the clock says LIVE instead of a time.
+        let live = self.is_live(&card.id);
+        let duration = if live {
+            0.0
+        } else if snapshot.duration > 0.0 {
             snapshot.duration
         } else {
             card.duration as f64
@@ -5596,7 +5704,7 @@ impl App {
             ui.add_space(14.0);
             let mut time = egui::text::LayoutJob::default();
             time.append(
-                &t::format_clock(snapshot.position),
+                &if live { "LIVE".to_string() } else { t::format_clock(snapshot.position) },
                 0.0,
                 egui::TextFormat {
                     font_id: t::semibold(12.5),
@@ -6364,13 +6472,26 @@ impl App {
             .map(|now| now.video_id == id)
             .unwrap_or(false);
         let snapshot = self.player.snapshot();
+        // Once it is playing, what was resolved says whether it is live; the
+        // card may be older than that, or come from the library.
+        if playing_this {
+            card.live = self.is_live(&id);
+        }
+        let upcoming = self.detail_upcoming && self.detail_id == id;
         // A video opened without a card has no length until the player finds it.
         if playing_this && !card.live {
             card.duration = watched_duration(card.duration, snapshot.duration);
         }
 
-        self.load_sponsor(&id);
-        if self.chapters_for != id {
+        if card.live {
+            // A live stream has no SponsorBlock segments and no chapters,
+            // whatever timestamps its description lists.
+            self.chapters.clear();
+            self.chapters_for.clear();
+        } else {
+            self.load_sponsor(&id);
+        }
+        if !card.live && self.chapters_for != id {
             self.chapters.clear();
             if detail.is_some() && !self.detail_chapters.is_empty() {
                 self.chapters = self.detail_chapters.clone();
@@ -6507,6 +6628,31 @@ impl App {
                             "Starting…",
                             t::medium(11.5),
                             t::text(),
+                        );
+                    } else if upcoming {
+                        // Nothing to play yet and nothing wrong: say so, and
+                        // when it starts, as the watch page words it
+                        // ("Scheduled for Nov 30, 2026").
+                        self.paint_poster(ui, poster, &id);
+                        ui.painter().rect_filled(
+                            poster,
+                            CornerRadius::same(t::RADIUS),
+                            Color32::from_black_alpha(155),
+                        );
+                        let center = poster.center();
+                        ui.painter().text(
+                            center,
+                            Align2::CENTER_CENTER,
+                            "This has not started yet",
+                            t::semibold(16.0),
+                            t::text(),
+                        );
+                        ui.painter().text(
+                            egui::pos2(center.x, center.y + 24.0),
+                            Align2::CENTER_CENTER,
+                            &card.published,
+                            t::regular(11.5),
+                            t::dim(),
                         );
                     } else {
                         self.paint_poster(ui, poster, &id);
@@ -6700,7 +6846,7 @@ impl App {
             )
             .response;
         if response.hovered() {
-            self.prefetch_hover(&video.id);
+            self.prefetch_hover(&video.id, video.live);
         }
         if thumb_hovered {
             self.hover_now = Some((
@@ -6845,7 +6991,8 @@ impl App {
                     let response =
                         response.on_hover_cursor(egui::CursorIcon::PointingHand);
                     if response.hovered() {
-                        self.prefetch_hover(&item.video_id);
+                        // The history does not know which of its videos are live.
+                        self.prefetch_hover(&item.video_id, false);
                     }
                     if thumb_hovered {
                         self.hover_now = Some((
@@ -7929,6 +8076,8 @@ impl App {
                         .size(11.0)
                         .color(t::dim_2()),
                     );
+                    ui.add_space(8.0);
+                    self.streamlink_setting(ui);
                     if self.settings.playback == "mpv" {
                         ui.add_space(8.0);
                         ui.label(RichText::new("mpv executable").size(12.0).color(t::dim()));
@@ -8711,12 +8860,13 @@ impl App {
         // tile as soon as its grid appears: it is the most likely click, and
         // resolving more than one at a time would just contend for CPU and
         // make that first tile slower.
-        if let Some(first) = cards.first() {
+        // A live card is skipped, as it is on hover.
+        if let Some(first) = cards.first().filter(|first| !first.live) {
             let height = self.player.quality.height();
             let key = format!("{}:{height}", first.id);
             if self.prefetch_top.as_deref() != Some(key.as_str()) {
                 self.prefetch_top = Some(key);
-                self.resolve(&first.id, height);
+                self.resolve(&first.id, height, stream::Intent::Prefetch);
             }
         }
         let available = ui.available_width();
@@ -8932,7 +9082,7 @@ impl App {
             self.preview.paint(ui, thumb);
         }
         if response.hovered() && !lifted {
-            self.prefetch_hover(&card.id);
+            self.prefetch_hover(&card.id, card.live);
             self.hover_now = Some((
                 card.id.clone(),
                 card.live,
@@ -9968,6 +10118,31 @@ fn watched_duration(card: i64, reported: f64) -> i64 {
     }
 }
 
+/// Where a video starts when no time was asked for: the stored position,
+/// unless that is within its first seconds or its last ones. A live stream
+/// starts where it is now. A length of 0 is a length nobody told the card
+/// (the subscriptions feed and the library do not), not a live stream, so
+/// such a video resumes too.
+fn resume_point(live: bool, resume: i64, duration: i64) -> f64 {
+    if !live && resume > 5 && (duration == 0 || resume < duration - 10) {
+        resume as f64
+    } else {
+        0.0
+    }
+}
+
+/// The position and the length history keeps for what is being watched. A
+/// live stream has neither: there is nothing to come back to, and the numbers
+/// mpv reports for one would list it under Continue watching or tick it off
+/// as watched. Its watch time is counted all the same.
+fn watch_progress(live: bool, duration_hint: i64, position: f64, reported: f64) -> (i64, i64) {
+    if live {
+        (0, 0)
+    } else {
+        (position as i64, watched_duration(duration_hint, reported))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10343,6 +10518,76 @@ mod tests {
         assert_eq!(watched_duration(213, 212.6), 213);
         // Nothing known yet, or a live stream.
         assert_eq!(watched_duration(0, 0.0), 0);
+    }
+
+    /// A length of 0 means "not known": feed and library cards have none. It
+    /// does not mean live, so such a video still resumes.
+    #[test]
+    fn a_video_of_unknown_length_resumes_and_a_live_stream_never_does() {
+        assert_eq!(resume_point(false, 600, 0), 600.0);
+        assert_eq!(resume_point(false, 600, 7200), 600.0);
+        assert_eq!(resume_point(true, 600, 0), 0.0);
+        assert_eq!(resume_point(true, 600, 7200), 0.0);
+        // The first seconds and the last ones are not worth coming back to.
+        assert_eq!(resume_point(false, 5, 7200), 0.0);
+        assert_eq!(resume_point(false, 7195, 7200), 0.0);
+    }
+
+    #[test]
+    fn a_live_stream_stores_no_position_and_no_length() {
+        // mpv reports a position in a live stream, and sometimes a length.
+        assert_eq!(watch_progress(true, 0, 5400.7, 30.0), (0, 0));
+        assert_eq!(watch_progress(false, 0, 40.2, 600.9), (40, 600));
+        assert_eq!(watch_progress(false, 213, 40.2, 212.6), (40, 213));
+    }
+
+    fn watch<'a>(video_id: &'a str, progress: (i64, i64), seconds: i64, new_view: bool) -> db::WatchUpdate<'a> {
+        db::WatchUpdate {
+            video_id,
+            title: "A video",
+            channel_id: "UC_test",
+            channel_name: "A channel",
+            duration: progress.1,
+            position: progress.0,
+            seconds,
+            new_view,
+        }
+    }
+
+    /// A card from the subscriptions feed or the library has length 0. Opening
+    /// it must not tick it off in playlists, and it must come back where it
+    /// was left.
+    #[test]
+    fn a_video_of_unknown_length_is_not_completed_at_once_and_keeps_its_place() {
+        let conn = Connection::open_in_memory().expect("open");
+        db::init(&conn).expect("init");
+        // The start, as `record_view` writes it for a card that was never watched.
+        let start = resume_point(false, db::history_position(&conn, "feed0000001"), 0) as i64;
+        db::record_watch(&conn, &watch("feed0000001", (start, 0), 0, true)).unwrap();
+        assert!(!db::completed_video_ids(&conn).contains("feed0000001"));
+        // A flush a little later, with the length the player found.
+        db::record_watch(&conn, &watch("feed0000001", watch_progress(false, 0, 40.2, 600.9), 15, false)).unwrap();
+        assert!(!db::completed_video_ids(&conn).contains("feed0000001"));
+        assert_eq!(db::history_position(&conn, "feed0000001"), 40);
+        assert_eq!(resume_point(false, db::history_position(&conn, "feed0000001"), 0), 40.0);
+    }
+
+    /// Covers AE6: watching a live stream counts as watch time and leaves
+    /// nothing to resume, nothing completed and nothing to continue.
+    #[test]
+    fn live_playback_adds_watch_time_and_no_history_position() {
+        let conn = Connection::open_in_memory().expect("open");
+        db::init(&conn).expect("init");
+        db::record_watch(&conn, &watch("live0000001", (0, 0), 0, true)).unwrap();
+        for _ in 0..3 {
+            db::record_watch(&conn, &watch("live0000001", watch_progress(true, 0, 5400.7, 30.0), 15, false)).unwrap();
+        }
+        assert_eq!(db::history_position(&conn, "live0000001"), 0);
+        assert!(!db::completed_video_ids(&conn).contains("live0000001"));
+        assert!(db::continue_watching(&conn, 12).is_empty());
+        let stats = db::stats_overview(&conn);
+        assert_eq!(stats.total_seconds, 45);
+        assert_eq!(stats.total_videos, 1);
     }
 
     const MINUTE: i64 = 60_000;

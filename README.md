@@ -115,6 +115,15 @@ stream is prefetched; after 700 ms the thumbnail plays from 10% of its duration
 grid, the related rail and History, stop when the pointer leaves the thumbnail,
 and stay on the poster for live items. Settings > Playback can disable them.
 
+Live streams play through the same built-in path, with no resume point, chapters
+or SponsorBlock lookup, and a stream that has not started shows when it is
+scheduled instead of trying to play. When
+[Streamlink](https://streamlink.github.io/) is installed (on `PATH` or next to
+the exe), RustTube asks it for the URL of a live stream you open and falls back
+to the built-in path if it has none within 8 seconds; it is run with
+`--no-config`, so its own cookies and headers are never sent. **Use Streamlink
+for live streams when installed** in Settings > Playback turns that off.
+
 ### Chapters, queue and sleep timer
 
 A description with leading timestamps becomes a clickable chapter list under the

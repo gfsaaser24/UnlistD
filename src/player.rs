@@ -912,7 +912,7 @@ mod tests {
             .expect("runtime")
             .block_on(crate::stream::resolve(
                 "dQw4w9WgXcQ",
-                crate::stream::DEFAULT_MAX_HEIGHT,
+                crate::stream::Options::from(crate::stream::DEFAULT_MAX_HEIGHT),
             ))
             .expect("stream should resolve");
 

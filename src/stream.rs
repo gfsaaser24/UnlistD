@@ -15,9 +15,14 @@
 //!
 //! A direct URL from the Android client is kept as a fallback for videos without
 //! an HLS manifest; it is fetched fine but only exists as a 360p muxed stream.
+//!
+//! A live stream the user opens is first handed to Streamlink, when it is
+//! installed and the setting allows it. Streamlink only prints a URL; anything
+//! else it does or fails to do leads to the steps above.
 
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -28,11 +33,65 @@ const TTL: Duration = Duration::from_secs(45 * 60);
 /// Default ceiling for the variant picked out of the master playlist.
 pub const DEFAULT_MAX_HEIGHT: u32 = 1080;
 
+/// How long Streamlink gets to print a URL before the built-in path takes
+/// over (KTD15).
+const STREAMLINK_LIMIT: Duration = Duration::from_secs(8);
+
 #[derive(Clone, Debug)]
 pub struct Resolved {
     pub video: String,
     pub audio: Option<String>,
+    /// The video is on air right now. The player response says so; without
+    /// one, this is what the caller knew. Cards from history, the saved list
+    /// and the queue cannot say, so the app learns it here.
+    pub live: bool,
     pub at: Instant,
+}
+
+/// What a resolution is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Intent {
+    /// Ahead of a click: a hovered card, the first card of a grid.
+    Prefetch,
+    /// The user opened the video.
+    Play,
+}
+
+/// Everything a resolution is asked for besides the video. One value, so that
+/// a new preference is a new field here and not a new argument at every call.
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    /// Ceiling for the variant picked out of the master playlist.
+    pub max_height: u32,
+    pub intent: Intent,
+    /// The card or the watch page already said the video is live.
+    pub known_live: bool,
+    /// The user's setting: resolve live streams through Streamlink when it is
+    /// installed.
+    pub streamlink: bool,
+}
+
+/// A height alone is a complete request: a prefetch of a video nothing is
+/// known about, for which no helper program is started.
+impl From<u32> for Options {
+    fn from(max_height: u32) -> Self {
+        Options {
+            max_height,
+            intent: Intent::Prefetch,
+            known_live: false,
+            streamlink: false,
+        }
+    }
+}
+
+/// Why a video has no stream.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NoStream {
+    /// A scheduled stream or premiere that has not started. Nothing failed,
+    /// and nothing was tried beyond the one player request.
+    Upcoming,
+    /// Anything else, as a message for the user.
+    Failed(String),
 }
 
 /// Shared cache plus in-flight reservations, so one video is never resolved twice.
@@ -165,28 +224,59 @@ fn log_timing(label: &str, started: Instant) {
 }
 
 /// Resolve a playable URL: an HLS variant playlist when possible, else a direct
-/// stream. Async because the playlist is fetched over HTTP; yt-dlp runs on a
-/// blocking thread.
-pub async fn resolve(id: &str, max_height: u32) -> Result<Resolved, String> {
+/// stream. Async because the playlist is fetched over HTTP; yt-dlp and
+/// Streamlink run on a blocking thread.
+pub async fn resolve(id: &str, options: Options) -> Result<Resolved, NoStream> {
     let force_ytdlp = std::env::var_os("RUSTTUBE_DISABLE_INNERTUBE").is_some();
-    resolve_with(id, max_height, force_ytdlp).await
+    resolve_with(id, options, force_ytdlp).await
 }
 
 async fn resolve_with(
     id: &str,
-    max_height: u32,
+    options: Options,
     force_ytdlp: bool,
-) -> Result<Resolved, String> {
+) -> Result<Resolved, NoStream> {
     let started = Instant::now();
-    let max_height = max_height.max(1);
+    let max_height = options.max_height.max(1);
     let request = id.to_string();
+    // Streamlink first, where it may run. Whatever goes wrong with it, the
+    // steps below are what would have run without it.
+    let streamlink = {
+        let request = request.clone();
+        tokio::task::spawn_blocking(move || {
+            let program = streamlink_program(&options, || crate::tools::locate("streamlink"))?;
+            streamlink_url(&program, &request, max_height, STREAMLINK_LIMIT)
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+    if let Some(video) = streamlink {
+        log_timing("stream resolution total", started);
+        return Ok(Resolved {
+            video,
+            audio: None,
+            // Streamlink was asked only because the video is live.
+            live: true,
+            at: Instant::now(),
+        });
+    }
+
     let manifest_started = Instant::now();
-    let manifest = if force_ytdlp {
+    let answer = if force_ytdlp {
         None
     } else {
-        innertube_manifest(&request).await
+        innertube_player(&request).await
     };
-    let manifest = match manifest {
+    // yt-dlp would only spend seconds finding out the same thing.
+    if answer.as_ref().is_some_and(|answer| answer.upcoming) {
+        return Err(NoStream::Upcoming);
+    }
+    let live = answer
+        .as_ref()
+        .map(|answer| answer.live)
+        .unwrap_or(options.known_live);
+    let manifest = match answer.and_then(|answer| answer.manifest) {
         Some(manifest) => Some(manifest),
         None => {
             let request = request.clone();
@@ -206,7 +296,10 @@ async fn resolve_with(
         if let Ok(playlist) = http_text(&master).await {
             log_timing("playlist fetch", playlist_started);
             log_timing("stream resolution total", started);
-            return Ok(resolved_from_playlist(&master, &playlist, max_height));
+            return Ok(Resolved {
+                live,
+                ..resolved_from_playlist(&master, &playlist, max_height)
+            });
         }
     }
 
@@ -216,6 +309,86 @@ async fn resolve_with(
         .unwrap_or_else(|err| Err(format!("Stream resolution failed: {err}")));
     log_timing("stream resolution total", started);
     result
+        .map(|resolved| Resolved { live, ..resolved })
+        .map_err(NoStream::Failed)
+}
+
+/// The Streamlink to resolve with, when it may run at all (KTD15): only for a
+/// play, only of a video already known to be live, and only while the user's
+/// setting allows it. A hover never starts it, and it is looked for only once
+/// everything else allows it.
+fn streamlink_program(
+    options: &Options,
+    locate: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if options.intent == Intent::Play && options.known_live && options.streamlink {
+        locate()
+    } else {
+        None
+    }
+}
+
+/// Streamlink's arguments. `--no-config` comes first: the user's own
+/// Streamlink configuration can hold cookies and headers, and streams are
+/// always asked for anonymously (KTD11). `None` for anything that is not a
+/// video id, which reaches the app from the sync file and library imports too
+/// and ends up on this command line.
+fn streamlink_args(id: &str, max_height: u32) -> Option<Vec<String>> {
+    if !rusttube_youtube::is_video_id(id) {
+        return None;
+    }
+    Some(vec![
+        "--no-config".to_string(),
+        "--stream-url".to_string(),
+        format!("--stream-sorting-excludes=>{max_height}p"),
+        watch_url(id),
+        "best".to_string(),
+    ])
+}
+
+/// The URL in what Streamlink printed for `--stream-url`: its one line, and
+/// only when that is an https address. An error message, a second line or any
+/// other kind of address is no answer.
+fn streamlink_output(stdout: &str) -> Option<String> {
+    let mut lines = stdout.lines().map(str::trim).filter(|line| !line.is_empty());
+    let line = lines.next()?;
+    (lines.next().is_none() && line.starts_with("https://")).then(|| line.to_string())
+}
+
+/// Ask the Streamlink at `program` for a live stream's URL. `None` unless it
+/// ends well, within `limit`, having printed one: a program that cannot be
+/// started, an error exit, no URL and a hang all end here, and the caller then
+/// resolves the built-in way, so none of them is shown to the user.
+///
+/// It runs in a job because `streamlink.exe` is a launcher that starts Python:
+/// ending the launcher alone would leave Python running.
+fn streamlink_url(program: &Path, id: &str, max_height: u32, limit: Duration) -> Option<String> {
+    use std::io::Read;
+
+    let args = streamlink_args(id, max_height)?;
+    let started = Instant::now();
+    let mut command = Command::new(program);
+    command
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut job = crate::tools::Job::spawn(&mut command).ok()?;
+    let stdout = job.child_mut().stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        stdout.take(64 * 1024).read_to_string(&mut text).map(|_| text)
+    });
+    let status = crate::tools::wait_until(job.child_mut(), started + limit);
+    // Whatever the child started holds the pipe open, and the read below ends
+    // only when nothing does.
+    let _ = job.kill();
+    let text = reader.join().ok()?.ok()?;
+    log_timing("streamlink", started);
+    if !status?.success() {
+        return None;
+    }
+    streamlink_output(&text)
 }
 
 /// Turn an HLS master and its variants into the stream shape consumed by the
@@ -235,8 +408,19 @@ fn resolved_from_playlist(master: &str, playlist: &str, max_height: u32) -> Reso
     Resolved {
         video,
         audio,
+        live: false,
         at: Instant::now(),
     }
+}
+
+/// What one player response says about a video.
+struct PlayerAnswer {
+    /// The HLS master playlist, when the video can be played.
+    manifest: Option<String>,
+    /// On air right now.
+    live: bool,
+    /// A scheduled stream or premiere that has not started.
+    upcoming: bool,
 }
 
 /// One lightweight player API request is enough to get the HLS master. The
@@ -244,7 +428,7 @@ fn resolved_from_playlist(master: &str, playlist: &str, max_height: u32) -> Reso
 /// and measured ~0.1s here versus ~2.5s for a yt-dlp extraction. Any
 /// non-playable response falls through to yt-dlp, which remains the
 /// compatibility path for restricted or unusual videos.
-async fn innertube_manifest(id: &str) -> Option<String> {
+async fn innertube_player(id: &str) -> Option<PlayerAnswer> {
     let started = Instant::now();
     let visitor = visitor_data().await;
     let mut context = json!({
@@ -280,9 +464,21 @@ async fn innertube_manifest(id: &str) -> Option<String> {
     }
     let response = request.json(&body).send().await.ok()?;
     let value: serde_json::Value = response.json().await.ok()?;
-    let manifest = parse_innertube_manifest(&value);
+    let answer = parse_player(&value);
     log_timing("innertube manifest", started);
-    manifest
+    Some(answer)
+}
+
+/// `isLive` is there only while a stream is on air and `isUpcoming` only
+/// before it starts. `isLiveContent` says neither: it is true before, during
+/// and on the recording afterwards.
+fn parse_player(value: &serde_json::Value) -> PlayerAnswer {
+    let says = |flag: &str| value["videoDetails"][flag] == true;
+    PlayerAnswer {
+        manifest: parse_innertube_manifest(value),
+        live: says("isLive"),
+        upcoming: says("isUpcoming"),
+    }
 }
 
 /// Accept only a playable player response with a non-empty HLS manifest. Any
@@ -616,6 +812,7 @@ fn parse_output(stdout: &str) -> Result<Resolved, String> {
     Ok(Resolved {
         video: video.to_string(),
         audio: audio.map(str::to_string),
+        live: false,
         at: Instant::now(),
     })
 }
@@ -836,18 +1033,212 @@ https://host/1080/index.m3u8
         assert!(parse_innertube_manifest(&json!({"playabilityStatus": {"status": "OK"}})).is_none());
     }
 
+    /// Captured from the visionOS player on 2026-11-29 and cut down to what is
+    /// read: a stream that is on air, the recording of one that ended, and one
+    /// that is scheduled.
+    const LIVE_FIXTURE: &str = include_str!("../tests/fixtures/innertube-player-live.json");
+    const WAS_LIVE_FIXTURE: &str = include_str!("../tests/fixtures/innertube-player-was-live.json");
+    const UPCOMING_FIXTURE: &str = include_str!("../tests/fixtures/innertube-player-upcoming.json");
+
+    fn player_fixture(text: &str) -> PlayerAnswer {
+        parse_player(&serde_json::from_str(text).unwrap())
+    }
+
+    /// History, saved and queue cards cannot say a video is live, so the
+    /// player response has to. `isLiveContent` is no help: it stays true on
+    /// the recording and is already true before the stream starts.
+    #[test]
+    fn only_a_stream_that_is_on_air_resolves_as_live() {
+        let live = player_fixture(LIVE_FIXTURE);
+        assert!(live.live && !live.upcoming);
+        assert_eq!(live.manifest.as_deref(), Some("https://fixture.invalid/live/master.m3u8"));
+
+        let recording = player_fixture(WAS_LIVE_FIXTURE);
+        assert!(!recording.live && !recording.upcoming);
+        assert_eq!(recording.manifest.as_deref(), Some("https://fixture.invalid/was-live/master.m3u8"));
+
+        let ordinary = player_fixture(INNERTUBE_FIXTURE);
+        assert!(!ordinary.live && !ordinary.upcoming);
+        assert_eq!(ordinary.manifest.as_deref(), Some("https://fixture.invalid/master.m3u8"));
+    }
+
+    #[test]
+    fn a_stream_that_has_not_started_is_upcoming_and_has_nothing_to_play() {
+        let upcoming = player_fixture(UPCOMING_FIXTURE);
+        assert!(upcoming.upcoming && !upcoming.live);
+        assert_eq!(upcoming.manifest, None);
+    }
+
+    fn play_of_a_live_video() -> Options {
+        Options {
+            intent: Intent::Play,
+            known_live: true,
+            streamlink: true,
+            ..Options::from(1080)
+        }
+    }
+
+    /// A height alone asks for nothing Streamlink could be started for.
+    #[test]
+    fn a_bare_height_is_a_prefetch_of_a_video_nothing_is_known_about() {
+        let options = Options::from(720);
+        assert_eq!(options.max_height, 720);
+        assert_eq!(options.intent, Intent::Prefetch);
+        assert!(!options.known_live && !options.streamlink);
+    }
+
+    #[test]
+    fn streamlink_runs_only_for_a_play_of_a_known_live_video_with_the_setting_on() {
+        let found = || Some(PathBuf::from("C:/tools/streamlink.exe"));
+        assert_eq!(
+            streamlink_program(&play_of_a_live_video(), found),
+            Some(PathBuf::from("C:/tools/streamlink.exe"))
+        );
+        // Not installed.
+        assert_eq!(streamlink_program(&play_of_a_live_video(), || None), None);
+
+        let refused = [
+            Options { intent: Intent::Prefetch, ..play_of_a_live_video() },
+            Options { known_live: false, ..play_of_a_live_video() },
+            Options { streamlink: false, ..play_of_a_live_video() },
+        ];
+        for options in refused {
+            // It is not even looked for: the search reads every folder on PATH.
+            let looked = std::cell::Cell::new(false);
+            let program = streamlink_program(&options, || {
+                looked.set(true);
+                found()
+            });
+            assert_eq!(program, None, "{options:?}");
+            assert!(!looked.get(), "{options:?}");
+        }
+    }
+
+    /// The user's own Streamlink configuration can hold cookies and headers,
+    /// and none of them may reach YouTube from here (KTD11, KTD15).
+    #[test]
+    fn streamlink_is_told_to_read_no_configuration_and_given_no_cookie_or_header() {
+        let args = streamlink_args("dQw4w9WgXcQ", 720).expect("a valid id");
+        assert_eq!(
+            args,
+            [
+                "--no-config",
+                "--stream-url",
+                "--stream-sorting-excludes=>720p",
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                "best",
+            ]
+        );
+        // Streamlink's options for both start with `--http-`.
+        assert!(!args.iter().any(|arg| arg.starts_with("--http-")), "{args:?}");
+    }
+
+    /// Ids also come from the sync file and library imports, and this one ends
+    /// up on a command line.
+    #[test]
+    fn streamlink_is_given_no_url_for_something_that_is_not_a_video_id() {
+        assert_eq!(streamlink_args("--player=calc", 720), None);
+        assert_eq!(streamlink_args("dQw4w9WgXcQ&x=1", 720), None);
+        assert_eq!(streamlink_args("", 720), None);
+    }
+
+    #[test]
+    fn only_a_single_https_line_from_streamlink_is_a_stream_url() {
+        assert_eq!(
+            streamlink_output("https://fixture.invalid/live.m3u8\r\n").as_deref(),
+            Some("https://fixture.invalid/live.m3u8")
+        );
+        assert_eq!(streamlink_output(""), None);
+        assert_eq!(streamlink_output("\r\n\r\n"), None);
+        assert_eq!(streamlink_output("http://fixture.invalid/live.m3u8\n"), None);
+        assert_eq!(streamlink_output("error: No playable streams found on this URL\n"), None);
+        assert_eq!(streamlink_output("C:\\Windows\\System32\\calc.exe\n"), None);
+        // More than the one line asked for is not an answer to `--stream-url`.
+        assert_eq!(
+            streamlink_output("https://fixture.invalid/a.m3u8\nhttps://fixture.invalid/b.m3u8\n"),
+            None
+        );
+    }
+
+    /// A stand-in for Streamlink: a batch file holding `body`, in a folder of
+    /// its own.
+    #[cfg(windows)]
+    fn streamlink_stub(name: &str, body: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rusttube-stream-{name}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stub = dir.join("streamlink.cmd");
+        std::fs::write(&stub, body).unwrap();
+        stub
+    }
+
+    #[cfg(windows)]
+    fn remove_stub(stub: &Path) {
+        let _ = std::fs::remove_dir_all(stub.parent().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_url_a_streamlink_prints_is_used() {
+        let stub = streamlink_stub("prints", "@echo https://fixture.invalid/live.m3u8\r\n");
+        let url = streamlink_url(&stub, "dQw4w9WgXcQ", 1080, Duration::from_secs(20));
+        remove_stub(&stub);
+        assert_eq!(url.as_deref(), Some("https://fixture.invalid/live.m3u8"));
+    }
+
+    /// Each of these leaves the caller with nothing, and the caller then
+    /// resolves the built-in way.
+    #[cfg(windows)]
+    #[test]
+    fn a_streamlink_that_fails_or_prints_no_url_gives_nothing() {
+        let cases = [
+            // The URL is printed, but the exit says it failed.
+            ("fails", "@echo https://fixture.invalid/live.m3u8\r\n@exit 1\r\n"),
+            ("silent", "@exit 0\r\n"),
+            ("other", "@echo error: No playable streams found on this URL\r\n"),
+        ];
+        for (name, body) in cases {
+            let stub = streamlink_stub(name, body);
+            let url = streamlink_url(&stub, "dQw4w9WgXcQ", 1080, Duration::from_secs(20));
+            remove_stub(&stub);
+            assert_eq!(url, None, "{name}");
+        }
+        // No such program.
+        let missing = std::env::temp_dir().join(format!("rusttube-stream-missing-{}", uuid::Uuid::new_v4()));
+        assert_eq!(
+            streamlink_url(&missing.join("streamlink.exe"), "dQw4w9WgXcQ", 1080, Duration::from_secs(20)),
+            None
+        );
+    }
+
+    /// `ping` is started by the batch file and keeps its output pipe open, the
+    /// way the Python behind `streamlink.exe` would. The answer comes back only
+    /// once nothing holds that pipe, so coming back well inside ping's thirty
+    /// seconds shows the limit ended ping too.
+    #[cfg(windows)]
+    #[test]
+    fn a_streamlink_that_hangs_is_ended_at_the_limit_with_everything_it_started() {
+        let stub = streamlink_stub("hangs", "@ping -n 30 127.0.0.1 >NUL\r\n");
+        let started = Instant::now();
+        let url = streamlink_url(&stub, "dQw4w9WgXcQ", 1080, Duration::from_millis(500));
+        let took = started.elapsed();
+        remove_stub(&stub);
+        assert_eq!(url, None);
+        assert!(took >= Duration::from_millis(500), "it was given its limit: {took:?}");
+        assert!(took < Duration::from_secs(15), "it was ended at the limit: {took:?}");
+    }
+
     #[test]
     #[ignore = "needs network, yt-dlp, and a working mpv"]
     fn forced_innertube_failure_plays_through_the_ytdlp_fallback() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let resolved = runtime
-            .block_on(resolve_with("dQw4w9WgXcQ", 720, true))
+            .block_on(resolve_with("dQw4w9WgXcQ", Options::from(720), true))
             .expect("yt-dlp fallback resolution");
         assert!(resolved.video.starts_with("http"));
         assert!(resolved.audio.is_some(), "the fallback keeps the audio track");
 
         let higher = runtime
-            .block_on(resolve_with("dQw4w9WgXcQ", 1440, true))
+            .block_on(resolve_with("dQw4w9WgXcQ", Options::from(1440), true))
             .expect("yt-dlp fallback at 1440p");
         assert_ne!(
             higher.video, resolved.video,
@@ -890,6 +1281,7 @@ https://host/1080/index.m3u8
             Resolved {
                 video: "https://v".into(),
                 audio: None,
+                live: false,
                 at: Instant::now(),
             },
         );
