@@ -2,6 +2,7 @@
 
 mod app;
 mod db;
+mod downloads;
 mod embed;
 mod player;
 mod sponsor;
@@ -9,6 +10,7 @@ mod stream;
 mod summary;
 mod sync;
 mod theme;
+mod tools;
 mod update;
 
 use app::App;

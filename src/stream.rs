@@ -377,30 +377,11 @@ fn direct_blocking(id: &str, max_height: u32) -> Result<Resolved, String> {
     parse_output(&String::from_utf8_lossy(&stdout))
 }
 
-/// Prefer the yt-dlp shipped next to the app (inside the macOS bundle and the
-/// Windows zip), falling back to PATH for development builds.
-fn ytdlp() -> std::path::PathBuf {
-    let name = if cfg!(windows) {
-        "yt-dlp.exe"
-    } else {
-        "yt-dlp"
-    };
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-    }
-    std::path::PathBuf::from("yt-dlp")
-}
-
 /// Every yt-dlp call is built here, and none reads the user's yt-dlp
 /// configuration: a file there can add cookies, a proxy or an account to a
 /// request the app means to make anonymously.
 fn ytdlp_command(args: &[&str], url: &str) -> Command {
-    let mut command = Command::new(ytdlp());
+    let mut command = Command::new(crate::tools::ytdlp());
     command
         .arg("--ignore-config")
         .args(args)
@@ -447,19 +428,10 @@ pub async fn video_metadata(id: &str) -> Result<serde_json::Value, String> {
             let mut bytes = Vec::new();
             stdout.take(256 * 1024).read_to_end(&mut bytes).map(|_| bytes)
         });
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => break,
-                Ok(Some(_)) => return Err("yt-dlp could not load video metadata".into()),
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("yt-dlp metadata request timed out or was interrupted".into());
-                }
-            }
+        match crate::tools::wait_until(&mut child, deadline) {
+            Some(status) if status.success() => {}
+            Some(_) => return Err("yt-dlp could not load video metadata".into()),
+            None => return Err("yt-dlp metadata request timed out or was interrupted".into()),
         }
         while !reader.is_finished() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(25));

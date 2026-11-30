@@ -268,6 +268,63 @@ pub struct FeedVideo {
     pub live: bool,
 }
 
+/// Where a download stands. `Running` and `Queued` only last while the app
+/// is open: the next launch turns both into `Interrupted`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadState {
+    Queued,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+    Interrupted,
+}
+
+impl DownloadState {
+    fn as_str(self) -> &'static str {
+        match self {
+            DownloadState::Queued => "queued",
+            DownloadState::Running => "running",
+            DownloadState::Done => "done",
+            DownloadState::Failed => "failed",
+            DownloadState::Cancelled => "cancelled",
+            DownloadState::Interrupted => "interrupted",
+        }
+    }
+
+    /// A state this build does not know reads as interrupted, which offers
+    /// Retry and claims nothing about a file.
+    fn from_db(value: &str) -> Self {
+        match value {
+            "queued" => DownloadState::Queued,
+            "running" => DownloadState::Running,
+            "done" => DownloadState::Done,
+            "failed" => DownloadState::Failed,
+            "cancelled" => DownloadState::Cancelled,
+            _ => DownloadState::Interrupted,
+        }
+    }
+}
+
+/// One entry of the download list. A video has at most one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Download {
+    /// Also names the entry's temp folder, so that name never comes from a
+    /// title or an id read from a file.
+    pub id: i64,
+    pub video_id: String,
+    pub title: String,
+    pub channel_name: String,
+    pub state: DownloadState,
+    /// The finished file; empty unless the state is `Done`.
+    pub file_path: String,
+    /// Why it failed; empty unless the state is `Failed`.
+    pub error: String,
+    pub created_at: i64,
+    /// When the state last changed. For a queued entry, when it was queued.
+    pub updated_at: i64,
+}
+
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -427,6 +484,21 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
             channel_id TEXT PRIMARY KEY,
             fetched_at INTEGER NOT NULL DEFAULT 0,
             result     TEXT NOT NULL DEFAULT ''
+        );
+
+        -- Videos saved to disk, one row per video, and how each download
+        -- went. Stays on this device. An id names the entry's temp folder on
+        -- disk, so a removed row's id is never given to a later one.
+        CREATE TABLE IF NOT EXISTS downloads (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            video_id     TEXT NOT NULL UNIQUE,
+            title        TEXT NOT NULL DEFAULT '',
+            channel_name TEXT NOT NULL DEFAULT '',
+            state        TEXT NOT NULL DEFAULT 'queued',
+            file_path    TEXT NOT NULL DEFAULT '',
+            error        TEXT NOT NULL DEFAULT '',
+            created_at   INTEGER NOT NULL DEFAULT 0,
+            updated_at   INTEGER NOT NULL DEFAULT 0
         );
 
         PRAGMA user_version = 2;
@@ -735,6 +807,99 @@ pub fn prune_feed(conn: &Connection) -> rusqlite::Result<()> {
          DELETE FROM feed_channels WHERE channel_id NOT IN
             (SELECT channel_id FROM subscriptions WHERE deleted = 0);",
     )
+}
+
+// ------------------------------------------------------------------- downloads
+
+/// Put a video in the download queue. A video seen for the first time gets a
+/// row; one whose download ended, however it ended, goes back to queued in the
+/// row it has. False when the video is already waiting or downloading, and
+/// nothing changed.
+pub fn queue_download(
+    conn: &Connection,
+    video_id: &str,
+    title: &str,
+    channel_name: &str,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let changed = conn.execute(
+        "INSERT INTO downloads(video_id, title, channel_name, state, created_at, updated_at)
+         VALUES(?1, ?2, ?3, 'queued', ?4, ?4)
+         ON CONFLICT(video_id) DO UPDATE SET
+            title        = excluded.title,
+            channel_name = excluded.channel_name,
+            state        = 'queued',
+            file_path    = '',
+            error        = '',
+            updated_at   = excluded.updated_at
+         WHERE downloads.state NOT IN ('queued', 'running')",
+        params![video_id, title, channel_name, now],
+    )?;
+    Ok(changed > 0)
+}
+
+/// The whole download list, newest entry first.
+pub fn list_downloads(conn: &Connection) -> Vec<Download> {
+    let mut stmt = match conn.prepare(
+        "SELECT id, video_id, title, channel_name, state, file_path, error, created_at, updated_at
+         FROM downloads ORDER BY created_at DESC, id DESC",
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return Vec::new(),
+    };
+    let rows = stmt.query_map([], |row| {
+        Ok(Download {
+            id: row.get(0)?,
+            video_id: row.get(1)?,
+            title: row.get(2)?,
+            channel_name: row.get(3)?,
+            state: DownloadState::from_db(&row.get::<_, String>(4)?),
+            file_path: row.get(5)?,
+            error: row.get(6)?,
+            created_at: row.get(7)?,
+            updated_at: row.get(8)?,
+        })
+    });
+    match rows {
+        Ok(iter) => iter.filter_map(Result::ok).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Record where a download stands now, with the file it produced or the reason
+/// it failed. Both are empty for every other state.
+pub fn set_download_state(
+    conn: &Connection,
+    id: i64,
+    state: DownloadState,
+    file_path: &str,
+    error: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE downloads SET state = ?2, file_path = ?3, error = ?4, updated_at = ?5 WHERE id = ?1",
+        params![id, state.as_str(), file_path, error, now],
+    )?;
+    Ok(())
+}
+
+/// At launch nothing is downloading: whatever the last session left waiting
+/// or running was cut short when it ended.
+pub fn interrupt_downloads(conn: &Connection, now: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE downloads SET state = 'interrupted', updated_at = ?1 WHERE state IN ('queued', 'running')",
+        params![now],
+    )?;
+    Ok(())
+}
+
+/// Take a finished entry off the list. The file it saved is not touched.
+pub fn remove_download(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM downloads WHERE id = ?1 AND state NOT IN ('queued', 'running')",
+        params![id],
+    )?;
+    Ok(())
 }
 
 // --------------------------------------------------------------------- history
@@ -2365,6 +2530,119 @@ mod tests {
         assert_eq!(payload.version, 2);
         let written = serde_json::to_string(&payload).unwrap();
         for local in ["cachedvideo", "a stamp that stays here", "feed_cooldown_until", "123456789"] {
+            assert!(!written.contains(local), "{local}");
+        }
+    }
+
+    fn download(conn: &Connection, video_id: &str) -> Download {
+        list_downloads(conn)
+            .into_iter()
+            .find(|row| row.video_id == video_id)
+            .expect("the video has a row")
+    }
+
+    #[test]
+    fn a_video_has_one_download_row_and_a_finished_one_is_queued_again_in_it() {
+        let conn = memory_db();
+        assert!(queue_download(&conn, "dQw4w9WgXcQ", "Title", "Channel", 100).unwrap());
+        // Already waiting: nothing is added and nothing changes.
+        assert!(!queue_download(&conn, "dQw4w9WgXcQ", "Title", "Channel", 200).unwrap());
+        let rows = list_downloads(&conn);
+        assert_eq!(rows.len(), 1);
+        let id = rows[0].id;
+        assert_eq!(rows[0].state, DownloadState::Queued);
+        assert_eq!((rows[0].created_at, rows[0].updated_at), (100, 100));
+        assert_eq!((rows[0].title.as_str(), rows[0].channel_name.as_str()), ("Title", "Channel"));
+
+        set_download_state(&conn, id, DownloadState::Running, "", "", 300).unwrap();
+        assert!(!queue_download(&conn, "dQw4w9WgXcQ", "Title", "Channel", 400).unwrap());
+        assert_eq!(download(&conn, "dQw4w9WgXcQ").state, DownloadState::Running);
+
+        set_download_state(&conn, id, DownloadState::Done, "D:/Videos/Title.mp4", "", 500).unwrap();
+        let done = download(&conn, "dQw4w9WgXcQ");
+        assert_eq!((done.state, done.file_path.as_str()), (DownloadState::Done, "D:/Videos/Title.mp4"));
+
+        // "Download again" reuses the row.
+        assert!(queue_download(&conn, "dQw4w9WgXcQ", "Title", "Channel", 600).unwrap());
+        let rows = list_downloads(&conn);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].id, rows[0].state), (id, DownloadState::Queued));
+        assert_eq!(rows[0].file_path, "");
+        assert_eq!((rows[0].created_at, rows[0].updated_at), (100, 600));
+    }
+
+    #[test]
+    fn downloads_cut_short_by_a_shutdown_load_as_interrupted_and_retry_queues_them() {
+        let conn = memory_db();
+        for (n, video) in ["running0001", "queued00001", "done0000001", "failed00001"].iter().enumerate() {
+            assert!(queue_download(&conn, video, "Title", "Channel", 100 + n as i64).unwrap());
+        }
+        let id = |video: &str| download(&conn, video).id;
+        set_download_state(&conn, id("running0001"), DownloadState::Running, "", "", 200).unwrap();
+        set_download_state(&conn, id("done0000001"), DownloadState::Done, "D:/Videos/Done.mp4", "", 200).unwrap();
+        set_download_state(&conn, id("failed00001"), DownloadState::Failed, "", "This video is unavailable", 200)
+            .unwrap();
+
+        // What the next launch does before it shows the list.
+        interrupt_downloads(&conn, 900).unwrap();
+        assert_eq!(download(&conn, "running0001").state, DownloadState::Interrupted);
+        assert_eq!(download(&conn, "queued00001").state, DownloadState::Interrupted);
+        // No partial file is reported as finished, and what did finish stays.
+        assert_eq!(download(&conn, "running0001").file_path, "");
+        let done = download(&conn, "done0000001");
+        assert_eq!((done.state, done.file_path.as_str()), (DownloadState::Done, "D:/Videos/Done.mp4"));
+        let failed = download(&conn, "failed00001");
+        assert_eq!((failed.state, failed.error.as_str()), (DownloadState::Failed, "This video is unavailable"));
+
+        // Retry.
+        assert!(queue_download(&conn, "running0001", "Title", "Channel", 950).unwrap());
+        assert_eq!(download(&conn, "running0001").state, DownloadState::Queued);
+        assert!(queue_download(&conn, "failed00001", "Title", "Channel", 960).unwrap());
+        let retried = download(&conn, "failed00001");
+        assert_eq!((retried.state, retried.error.as_str()), (DownloadState::Queued, ""));
+    }
+
+    #[test]
+    fn downloads_list_newest_first_and_only_a_finished_one_leaves_the_list() {
+        let conn = memory_db();
+        queue_download(&conn, "oldest00001", "Oldest", "Channel", 100).unwrap();
+        queue_download(&conn, "middle00001", "Middle", "Channel", 200).unwrap();
+        queue_download(&conn, "newest00001", "Newest", "Channel", 300).unwrap();
+        let order = |conn: &Connection| -> Vec<String> {
+            list_downloads(conn).into_iter().map(|row| row.video_id).collect()
+        };
+        assert_eq!(order(&conn), ["newest00001", "middle00001", "oldest00001"]);
+
+        // Waiting and running entries have work attached; they are cancelled
+        // first, never dropped from the list.
+        let middle = download(&conn, "middle00001").id;
+        remove_download(&conn, middle).unwrap();
+        set_download_state(&conn, middle, DownloadState::Running, "", "", 400).unwrap();
+        remove_download(&conn, middle).unwrap();
+        assert_eq!(order(&conn), ["newest00001", "middle00001", "oldest00001"]);
+
+        set_download_state(&conn, middle, DownloadState::Cancelled, "", "", 500).unwrap();
+        remove_download(&conn, middle).unwrap();
+        assert_eq!(order(&conn), ["newest00001", "oldest00001"]);
+    }
+
+    #[test]
+    fn the_download_list_and_its_folder_stay_on_this_device() {
+        let conn = memory_db();
+        queue_download(&conn, "localvideo1", "a title that stays here", "a channel that stays here", 5).unwrap();
+        set_setting(&conn, "download_folder", "D:/a folder that stays here").unwrap();
+        assert!(!SYNCED_SETTINGS.contains(&"download_folder"));
+
+        let payload = export_payload(&conn, "dev-a");
+        assert_eq!(payload.version, 2);
+        let written = serde_json::to_string(&payload).unwrap();
+        for local in [
+            "localvideo1",
+            "a title that stays here",
+            "a channel that stays here",
+            "download_folder",
+            "a folder that stays here",
+        ] {
             assert!(!written.contains(local), "{local}");
         }
     }

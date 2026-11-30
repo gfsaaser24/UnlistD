@@ -516,16 +516,8 @@ fn rclone_file(target: &str) -> Result<String, String> {
 /// back to PATH for development builds. rclone keeps its own remote config, so
 /// RustTube never stores a MEGA password.
 pub fn rclone_binary() -> PathBuf {
-    let name = if cfg!(windows) { "rclone.exe" } else { "rclone" };
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-    }
-    PathBuf::from(name)
+    crate::tools::locate("rclone")
+        .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "rclone.exe" } else { "rclone" }))
 }
 
 /// Whether the binary can actually run, for the Settings card. The caller asks

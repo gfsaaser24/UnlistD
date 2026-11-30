@@ -134,6 +134,30 @@ video out of every answer that shares them. No account, history or watch
 position is sent. The player menu lists the segments it found.
 Mute and highlight submissions are ignored; only `skip` actions are used.
 
+### Downloads
+
+Right-click a video card, or open the bookmark menu on the watch page, and
+choose **Download**. The **Downloads** page lists every entry, newest first,
+with its progress, speed and time left. Two downloads run at once and the rest
+wait. An entry can be cancelled while it waits or runs, retried after a
+failure, and opened or shown in its folder once it is saved. Removing an entry
+from the list never deletes the saved file.
+
+Downloads need `ffmpeg`: YouTube serves picture and sound as separate files,
+and ffmpeg joins them. Put `ffmpeg.exe` next to `RustTube.exe` or install it on
+`PATH`; without it the Download entry is disabled and says so.
+
+Files go to `Videos\RustTube` in your user folder on Windows and
+`Movies/RustTube` on macOS, named after the video's title. **Change folder…**
+on the Downloads page picks another place; the choice stays on this device. The
+picture is capped at the quality you have set: H.264 with AAC in
+an MP4 up to 1080p, VP9 or AV1 above that. Live and upcoming videos cannot be
+downloaded.
+
+Closing RustTube stops running downloads. They are listed as interrupted the
+next time, and **Retry** continues from what was already fetched. Downloads are
+anonymous: `yt-dlp` is never given cookies or an account.
+
 ### Gamepads
 
 With a standard gamepad connected, **A** plays/pauses, **X** mutes, **Y**
@@ -365,6 +389,8 @@ src/db.rs      SQLite schema, watch writes, continue-watching, merge logic
 src/summary.rs AI summaries through an OpenAI-compatible endpoint
 src/sponsor.rs SponsorBlock segment lookup by hash prefix, and skipping
 src/sync.rs    folder + WebDAV backends, sync orchestration
+src/downloads.rs yt-dlp download arguments, progress parsing, queue order, workers
+src/tools.rs   finding helper programs, and ending one with everything it started
 ```
 
 Metadata comes from YouTube directly, through `crates/youtube`: anonymous
@@ -376,9 +402,9 @@ cookies. No other server sits in between.
 - Metadata comes from endpoints YouTube does not document and changes without
   notice. A page YouTube has reshaped shows an error until RustTube is updated.
   Playback still works when detail calls fail.
-- No Google account features (likes, comments, subscribing on YouTube), no
-  downloads. Local playlists and the saved queue cover watching order; YouTube
-  playlists can be searched and played but not edited.
+- No Google account features (likes, comments, subscribing on YouTube). Local
+  playlists and the saved queue cover watching order; YouTube playlists can be
+  searched and played but not edited.
 - SponsorBlock only works when the community has segments for that video. AI summaries need your own OpenAI-compatible endpoint and key.
 - Quality is capped at 1080p by default (`DEFAULT_MAX_HEIGHT` in
   `src/stream.rs`). 1440p and 2160p are available when selected explicitly.

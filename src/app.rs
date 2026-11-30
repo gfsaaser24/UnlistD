@@ -5,7 +5,8 @@
 //! content area, and a persistent player bar at the bottom once something is
 //! playing.
 
-use crate::db::{self, HistoryEntry, StatsOverview, Subscription};
+use crate::db::{self, DownloadState, HistoryEntry, StatsOverview, Subscription};
+use crate::downloads;
 use crate::stream::{self, Resolved, Streams};
 use crate::sync::{self, SyncReport, SyncSettings};
 use crate::theme as t;
@@ -42,6 +43,7 @@ enum Route {
     Channel(String),
     Watch(String),
     History,
+    Downloads,
     Stats,
     Settings,
 }
@@ -57,6 +59,7 @@ impl Route {
             Route::Channel(_) => "channel",
             Route::Watch(_) => "watch",
             Route::History => "history",
+            Route::Downloads => "downloads",
             Route::Stats => "stats",
             Route::Settings => "settings",
         }
@@ -133,6 +136,11 @@ enum Msg {
     /// An action of the Library card ended. `None` when its file dialog was
     /// closed without a file; otherwise the line to show, or why it failed.
     Library(LibraryJob, Option<Result<String, String>>),
+    /// What the worker of the download with this row id reports.
+    Download(i64, downloads::Event),
+    /// The folder chosen for downloads, or `None` when the dialog was closed
+    /// without one.
+    DownloadFolder(Option<PathBuf>),
     UpdateCheck(Result<Option<Release>, String>),
     UpdateInstalled(Release, Result<(), String>),
     UpdateDownloaded(Release, Result<PathBuf, String>),
@@ -294,6 +302,15 @@ enum LibraryJob {
     Export,
     /// Merge a library file into this install.
     Import,
+}
+
+/// A download that has a worker.
+struct RunningDownload {
+    handle: downloads::Handle,
+    /// The last progress line; `None` until yt-dlp has written one.
+    progress: Option<downloads::Progress>,
+    /// Cancel was clicked, and the worker has not said it is done yet.
+    cancelling: bool,
 }
 
 /// How quickly the top bar slides in and out. It is chrome rather than a page,
@@ -879,6 +896,8 @@ pub struct App {
     /// YouTube's own chapter list for the video in `detail`; empty when it
     /// has none.
     detail_chapters: Vec<Chapter>,
+    /// The video in `detail` is a stream or premiere that has not started.
+    detail_upcoming: bool,
     detail_id: String,
     detail_request: u64,
     description: Load<String>,
@@ -907,6 +926,20 @@ pub struct App {
     library_busy: bool,
     /// What the last Library card action did, or why it failed.
     library_note: Option<Result<String, String>>,
+    /// The download list as the database has it, newest first.
+    downloads: Vec<db::Download>,
+    /// The finished downloads whose file Open may hand to the system, as of
+    /// the last time the list was read.
+    openable: HashSet<i64>,
+    /// The downloads that are running, by row id.
+    running: HashMap<i64, RunningDownload>,
+    /// Where finished downloads go. Stays on this device.
+    download_folder: PathBuf,
+    /// The dialog that chooses the download folder is open.
+    folder_picking: bool,
+    /// Where ffmpeg is. The outer `None` means it has not been looked for in
+    /// this session.
+    ffmpeg: Option<Option<PathBuf>>,
     /// Last background sync attempt, so auto-sync does not hammer the cloud
     /// client every frame.
     last_auto_sync: Instant,
@@ -1021,6 +1054,13 @@ impl App {
         }
         let conn = db::open(&db_path).expect("Could not open the RustTube database");
         let device = db::device_id(&conn).unwrap_or_else(|_| "unknown".to_string());
+        // No download survives the app: what the last session left waiting or
+        // running is listed as interrupted, with Retry.
+        let _ = db::interrupt_downloads(&conn, db::now_ms());
+        let download_folder = db::get_setting(&conn, "download_folder")
+            .filter(|folder| !folder.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(downloads::default_folder);
         let volume = db::get_setting(&conn, "volume")
             .and_then(|v| v.parse::<i32>().ok())
             .unwrap_or(80);
@@ -1123,6 +1163,7 @@ impl App {
             channel_next: None,
             detail: Load::Idle,
             detail_chapters: Vec::new(),
+            detail_upcoming: false,
             detail_id: String::new(),
             detail_request: 0,
             description: Load::Idle,
@@ -1145,6 +1186,12 @@ impl App {
             sync_busy: false,
             library_busy: false,
             library_note: None,
+            downloads: Vec::new(),
+            openable: HashSet::new(),
+            running: HashMap::new(),
+            download_folder,
+            folder_picking: false,
+            ffmpeg: None,
             last_auto_sync: Instant::now(),
             update: UpdateState::Idle,
             wide_player: false,
@@ -1233,6 +1280,7 @@ impl App {
         };
 
         app.refresh_subs();
+        app.reload_downloads();
         app.load_settings_draft();
         app.settings.appearance.apply(&app.ctx);
         app.skins = t::scan_skins(&skins_dir());
@@ -1588,6 +1636,162 @@ impl App {
         });
     }
 
+    // -------------------------------------------------------------- downloads
+
+    /// Where ffmpeg is, if anywhere. Looked for once a session, the first time
+    /// a page or a menu needs to know; "Check again" on the Downloads page
+    /// forgets the answer.
+    fn ffmpeg(&mut self) -> Option<PathBuf> {
+        self.ffmpeg
+            .get_or_insert_with(|| crate::tools::locate("ffmpeg"))
+            .clone()
+    }
+
+    /// Read the download list again, and which finished files can be opened.
+    fn reload_downloads(&mut self) {
+        self.downloads = self.with_db(|conn| db::list_downloads(conn)).unwrap_or_default();
+        self.openable = self
+            .downloads
+            .iter()
+            .filter(|row| {
+                row.state == DownloadState::Done
+                    && downloads::can_open(Path::new(&row.file_path), &self.download_folder)
+            })
+            .map(|row| row.id)
+            .collect();
+    }
+
+    /// Write where a download stands. False when the database refused.
+    fn set_download_state(&mut self, id: i64, state: DownloadState, file: &str, error: &str) -> bool {
+        self.with_db(|conn| db::set_download_state(conn, id, state, file, error, db::now_ms()))
+            .is_some_and(|written| written.is_ok())
+    }
+
+    /// Queue a video, or queue it again in the row it already has: the menu
+    /// entry, Retry and "Download again" all come here.
+    fn queue_download(&mut self, video_id: &str, title: &str, channel_name: &str) {
+        if self.ffmpeg().is_none() {
+            self.toast(downloads::FFMPEG_NOTICE);
+            return;
+        }
+        let queued =
+            self.with_db(|conn| db::queue_download(conn, video_id, title, channel_name, db::now_ms()));
+        match queued {
+            Some(Ok(true)) => self.toast("Added to downloads"),
+            Some(Ok(false)) => self.toast("Already in the download queue"),
+            _ => self.toast("Couldn’t add the download"),
+        }
+        self.pump_downloads();
+    }
+
+    /// Start waiting downloads while there is room for them, and re-read the
+    /// list. Called after everything that changes a download's state.
+    fn pump_downloads(&mut self) {
+        loop {
+            self.reload_downloads();
+            let Some(next) = downloads::next_to_start(&self.downloads).cloned() else {
+                return;
+            };
+            let Some(ffmpeg) = self.ffmpeg() else {
+                // It was there when the entry was queued and "Check again"
+                // has not found it since.
+                if !self.set_download_state(next.id, DownloadState::Failed, "", downloads::FFMPEG_NOTICE) {
+                    return;
+                }
+                continue;
+            };
+            // An entry that cannot be marked running would be picked again.
+            if !self.set_download_state(next.id, DownloadState::Running, "", "") {
+                return;
+            }
+            let request = downloads::Request {
+                row_id: next.id,
+                video_id: next.video_id,
+                folder: self.download_folder.clone(),
+                max_height: self.player.quality.height(),
+                ytdlp: crate::tools::ytdlp(),
+                ffmpeg,
+            };
+            let id = next.id;
+            let tx = self.tx.clone();
+            let ctx = self.ctx.clone();
+            let handle = downloads::start(request, move |event| {
+                let _ = tx.send(Msg::Download(id, event));
+                ctx.request_repaint();
+            });
+            self.running.insert(id, RunningDownload { handle, progress: None, cancelling: false });
+        }
+    }
+
+    fn cancel_download(&mut self, id: i64) {
+        if let Some(running) = self.running.get_mut(&id) {
+            // The worker answers once yt-dlp has ended and the temp folder is
+            // gone; the entry is cancelled then.
+            running.cancelling = true;
+            running.handle.cancel();
+        } else {
+            self.set_download_state(id, DownloadState::Cancelled, "", "");
+            self.pump_downloads();
+        }
+    }
+
+    /// Take a finished entry off the list. The saved file stays; what an
+    /// unfinished download had fetched goes, because nothing else would ever
+    /// remove it.
+    fn remove_download(&mut self, id: i64) {
+        if self.running.contains_key(&id) {
+            return;
+        }
+        let _ = self.with_db(|conn| db::remove_download(conn, id));
+        downloads::remove_temp(&self.download_folder, &downloads::temp_dir(&self.download_folder, id));
+        self.reload_downloads();
+    }
+
+    /// Ask for the download folder. A native dialog blocks the thread that
+    /// opens it, so it gets one of its own.
+    fn pick_download_folder(&mut self) {
+        if self.folder_picking {
+            return;
+        }
+        self.folder_picking = true;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let folder = rfd::FileDialog::new().set_title("Download folder").pick_folder();
+            let _ = tx.send(Msg::DownloadFolder(folder));
+            ctx.request_repaint();
+        });
+    }
+
+    /// End every running download because the app is going away. Their rows
+    /// stay as they are and load as interrupted next time; partial files stay
+    /// too, so Retry continues from them.
+    fn stop_downloads(&mut self) {
+        for running in self.running.values() {
+            running.handle.stop();
+        }
+    }
+
+    /// The Download entry of a video's menu. It is disabled, and says why
+    /// underneath, when the video cannot be downloaded.
+    fn download_entry(&mut self, ui: &mut Ui, card: &VideoCard, upcoming: bool) {
+        let blocked = downloads::blocked(card.live, upcoming, self.ffmpeg().is_some());
+        let clicked = ui
+            .add_enabled_ui(blocked.is_none(), |ui| t::quiet_button(ui, "Download"))
+            .inner
+            .clicked();
+        if let Some(reason) = blocked {
+            ui.scope(|ui| {
+                ui.set_max_width(260.0);
+                ui.add(egui::Label::new(RichText::new(reason).size(11.0).color(t::dim_2())).wrap());
+            });
+        }
+        if clicked {
+            self.queue_download(&card.id, &card.title, &card.channel_name);
+            ui.close();
+        }
+    }
+
     /// Install in place when the build can replace itself (a macOS bundle or the
     /// packaged Windows exe), otherwise fetch the zip and show the user where it
     /// landed.
@@ -1889,6 +2093,8 @@ impl App {
                     .with_db(|conn| db::list_history(conn, 300))
                     .unwrap_or_default()));
             }
+            // Files may have been moved or deleted since the list was read.
+            Route::Downloads => self.reload_downloads(),
             Route::Stats if self.stats.is_idle() => {
                 self.stats = Load::Ready(
                     self.with_db(|conn| db::stats_overview(conn))
@@ -3369,8 +3575,10 @@ impl App {
                     return;
                 }
                 self.detail_chapters.clear();
+                self.detail_upcoming = false;
                 if let Ok(watch) = result {
-                    let Watch { mut detail, chapters, comments, .. } = *watch;
+                    let Watch { mut detail, chapters, comments, upcoming } = *watch;
+                    self.detail_upcoming = upcoming;
                     if let Some(previous) = self.find_card(&id) {
                         if detail.card.channel_avatar.is_empty() {
                             detail.card.channel_avatar = previous.channel_avatar;
@@ -3478,6 +3686,46 @@ impl App {
                 }
                 self.refresh_sync_status();
             }
+            Msg::Download(id, downloads::Event::Progress(progress)) => {
+                if let Some(running) = self.running.get_mut(&id) {
+                    running.progress = Some(progress);
+                }
+            }
+            Msg::Download(id, downloads::Event::Finished(outcome)) => {
+                self.running.remove(&id);
+                let title = self
+                    .downloads
+                    .iter()
+                    .find(|row| row.id == id)
+                    .map(|row| row.title.clone())
+                    .unwrap_or_default();
+                match outcome {
+                    downloads::Outcome::Done(file) => {
+                        self.set_download_state(id, DownloadState::Done, &file.to_string_lossy(), "");
+                        self.toast(format!("Downloaded {title}"));
+                    }
+                    downloads::Outcome::Failed(error) => {
+                        self.set_download_state(id, DownloadState::Failed, "", &error);
+                        self.toast(format!("Download failed: {title}"));
+                    }
+                    downloads::Outcome::Cancelled => {
+                        self.set_download_state(id, DownloadState::Cancelled, "", "");
+                    }
+                }
+                // A slot is free.
+                self.pump_downloads();
+            }
+            Msg::DownloadFolder(folder) => {
+                self.folder_picking = false;
+                // A dialog closed without a folder leaves everything as it was.
+                if let Some(folder) = folder {
+                    let _ = self.with_db(|conn| {
+                        db::set_setting(conn, "download_folder", &folder.to_string_lossy())
+                    });
+                    self.download_folder = folder;
+                    self.reload_downloads();
+                }
+            }
             Msg::Library(job, outcome) => {
                 self.library_busy = false;
                 // A dialog closed without a file leaves everything as it was.
@@ -3520,12 +3768,14 @@ impl App {
                         // DLLs before it replaces the folder and starts the new
                         // build. Try to flush first, then go.
                         self.flush_watch();
+                        self.stop_downloads();
                         self.player.quit();
                         self.preview.quit();
                         std::process::exit(0);
                     } else {
                         // The bundle on disk is already the new build; re-exec
-                        // into it.
+                        // into it. The downloads would outlive this process.
+                        self.stop_downloads();
                         if let Err(err) = update::restart() {
                             self.update = UpdateState::Failed {
                                 err,
@@ -4610,6 +4860,7 @@ impl App {
                     ("saved", "Saved", Route::Saved),
                     ("playlists", "Playlists", Route::Playlists),
                     ("history", "History", Route::History),
+                    ("downloads", "Downloads", Route::Downloads),
                     ("stats", "Statistics", Route::Stats),
                     ("settings", "Settings", Route::Settings),
                 ];
@@ -5607,6 +5858,8 @@ impl App {
                         _ => self.toast("Couldn’t update Saved"),
                     }
                 }
+                let upcoming = self.detail_upcoming && self.detail_id == card.id;
+                self.download_entry(ui, card, upcoming);
                 if t::quiet_button(ui, if self.playlist_picker { "Hide playlists" } else { "Add to playlist" }).clicked() {
                     self.playlist_picker = !self.playlist_picker;
                 }
@@ -6618,6 +6871,145 @@ impl App {
                     self.ensure_loaded();
                 }
             }
+        }
+    }
+
+    fn view_downloads(&mut self, ui: &mut Ui) {
+        let ffmpeg = self.ffmpeg().is_some();
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                t::h1(ui, "Downloads");
+                t::sub(ui, &format!("Saved to {}", self.download_folder.display()));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let change = ui
+                    .add_enabled_ui(!self.folder_picking, |ui| t::quiet_button(ui, "Change folder…"))
+                    .inner;
+                if change.clicked() {
+                    self.pick_download_folder();
+                }
+            });
+        });
+        ui.add_space(14.0);
+
+        if !ffmpeg {
+            t::card_frame().show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(downloads::FFMPEG_NOTICE).size(12.5).color(t::DANGER));
+                    if t::quiet_button(ui, "Check again").clicked() {
+                        self.ffmpeg = None;
+                    }
+                });
+            });
+            ui.add_space(14.0);
+        }
+
+        if self.downloads.is_empty() {
+            self.empty_block(
+                ui,
+                "No downloads yet",
+                "Right-click a video, or open the bookmark menu on its watch page, and choose Download.",
+            );
+            return;
+        }
+
+        let needs_ffmpeg = (!ffmpeg).then_some(downloads::FFMPEG_NOTICE);
+        let rows = self.downloads.clone();
+        for row in &rows {
+            let running = self.running.get(&row.id);
+            let cancelling = running.is_some_and(|running| running.cancelling);
+            let progress = running.and_then(|running| running.progress.clone());
+            let width = ui.available_width();
+            ui.allocate_ui_with_layout(
+                Vec2::new(width, 64.0),
+                Layout::left_to_right(Align::Min),
+                |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width((width - 450.0).max(160.0));
+                        let title = if row.title.is_empty() { "Untitled" } else { &row.title };
+                        ui.add(egui::Label::new(RichText::new(title).size(13.5)).truncate());
+                        let (status, color) = download_status(row, cancelling);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("{} · {status}", row.channel_name))
+                                    .size(11.5)
+                                    .color(color),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(status);
+                        if row.state == DownloadState::Running && !cancelling {
+                            let fraction = progress
+                                .as_ref()
+                                .map_or(0.0, |progress| progress.percent / 100.0)
+                                .clamp(0.0, 1.0);
+                            ui.add_space(4.0);
+                            let (bar, _) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width().min(320.0), 4.0),
+                                Sense::hover(),
+                            );
+                            let radius = CornerRadius::same(2);
+                            ui.painter().rect_filled(bar, radius, Color32::from_white_alpha(46));
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(bar.min, Vec2::new(bar.width() * fraction, bar.height())),
+                                radius,
+                                t::accent(),
+                            );
+                            ui.label(
+                                RichText::new(progress_line(progress.as_ref()))
+                                    .size(11.0)
+                                    .color(t::dim_2()),
+                            );
+                        }
+                    });
+                    // Laid out from the right: the first button is the last one read.
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| match row.state {
+                        DownloadState::Queued | DownloadState::Running => {
+                            if !cancelling && t::quiet_button(ui, "Cancel").clicked() {
+                                self.cancel_download(row.id);
+                            }
+                        }
+                        DownloadState::Failed | DownloadState::Interrupted | DownloadState::Cancelled => {
+                            if t::quiet_button(ui, "Remove from list").clicked() {
+                                self.remove_download(row.id);
+                            }
+                            if row.state != DownloadState::Cancelled
+                                && gated_button(ui, "Retry", needs_ffmpeg)
+                            {
+                                self.queue_download(&row.video_id, &row.title, &row.channel_name);
+                            }
+                        }
+                        DownloadState::Done => {
+                            let file = Path::new(&row.file_path);
+                            if t::quiet_button(ui, "Remove from list")
+                                .on_hover_text("The file stays where it is.")
+                                .clicked()
+                            {
+                                self.remove_download(row.id);
+                            }
+                            if gated_button(ui, "Download again", needs_ffmpeg) {
+                                self.queue_download(&row.video_id, &row.title, &row.channel_name);
+                            }
+                            if t::quiet_button(ui, "Show in folder").clicked() {
+                                match file.parent().filter(|folder| folder.is_dir()) {
+                                    Some(folder) => downloads::open(folder),
+                                    None => self.toast("That folder is no longer there"),
+                                }
+                            }
+                            if self.openable.contains(&row.id) && t::quiet_button(ui, "Open").clicked() {
+                                // Checked again: the list may be minutes old.
+                                if downloads::can_open(file, &self.download_folder) {
+                                    downloads::open(file);
+                                } else {
+                                    self.toast("That file is no longer there");
+                                    self.reload_downloads();
+                                }
+                            }
+                        }
+                    });
+                },
+            );
+            ui.separator();
         }
     }
 
@@ -8582,6 +8974,9 @@ impl App {
             )
             .on_hover_text(&card.title)
             .on_hover_cursor(egui::CursorIcon::PointingHand);
+        // The card's menu: a right-click on the picture or the title.
+        response.context_menu(|ui| self.download_entry(ui, card, false));
+        title.context_menu(|ui| self.download_entry(ui, card, false));
         // Live cards carry no meaningful publish date; they used to show
         // "0 seconds ago" instead of saying what they are.
         let meta = if card.live {
@@ -9137,6 +9532,7 @@ impl eframe::App for App {
                             Route::Channel(id) => self.view_channel(ui, id),
                             Route::Watch(id) => self.view_watch(ui, id),
                             Route::History => self.view_history(ui),
+                            Route::Downloads => self.view_downloads(ui),
                             Route::Stats => self.view_stats(ui),
                             Route::Settings => self.view_settings(ui),
                         }
@@ -9173,6 +9569,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.flush_watch();
+        self.stop_downloads();
         self.player.quit();
         self.preview.quit();
     }
@@ -9328,6 +9725,56 @@ fn wants_more_page(viewport_bottom: f32, content_bottom: f32, loading: bool, has
     !loading && has_next && content_bottom - viewport_bottom < CHANNEL_PREFETCH_DISTANCE
 }
 
+/// What a download's row says after the channel name, and in which color.
+fn download_status(row: &db::Download, cancelling: bool) -> (String, Color32) {
+    match row.state {
+        DownloadState::Queued => ("Waiting".to_string(), t::dim_2()),
+        DownloadState::Running if cancelling => ("Cancelling…".to_string(), t::dim_2()),
+        DownloadState::Running => ("Downloading".to_string(), t::dim_2()),
+        DownloadState::Done => {
+            let name = Path::new(&row.file_path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            (format!("Saved as {name}"), t::dim_2())
+        }
+        DownloadState::Failed => (format!("Failed: {}", row.error), t::DANGER),
+        DownloadState::Cancelled => ("Cancelled".to_string(), t::dim_2()),
+        DownloadState::Interrupted => ("Interrupted when RustTube closed".to_string(), t::dim_2()),
+    }
+}
+
+/// Percent, speed and time left of a running download, leaving out what
+/// yt-dlp does not know yet.
+fn progress_line(progress: Option<&downloads::Progress>) -> String {
+    let Some(progress) = progress else {
+        return "Starting…".to_string();
+    };
+    let mut line = format!("{:.1}%", progress.percent);
+    if !progress.speed.is_empty() {
+        line.push_str(&format!(" · {}", progress.speed));
+    }
+    if !progress.eta.is_empty() {
+        line.push_str(&format!(" · {} left", progress.eta));
+    }
+    line
+}
+
+/// An outlined button that is disabled while `reason` is set, and shows the
+/// reason when pointed at. True when it was clicked.
+fn gated_button(ui: &mut Ui, label: &str, reason: Option<&str>) -> bool {
+    let response = ui
+        .add_enabled_ui(reason.is_none(), |ui| t::quiet_button(ui, label))
+        .inner;
+    match reason {
+        Some(reason) => {
+            response.on_disabled_hover_text(reason);
+            false
+        }
+        None => response.clicked(),
+    }
+}
+
 /// The page `RUSTTUBE_START` names: `channel:<id>`, `playlist:<id>`,
 /// `video:<id>`, or one of the pages that need no id. Anything else is ignored.
 fn start_route(value: &str) -> Option<Route> {
@@ -9342,6 +9789,7 @@ fn start_route(value: &str) -> Option<Route> {
         None => match value {
             "settings" => Some(Route::Settings),
             "history" => Some(Route::History),
+            "downloads" => Some(Route::Downloads),
             "saved" => Some(Route::Saved),
             "playlists" => Some(Route::Playlists),
             "stats" => Some(Route::Stats),
@@ -9811,10 +10259,28 @@ mod tests {
         assert!(start_route(&format!("video:{video}")) == Some(Route::Watch(video.into())));
         assert!(start_route("settings") == Some(Route::Settings));
         assert!(start_route("history") == Some(Route::History));
+        assert!(start_route("downloads") == Some(Route::Downloads));
         assert!(start_route("saved") == Some(Route::Saved));
         assert!(start_route("playlists") == Some(Route::Playlists));
         assert!(start_route("stats") == Some(Route::Stats));
         assert!(start_route(" settings ") == Some(Route::Settings));
+    }
+
+    #[test]
+    fn a_running_download_shows_percent_speed_and_time_left() {
+        let progress = |percent, speed: &str, eta: &str| downloads::Progress {
+            percent,
+            speed: speed.into(),
+            eta: eta.into(),
+        };
+        assert_eq!(
+            progress_line(Some(&progress(42.3, "1.2MiB/s", "00:31"))),
+            "42.3% · 1.2MiB/s · 00:31 left"
+        );
+        // What yt-dlp does not know yet is left out, not shown as "NA".
+        assert_eq!(progress_line(Some(&progress(100.0, "388.57KiB/s", ""))), "100.0% · 388.57KiB/s");
+        assert_eq!(progress_line(Some(&progress(3.0, "", ""))), "3.0%");
+        assert_eq!(progress_line(None), "Starting…");
     }
 
     #[test]

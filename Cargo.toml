@@ -48,7 +48,15 @@ rfd = { version = "0.17.2", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 # Windows 11 rounds an undecorated window only when asked to through DWM.
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm"] }
+# The job object that ends a helper program together with what it started.
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 raw-window-handle = "0.6"
 
 [build-dependencies]
