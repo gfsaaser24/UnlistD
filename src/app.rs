@@ -3199,10 +3199,15 @@ impl App {
         self.flush_watch();
         self.opened = Some(card.clone());
         self.live_id = card.live.then(|| card.id.clone());
-        let resume = self
-            .with_db(|conn| db::history_position(conn, &card.id))
-            .unwrap_or(0);
-        let start_at = at.unwrap_or_else(|| resume_point(card.live, resume, card.duration));
+        // A card that does not know its length asks history, so a video
+        // watched to its end starts over instead of resuming at its end.
+        let (resume, length) = self
+            .with_db(|conn| {
+                let length = if card.duration > 0 { card.duration } else { db::history_duration(conn, &card.id) };
+                (db::history_position(conn, &card.id), length)
+            })
+            .unwrap_or((0, card.duration));
+        let start_at = at.unwrap_or_else(|| resume_point(card.live, resume, length));
         // The player bar appears now, before the stream URL is even known.
         if let Err(err) = self.player.begin(
             &card.id,
@@ -10787,6 +10792,19 @@ mod tests {
 
     /// Covers AE6: watching a live stream counts as watch time and leaves
     /// nothing to resume, nothing completed and nothing to continue.
+    #[test]
+    fn a_finished_video_of_unknown_length_starts_over() {
+        let conn = Connection::open_in_memory().expect("open");
+        db::init(&conn).expect("init");
+        db::record_watch(&conn, &watch("feed0000002", (0, 0), 0, true)).unwrap();
+        db::record_watch(&conn, &watch("feed0000002", (313, 313), 15, false)).unwrap();
+        let resume = db::history_position(&conn, "feed0000002");
+        assert_eq!(resume, 313);
+        assert_eq!(db::history_duration(&conn, "feed0000002"), 313);
+        assert_eq!(resume_point(false, resume, db::history_duration(&conn, "feed0000002")), 0.0);
+        assert_eq!(db::history_duration(&conn, "never-watched"), 0);
+    }
+
     #[test]
     fn live_playback_adds_watch_time_and_no_history_position() {
         let conn = Connection::open_in_memory().expect("open");

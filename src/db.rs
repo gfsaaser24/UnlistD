@@ -1000,6 +1000,21 @@ pub fn history_position(conn: &Connection, video_id: &str) -> i64 {
     .unwrap_or(0)
 }
 
+/// The length history keeps for a video, 0 when it has none. A card from the
+/// subscriptions feed or the library does not know its length; history does
+/// once the video has played.
+pub fn history_duration(conn: &Connection, video_id: &str) -> i64 {
+    conn.query_row(
+        "SELECT duration FROM history WHERE video_id = ?1 AND deleted = 0",
+        params![video_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .unwrap_or(0)
+}
+
 /// History entries with a real, unfinished position. Used by the Continue
 /// watching shelf on Subscriptions.
 pub fn continue_watching(conn: &Connection, limit: i64) -> Vec<HistoryEntry> {
