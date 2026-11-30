@@ -9494,9 +9494,18 @@ impl eframe::App for App {
                 let scroll = &mut ui.style_mut().spacing.scroll;
                 scroll.bar_outer_margin = 0.0;
                 scroll.bar_inner_margin = 16.0;
-                egui::ScrollArea::vertical()
+                let mut content = egui::ScrollArea::vertical()
                     .id_salt(("content", self.route.scroll_key()))
-                    .auto_shrink([false, false])
+                    .auto_shrink([false, false]);
+                // A screenshot is one frame, so it can ask for the part of the
+                // page that many points down: RUSTTUBE_SHOT_SCROLL=600.
+                if self.shot_path.is_some() {
+                    let asked = std::env::var("RUSTTUBE_SHOT_SCROLL").ok();
+                    if let Some(offset) = asked.and_then(|value| value.trim().parse::<f32>().ok()) {
+                        content = content.vertical_scroll_offset(offset.max(0.0));
+                    }
+                }
+                content
                     .show(ui, |ui| {
                         ui.style_mut().spacing.scroll = default_scroll;
                         // Keep full-width cards and right-aligned controls clear
