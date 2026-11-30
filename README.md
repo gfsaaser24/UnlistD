@@ -81,7 +81,9 @@ Starting a video is kept fast deliberately:
   then picks the best variant at or below the selected quality and hands *that*
   to mpv. If YouTube refuses that response, the existing `yt-dlp` path resolves
   the same master instead. Auto uses 1080p; 2160p, 1440p, 1080p, 720p, 480p and
-  360p can be chosen from the player or Settings. Opening one variant instead
+  360p can be chosen from the player or Settings. Under that cap it takes the
+  tallest stream, at 60 fps before 30, in H.264 before VP9, and never an HDR
+  stream while an SDR one exists. Opening one variant instead
   of the master skips subtitle playlists and ffmpeg's variant probing: measured
   **~1.0 s click-to-first-frame**, against ~7 s when mpv resolves YouTube
   itself. Streams are cached per video and quality, and changing quality while
@@ -114,6 +116,11 @@ stream is prefetched; after 700 ms the thumbnail plays from 10% of its duration
 (clamped to 5–30 seconds) with a small **Preview** badge. They work in the card
 grid, the related rail and History, stop when the pointer leaves the thumbnail,
 and stay on the poster for live items. Settings > Playback can disable them.
+
+**Hardware decoding** in Settings > Playback says whether the graphics card may
+decode video in the built-in player and in previews: **Auto** lets it, **Off**
+decodes on the processor, for a machine where the picture goes black or
+stutters. The choice stays on the device and applies at once.
 
 Live streams play through the same built-in path, with no resume point, chapters
 or SponsorBlock lookup, and a stream that has not started shows when it is

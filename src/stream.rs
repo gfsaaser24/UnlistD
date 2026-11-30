@@ -692,10 +692,45 @@ struct Variant {
     audio_group: Option<String>,
 }
 
+/// Where a variant stands among those at or below the height cap (KTD16). The
+/// fields are in the order they count, so the derived ordering is the ranking.
+/// A variant that leaves an attribute out gets its lowest value (SDR for the
+/// range), so a playlist that states none of them is ranked by height alone.
+/// Of two variants that rank alike the one listed first is kept.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Rank {
+    /// An HDR picture is 10-bit and has to be tone-mapped for an ordinary
+    /// screen, so it is played only when nothing else fits. Any
+    /// `VIDEO-RANGE` other than `SDR` is HDR.
+    sdr: bool,
+    height: u32,
+    /// Thousandths of a frame per second, so that 59.94 orders as a whole
+    /// number.
+    frame_rate: u32,
+    codec: u8,
+}
+
+/// H.264 before VP9 before anything else: every graphics card decodes H.264
+/// and most decode VP9.
+fn codec_rank(codecs: Option<&str>) -> u8 {
+    let lists = |prefix: &str| {
+        codecs.is_some_and(|codecs| codecs.split(',').any(|codec| codec.starts_with(prefix)))
+    };
+    if lists("avc1") {
+        2
+    } else if lists("vp09") {
+        1
+    } else {
+        0
+    }
+}
+
 /// Pick the best variant at or below `max_height`, so mpv opens one resolution
 /// directly instead of parsing the master playlist and buffering subtitles.
+/// Best is the tallest SDR picture, at its highest frame rate, in H.264 when
+/// that height offers it.
 fn pick_variant(master: &str, playlist: &str, max_height: u32) -> Option<Variant> {
-    let mut best: Option<(u32, Variant)> = None;
+    let mut best: Option<(Rank, Variant)> = None;
     let mut lines = playlist
         .lines()
         .map(str::trim)
@@ -704,12 +739,19 @@ fn pick_variant(master: &str, playlist: &str, max_height: u32) -> Option<Variant
         if !line.starts_with("#EXT-X-STREAM-INF") {
             continue;
         }
-        let height = line
-            .split(',')
-            .find_map(|part| part.strip_prefix("RESOLUTION="))
+        let height = unquoted(line, "RESOLUTION")
             .and_then(|resolution| resolution.split('x').nth(1))
             .and_then(|height| height.trim().parse::<u32>().ok())
             .unwrap_or(0);
+        let rank = Rank {
+            sdr: unquoted(line, "VIDEO-RANGE").is_none_or(|range| range == "SDR"),
+            height,
+            frame_rate: unquoted(line, "FRAME-RATE")
+                .and_then(|rate| rate.parse::<f32>().ok())
+                .map(|rate| (rate * 1000.0).round() as u32)
+                .unwrap_or(0),
+            codec: codec_rank(attribute(line, "CODECS")),
+        };
         let audio_group = attribute(line, "AUDIO").map(str::to_string);
         let Some(uri) = lines.next() else { break };
         if uri.starts_with('#') || height > max_height {
@@ -717,11 +759,11 @@ fn pick_variant(master: &str, playlist: &str, max_height: u32) -> Option<Variant
         }
         if best
             .as_ref()
-            .map(|(best, _)| height > *best)
+            .map(|(best, _)| rank > *best)
             .unwrap_or(true)
         {
             best = Some((
-                height,
+                rank,
                 Variant {
                     url: absolute(master, uri),
                     audio_group,
@@ -772,6 +814,13 @@ fn attribute<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     let start = line.find(&needle)? + needle.len();
     let rest = &line[start..];
     Some(&rest[..rest.find('"')?])
+}
+
+/// Read `KEY=value` out of an HLS tag, for the attributes that are written
+/// without quotes: `RESOLUTION`, `FRAME-RATE`, `VIDEO-RANGE`.
+fn unquoted<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    line.split(',')
+        .find_map(|part| part.strip_prefix(key)?.strip_prefix('='))
 }
 
 /// Playlist entries are usually absolute; resolve the relative form anyway.
@@ -1003,6 +1052,182 @@ https://host/1080/index.m3u8
                 "selected audio for {height}p"
             );
         }
+    }
+
+    /// A 4K 60 fps HDR video's master as YouTube lists it: H.264 to 1080p60,
+    /// VP9 to 2160p60, and the same VP9 heights again as `VIDEO-RANGE=PQ`.
+    const CODECS_FIXTURE: &str = include_str!("../tests/fixtures/hls-master-codecs.m3u8");
+
+    /// The same playlist with its variants listed last to first. YouTube
+    /// lists H.264 before VP9 and SDR before PQ, so the first variant at the
+    /// tallest height happens to be the right one. The choice must not rest
+    /// on that.
+    fn listed_backwards(playlist: &str) -> String {
+        let mut head = Vec::new();
+        let mut variants = Vec::new();
+        let mut lines = playlist.lines();
+        while let Some(line) = lines.next() {
+            if line.starts_with("#EXT-X-STREAM-INF") {
+                variants.push([line, lines.next().expect("a URL after each variant")]);
+            } else {
+                head.push(line);
+            }
+        }
+        variants.reverse();
+        head.into_iter()
+            .chain(variants.into_iter().flatten())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// `playlist` picks `expected` under `cap`, whichever way it is listed.
+    fn assert_picks(playlist: &str, cap: u32, expected: &str) {
+        for (order, playlist) in [
+            ("as listed", playlist.to_string()),
+            ("listed backwards", listed_backwards(playlist)),
+        ] {
+            assert_eq!(
+                pick_variant(MASTER, &playlist, cap)
+                    .map(|variant| variant.url)
+                    .as_deref(),
+                Some(expected),
+                "cap {cap}, {order}"
+            );
+        }
+    }
+
+    /// The four variants of AE7, in YouTube's attribute syntax.
+    const AE7: &str = r#"#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=6321284,CODECS="avc1.64002A,mp4a.40.2",RESOLUTION=1920x1080,FRAME-RATE=60,VIDEO-RANGE=SDR,AUDIO="234",CLOSED-CAPTIONS=NONE
+https://host/avc1-1080p60/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=7689974,CODECS="vp09.00.41.08,mp4a.40.2",RESOLUTION=1920x1080,FRAME-RATE=60,VIDEO-RANGE=SDR,AUDIO="234",CLOSED-CAPTIONS=NONE
+https://host/vp09-1080p60/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=4688074,CODECS="avc1.640028,mp4a.40.2",RESOLUTION=1920x1080,FRAME-RATE=30,VIDEO-RANGE=SDR,AUDIO="234",CLOSED-CAPTIONS=NONE
+https://host/avc1-1080p30/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=32574395,CODECS="vp09.02.51.10.01.09.16.09.00,mp4a.40.2",RESOLUTION=3840x2160,FRAME-RATE=60,VIDEO-RANGE=PQ,AUDIO="234",CLOSED-CAPTIONS=NONE
+https://host/vp09-pq-2160p60/index.m3u8
+"#;
+
+    #[test]
+    fn the_default_cap_picks_1080p60_h264() {
+        assert_picks(
+            CODECS_FIXTURE,
+            DEFAULT_MAX_HEIGHT,
+            "https://fixture.invalid/video/avc1-1080p60/index.m3u8",
+        );
+        assert_picks(AE7, DEFAULT_MAX_HEIGHT, "https://host/avc1-1080p60/index.m3u8");
+        // The only taller variant is HDR, so a higher cap changes nothing.
+        assert_picks(AE7, 2160, "https://host/avc1-1080p60/index.m3u8");
+    }
+
+    #[test]
+    fn hdr_is_never_picked_while_an_sdr_variant_fits() {
+        // At 144p and 480p the PQ variant is the only one at 60 fps, and at
+        // every height it is listed too.
+        let cases = [
+            (144, "https://fixture.invalid/video/avc1-144p30/index.m3u8"),
+            (480, "https://fixture.invalid/video/avc1-480p30/index.m3u8"),
+            (720, "https://fixture.invalid/video/avc1-720p60/index.m3u8"),
+        ];
+        for (cap, expected) in cases {
+            assert_picks(CODECS_FIXTURE, cap, expected);
+        }
+    }
+
+    #[test]
+    fn above_1080p_the_sdr_vp9_variant_is_picked() {
+        assert_picks(
+            CODECS_FIXTURE,
+            1440,
+            "https://fixture.invalid/video/vp09-1440p60/index.m3u8",
+        );
+        assert_picks(
+            CODECS_FIXTURE,
+            2160,
+            "https://fixture.invalid/video/vp09-2160p60/index.m3u8",
+        );
+    }
+
+    #[test]
+    fn hdr_is_picked_only_when_no_sdr_variant_fits() {
+        let playlist = r#"#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=14408466,CODECS="vp09.00.50.08,mp4a.40.2",RESOLUTION=2560x1440,FRAME-RATE=60,VIDEO-RANGE=SDR,AUDIO="234",CLOSED-CAPTIONS=NONE
+https://host/vp09-1440p60/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=4896993,CODECS="vp09.02.40.10.01.09.16.09.00,mp4a.40.2",RESOLUTION=1280x720,FRAME-RATE=60,VIDEO-RANGE=PQ,AUDIO="234",CLOSED-CAPTIONS=NONE
+https://host/vp09-pq-720p60/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=8047925,CODECS="vp09.02.41.10.01.09.16.09.00,mp4a.40.2",RESOLUTION=1920x1080,FRAME-RATE=60,VIDEO-RANGE=PQ,AUDIO="234",CLOSED-CAPTIONS=NONE
+https://host/vp09-pq-1080p60/index.m3u8
+"#;
+        assert_picks(playlist, 1080, "https://host/vp09-pq-1080p60/index.m3u8");
+        assert_picks(playlist, 1440, "https://host/vp09-1440p60/index.m3u8");
+    }
+
+    /// A 25 fps video's variants as YouTube lists them: one frame rate at
+    /// every height, both codecs to 1080p, VP9 alone above.
+    const NO_60_FPS: &str = r#"#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=1248435,CODECS="avc1.4D401F,mp4a.40.2",RESOLUTION=1280x720,FRAME-RATE=25,VIDEO-RANGE=SDR,YT-EXT-ABSOLUTE-LOUDNESS=-13.010,AUDIO="234",SUBTITLES="vtt",CLOSED-CAPTIONS=NONE
+https://host/avc1-720p25/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=4688074,CODECS="avc1.640028,mp4a.40.2",RESOLUTION=1920x1080,FRAME-RATE=25,VIDEO-RANGE=SDR,YT-EXT-ABSOLUTE-LOUDNESS=-13.010,AUDIO="234",SUBTITLES="vtt",CLOSED-CAPTIONS=NONE
+https://host/avc1-1080p25/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1048474,CODECS="vp09.00.31.08,mp4a.40.2",RESOLUTION=1280x720,FRAME-RATE=25,VIDEO-RANGE=SDR,YT-EXT-ABSOLUTE-LOUDNESS=-13.010,AUDIO="234",SUBTITLES="vtt",CLOSED-CAPTIONS=NONE
+https://host/vp09-720p25/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1763840,CODECS="vp09.00.40.08,mp4a.40.2",RESOLUTION=1920x1080,FRAME-RATE=25,VIDEO-RANGE=SDR,YT-EXT-ABSOLUTE-LOUDNESS=-13.010,AUDIO="234",SUBTITLES="vtt",CLOSED-CAPTIONS=NONE
+https://host/vp09-1080p25/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=9564454,CODECS="vp09.00.50.08,mp4a.40.2",RESOLUTION=2560x1440,FRAME-RATE=25,VIDEO-RANGE=SDR,YT-EXT-ABSOLUTE-LOUDNESS=-13.010,AUDIO="234",SUBTITLES="vtt",CLOSED-CAPTIONS=NONE
+https://host/vp09-1440p25/index.m3u8
+"#;
+
+    #[test]
+    fn a_video_without_60_fps_gets_its_tallest_variant() {
+        assert_picks(NO_60_FPS, 720, "https://host/avc1-720p25/index.m3u8");
+        assert_picks(NO_60_FPS, DEFAULT_MAX_HEIGHT, "https://host/avc1-1080p25/index.m3u8");
+        assert_picks(NO_60_FPS, 2160, "https://host/vp09-1440p25/index.m3u8");
+    }
+
+    #[test]
+    fn height_counts_before_frame_rate_and_frame_rate_before_codec() {
+        let playlist = r#"#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=3817207,CODECS="avc1.4D4020,mp4a.40.2",RESOLUTION=1280x720,FRAME-RATE=60,VIDEO-RANGE=SDR,AUDIO="234",CLOSED-CAPTIONS=NONE
+https://host/avc1-720p60/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=4688074,CODECS="avc1.640028,mp4a.40.2",RESOLUTION=1920x1080,FRAME-RATE=30,VIDEO-RANGE=SDR,AUDIO="234",CLOSED-CAPTIONS=NONE
+https://host/avc1-1080p30/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=7689974,CODECS="vp09.00.41.08,mp4a.40.2",RESOLUTION=2560x1440,FRAME-RATE=30,VIDEO-RANGE=SDR,AUDIO="234",CLOSED-CAPTIONS=NONE
+https://host/vp09-1440p30/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=14408466,CODECS="vp09.00.50.08,mp4a.40.2",RESOLUTION=2560x1440,FRAME-RATE=60,VIDEO-RANGE=SDR,AUDIO="234",CLOSED-CAPTIONS=NONE
+https://host/vp09-1440p60/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=9564454,CODECS="avc1.640032,mp4a.40.2",RESOLUTION=2560x1440,FRAME-RATE=30,VIDEO-RANGE=SDR,AUDIO="234",CLOSED-CAPTIONS=NONE
+https://host/avc1-1440p30/index.m3u8
+"#;
+        // 1080p30 is taller than 720p60.
+        assert_picks(playlist, DEFAULT_MAX_HEIGHT, "https://host/avc1-1080p30/index.m3u8");
+        // At 1440p the 60 fps variant is VP9 and an H.264 one exists at 30.
+        assert_picks(playlist, 1440, "https://host/vp09-1440p60/index.m3u8");
+    }
+
+    #[test]
+    fn audio_follows_the_variant_picked_from_the_codec_fixture() {
+        // 144p pairs with audio group 233, every taller variant with 234.
+        let cases = [
+            (144, "https://fixture.invalid/video/avc1-144p30/index.m3u8", "233"),
+            (1080, "https://fixture.invalid/video/avc1-1080p60/index.m3u8", "234"),
+        ];
+        for (cap, video, audio_group) in cases {
+            let resolved = resolved_from_playlist(MASTER, &listed_backwards(CODECS_FIXTURE), cap);
+            assert_eq!(resolved.video, video, "selected {cap}p video");
+            let expected_audio = format!("https://fixture.invalid/audio/{audio_group}/index.m3u8");
+            assert_eq!(
+                resolved.audio.as_deref(),
+                Some(expected_audio.as_str()),
+                "selected audio for {cap}p"
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_under_the_cap_leaves_the_master_to_mpv() {
+        let resolved = resolved_from_playlist(MASTER, CODECS_FIXTURE, 100);
+        assert_eq!(resolved.video, MASTER);
+        assert!(resolved.audio.is_none());
     }
 
     #[test]

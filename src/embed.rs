@@ -397,9 +397,9 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn new(volume: i32, ctx: egui::Context) -> Self {
+    pub fn new(volume: i32, ctx: egui::Context, hardware_decoding: HardwareDecoding) -> Self {
         let volume = volume.clamp(0, 130);
-        let inner = Inner::start(volume, ctx, false);
+        let inner = Inner::start(volume, ctx, false, hardware_decoding);
         Self {
             inner,
             volume,
@@ -411,8 +411,8 @@ impl Player {
 
     /// A muted, looping renderer for the thumbnail hover preview. It is a
     /// separate mpv instance so it never interferes with the selected video.
-    pub fn new_preview(ctx: egui::Context) -> Self {
-        let inner = Inner::start(0, ctx, true);
+    pub fn new_preview(ctx: egui::Context, hardware_decoding: HardwareDecoding) -> Self {
+        let inner = Inner::start(0, ctx, true, hardware_decoding);
         Self {
             inner,
             volume: 0,
@@ -549,6 +549,14 @@ impl Player {
         }
     }
 
+    /// Writing `hwdec` while a video plays makes mpv reopen its decoder, so
+    /// the setting applies at once.
+    pub fn set_hardware_decoding(&mut self, setting: HardwareDecoding) {
+        if let Some(inner) = &self.inner {
+            inner.command(&["set", "hwdec", hwdec(setting, cfg!(target_os = "windows"))]);
+        }
+    }
+
     pub fn stop(&mut self) {
         self.now = None;
         if let Some(inner) = &self.inner {
@@ -603,15 +611,78 @@ impl Drop for Player {
 
 // ------------------------------------------------------------------- setup
 
+/// The user's "Hardware decoding" setting. Both players follow it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HardwareDecoding {
+    /// The graphics card decodes when it can.
+    Auto,
+    /// The processor decodes.
+    Off,
+}
+
+/// What Windows starts with until the user chooses. Decoding on the graphics
+/// card has not been tried on real Windows hardware yet: if 1080p60 or 2160p60
+/// shows black or dropped frames there, make this `HardwareDecoding::Off`. The
+/// setting stays either way.
+const WINDOWS_DEFAULT: HardwareDecoding = HardwareDecoding::Auto;
+
+impl HardwareDecoding {
+    /// What a device starts with until the user chooses.
+    pub fn platform_default() -> Self {
+        if cfg!(target_os = "windows") {
+            WINDOWS_DEFAULT
+        } else {
+            HardwareDecoding::Auto
+        }
+    }
+
+    /// The stored value, or the platform's default for anything else.
+    pub fn from_setting(value: &str) -> Self {
+        match value {
+            "auto" => HardwareDecoding::Auto,
+            "off" => HardwareDecoding::Off,
+            _ => Self::platform_default(),
+        }
+    }
+
+    pub fn setting(self) -> &'static str {
+        match self {
+            HardwareDecoding::Auto => "auto",
+            HardwareDecoding::Off => "off",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            HardwareDecoding::Auto => "Auto",
+            HardwareDecoding::Off => "Off",
+        }
+    }
+}
+
+/// mpv's `hwdec` value for a setting on a platform.
+fn hwdec(setting: HardwareDecoding, windows: bool) -> &'static str {
+    match setting {
+        HardwareDecoding::Off => "no",
+        // D3D11VA output into an OpenGL FBO occasionally hands back a black
+        // frame, so on Windows the decoded frame is copied back to memory
+        // instead of being handed over on the graphics card.
+        HardwareDecoding::Auto if windows => "auto-copy",
+        HardwareDecoding::Auto => "auto-safe",
+    }
+}
+
 /// The options a player is created with. `preview` is the silent hover
 /// preview, which loops.
-fn startup_options(volume: i32, preview: bool) -> Vec<(&'static str, String)> {
-    // D3D11VA output into an OpenGL FBO occasionally hands back a black
-    // frame; CPU decode at 1080p is fast enough to avoid the flashes.
-    let hwdec = if cfg!(target_os = "windows") { "no" } else { "auto-safe" };
+fn startup_options(
+    volume: i32,
+    preview: bool,
+    hardware_decoding: HardwareDecoding,
+) -> Vec<(&'static str, String)> {
+    let hwdec_value = hwdec(hardware_decoding, cfg!(target_os = "windows"));
     let mut options = vec![
         ("vo", "libmpv".to_string()),
-        ("hwdec", hwdec.to_string()),
+        ("hwdec", hwdec_value.to_string()),
         ("idle", "yes".to_string()),
         ("keep-open", "no".to_string()),
         ("terminal", "no".to_string()),
@@ -626,12 +697,28 @@ fn startup_options(volume: i32, preview: bool) -> Vec<(&'static str, String)> {
         options.push(("mute", "yes".to_string()));
         options.push(("aid", "no".to_string()));
         options.push(("loop-file", "inf".to_string()));
+    } else if let Some(log) = std::env::var_os("RUSTTUBE_MPV_DEBUG") {
+        // Debug aid: RUSTTUBE_MPV_DEBUG=<file> writes mpv's log there and
+        // keeps the decoder in use and the dropped frames on the picture,
+        // where a RUSTTUBE_SHOT frame shows them.
+        options.push(("log-file", log.to_string_lossy().into_owned()));
+        options.push(("osd-level", "3".to_string()));
+        options.push((
+            "osd-status-msg",
+            "hwdec ${hwdec-current} | dropped ${frame-drop-count} | decoder dropped ${decoder-frame-drop-count} | ${estimated-vf-fps} fps | ${video-params/h}p ${video-codec}"
+                .to_string(),
+        ));
     }
     options
 }
 
 impl Inner {
-    fn start(volume: i32, ctx: egui::Context, preview: bool) -> Option<Arc<Inner>> {
+    fn start(
+        volume: i32,
+        ctx: egui::Context,
+        preview: bool,
+        hardware_decoding: HardwareDecoding,
+    ) -> Option<Arc<Inner>> {
         let mpv = unsafe { mpv_create() };
         if mpv.is_null() {
             return None;
@@ -656,7 +743,7 @@ impl Inner {
             media: Mutex::new(None),
             preview,
         });
-        for (name, value) in startup_options(volume, preview) {
+        for (name, value) in startup_options(volume, preview, hardware_decoding) {
             inner.set_option(name, &value);
         }
         if unsafe { mpv_initialize(mpv) } < 0 {
@@ -1326,7 +1413,7 @@ mod tests {
     #[test]
     fn both_players_keep_their_ytdlp_away_from_the_users_configuration() {
         for preview in [false, true] {
-            let options = startup_options(80, preview);
+            let options = startup_options(80, preview, HardwareDecoding::Auto);
             assert!(
                 options.contains(&("ytdl-raw-options", "ignore-config=".to_string())),
                 "preview {preview}: {options:?}"
@@ -1334,8 +1421,40 @@ mod tests {
         }
         // Only the hover preview is silent.
         let muted = ("mute", "yes".to_string());
-        assert!(startup_options(80, true).contains(&muted));
-        assert!(!startup_options(80, false).contains(&muted));
-        assert!(startup_options(80, false).contains(&("volume", "80".to_string())));
+        assert!(startup_options(80, true, HardwareDecoding::Auto).contains(&muted));
+        assert!(!startup_options(80, false, HardwareDecoding::Auto).contains(&muted));
+        assert!(startup_options(80, false, HardwareDecoding::Auto)
+            .contains(&("volume", "80".to_string())));
+    }
+
+    #[test]
+    fn hardware_decoding_maps_to_mpvs_hwdec_per_platform() {
+        // Windows copies decoded frames back; elsewhere mpv's safe list is
+        // used as before.
+        assert_eq!(hwdec(HardwareDecoding::Auto, true), "auto-copy");
+        assert_eq!(hwdec(HardwareDecoding::Auto, false), "auto-safe");
+        assert_eq!(hwdec(HardwareDecoding::Off, true), "no");
+        assert_eq!(hwdec(HardwareDecoding::Off, false), "no");
+    }
+
+    #[test]
+    fn both_players_are_started_with_the_hardware_decoding_setting() {
+        for preview in [false, true] {
+            assert!(
+                startup_options(80, preview, HardwareDecoding::Off)
+                    .contains(&("hwdec", "no".to_string())),
+                "preview {preview}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stored_choice_is_kept_and_anything_else_is_the_platforms_default() {
+        assert_eq!(HardwareDecoding::from_setting("auto"), HardwareDecoding::Auto);
+        assert_eq!(HardwareDecoding::from_setting("off"), HardwareDecoding::Off);
+        assert_eq!(
+            HardwareDecoding::from_setting(""),
+            HardwareDecoding::platform_default()
+        );
     }
 }

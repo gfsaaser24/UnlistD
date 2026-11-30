@@ -569,6 +569,7 @@ struct Backend {
 }
 
 impl Backend {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         mode: PlaybackMode,
         volume: i32,
@@ -577,10 +578,11 @@ impl Backend {
         quality: Quality,
         mpv: PathBuf,
         ctx: egui::Context,
+        hardware_decoding: crate::embed::HardwareDecoding,
     ) -> Self {
         let mut backend = Self {
             mode,
-            embedded: crate::embed::Player::new(volume, ctx),
+            embedded: crate::embed::Player::new(volume, ctx, hardware_decoding),
             external: None,
             mpv,
             speed: speed.clamp(0.25, 4.0),
@@ -756,6 +758,12 @@ impl Backend {
         if let Some(external) = &mut self.external {
             external.set_volume(volume);
         }
+    }
+
+    /// Only the built-in player has the setting; a separate mpv window keeps
+    /// its own `--hwdec`.
+    fn set_hardware_decoding(&mut self, setting: crate::embed::HardwareDecoding) {
+        self.embedded.set_hardware_decoding(setting);
     }
 
     fn set_speed(&mut self, speed: f64) {
@@ -946,6 +954,9 @@ pub struct App {
     /// Where Streamlink is, for the line in Settings. The outer `None` means
     /// it has not been looked for since Settings was last opened.
     streamlink_found: Option<Option<PathBuf>>,
+    /// Whether the graphics card may decode video. Stays on this device,
+    /// whose graphics card it is about.
+    hardware_decoding: crate::embed::HardwareDecoding,
     /// Last background sync attempt, so auto-sync does not hammer the cloud
     /// client every frame.
     last_auto_sync: Instant,
@@ -1091,6 +1102,9 @@ impl App {
         let streamlink_enabled = db::get_setting(&conn, "streamlink")
             .map(|v| v != "0")
             .unwrap_or(true);
+        let hardware_decoding = crate::embed::HardwareDecoding::from_setting(
+            &db::get_setting(&conn, "hardware_decoding").unwrap_or_default(),
+        );
         let mode = PlaybackMode::from_setting(
             &db::get_setting(&conn, "playback").unwrap_or_default(),
         );
@@ -1132,8 +1146,9 @@ impl App {
             quality,
             mpv_path,
             ctx.clone(),
+            hardware_decoding,
         );
-        let preview = crate::embed::Player::new_preview(ctx.clone());
+        let preview = crate::embed::Player::new_preview(ctx.clone(), hardware_decoding);
 
         let mut app = App {
             thumbs: Thumbs::new(rt.handle().clone()),
@@ -1208,6 +1223,7 @@ impl App {
             ffmpeg: None,
             streamlink_enabled,
             streamlink_found: None,
+            hardware_decoding,
             last_auto_sync: Instant::now(),
             update: UpdateState::Idle,
             wide_player: false,
@@ -1689,6 +1705,39 @@ impl App {
                 .to_string(),
         };
         ui.label(RichText::new(note).size(11.0).color(t::dim_2()));
+    }
+
+    /// The Hardware decoding choice of the Playback card. It is about this
+    /// device's graphics card, so it is stored at once and is not synced.
+    fn hardware_decoding_setting(&mut self, ui: &mut Ui) {
+        use crate::embed::HardwareDecoding;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Hardware decoding").size(12.0).color(t::dim()));
+            let mut choice = self.hardware_decoding;
+            egui::ComboBox::from_id_salt("settings-hardware-decoding")
+                .selected_text(choice.label())
+                .show_ui(ui, |ui| {
+                    for option in [HardwareDecoding::Auto, HardwareDecoding::Off] {
+                        ui.selectable_value(&mut choice, option, option.label());
+                    }
+                });
+            if choice != self.hardware_decoding {
+                if self.with_db(|conn| db::set_setting(conn, "hardware_decoding", choice.setting()).is_ok()) == Some(true) {
+                    self.hardware_decoding = choice;
+                    self.player.set_hardware_decoding(choice);
+                    self.preview.set_hardware_decoding(choice);
+                } else {
+                    self.toast("Could not save the hardware decoding setting");
+                }
+            }
+        });
+        ui.label(
+            RichText::new(
+                "Auto lets the graphics card decode video in the built-in player and in previews. Choose Off if the picture goes black or stutters. This applies at once.",
+            )
+            .size(11.0)
+            .color(t::dim_2()),
+        );
     }
 
     /// Read the download list again, and which finished files can be opened.
@@ -8078,6 +8127,8 @@ impl App {
                     );
                     ui.add_space(8.0);
                     self.streamlink_setting(ui);
+                    ui.add_space(8.0);
+                    self.hardware_decoding_setting(ui);
                     if self.settings.playback == "mpv" {
                         ui.add_space(8.0);
                         ui.label(RichText::new("mpv executable").size(12.0).color(t::dim()));
