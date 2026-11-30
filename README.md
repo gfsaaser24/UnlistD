@@ -89,7 +89,9 @@ Starting a video is kept fast deliberately:
   itself. Streams are cached per video and quality, and changing quality while
   playing reloads the same position and pause state.
 - **Prefetch on hover.** Resting the pointer on a card for 140 ms starts the
-  resolution, so a click usually finds the URL already waiting.
+  resolution, so a click usually finds the URL already waiting. Resting on a
+  video in any list, rows included, also loads its page details, which are kept
+  for five minutes and answer the click from memory.
 - **Immediate feedback.** The player bar appears the moment you click and shows
   "Starting…" until mpv reports a real position, so the app never looks stuck.
 

@@ -123,6 +123,9 @@ enum Msg {
     FeedDone(bool),
     Channel(String, Result<ChannelPage, String>),
     ChannelMore(String, Page<VideoCard>),
+    /// A watch page that came back from YouTube, for a hover or for an open.
+    /// It is kept for the next open, and shown when an open is waiting for it.
+    DetailFetched(String, Result<Box<Watch>, String>),
     Detail(String, u64, Result<Box<Watch>, String>),
     Description(String, u64, Result<Box<VideoDetail>, String>),
     /// A page of the comments under a video, or of the replies to the comment
@@ -192,6 +195,60 @@ impl CommentList {
             }
             Err(error) => self.failed = Some(error),
         }
+    }
+}
+
+/// How long a watch page that was fetched answers the next open from memory.
+const DETAIL_LIFETIME: Duration = Duration::from_secs(5 * 60);
+/// The most watch pages kept at once. Resting on one video after another
+/// across a long list replaces the oldest instead of growing without end.
+const DETAIL_CAP: usize = 32;
+
+/// The watch pages fetched in the last few minutes, and the ones being
+/// fetched now. Resting the pointer on a video fetches its page, so opening
+/// it shortly after is answered from here and YouTube is asked once. The
+/// clock is an argument so the rules can be tested without waiting.
+#[derive(Default)]
+struct DetailCache {
+    kept: HashMap<String, (Instant, Watch)>,
+    in_flight: HashSet<String>,
+}
+
+impl DetailCache {
+    /// The page kept for a video, while it is younger than five minutes.
+    fn get(&self, id: &str, now: Instant) -> Option<&Watch> {
+        let (stored, watch) = self.kept.get(id)?;
+        (now.duration_since(*stored) < DETAIL_LIFETIME).then_some(watch)
+    }
+
+    /// Whether to fetch a video's page now: no fresh one is kept and none is
+    /// on its way. A caller told yes owes a `store` or a `release`.
+    fn claim(&mut self, id: &str, now: Instant) -> bool {
+        self.get(id, now).is_none() && self.in_flight.insert(id.to_string())
+    }
+
+    /// Keeps the page a fetch brought back, in place of the oldest one when
+    /// the cache is full.
+    fn store(&mut self, id: &str, watch: Watch, now: Instant) {
+        self.in_flight.remove(id);
+        self.kept.remove(id);
+        // A stream or premiere that has not started will start while a kept
+        // page still says it has not, and an open would stop it for that.
+        if watch.upcoming {
+            return;
+        }
+        if self.kept.len() >= DETAIL_CAP {
+            let oldest = self.kept.iter().min_by_key(|(_, (stored, _))| *stored).map(|(id, _)| id.clone());
+            if let Some(oldest) = oldest {
+                self.kept.remove(&oldest);
+            }
+        }
+        self.kept.insert(id.to_string(), (now, watch));
+    }
+
+    /// Ends a fetch that failed. Nothing is kept, so the next ask fetches.
+    fn release(&mut self, id: &str) {
+        self.in_flight.remove(id);
     }
 }
 
@@ -839,7 +896,14 @@ pub struct App {
     /// list, including ones `find_card` does not search.
     opened: Option<VideoCard>,
     hover_card: Option<(String, Instant)>,
-    hover_now: Option<(String, bool, f64)>,
+    /// The video under the pointer in this frame, whether it is live, and
+    /// where its preview starts when the pointer is on its thumbnail.
+    hover_now: Option<(String, bool, Option<f64>)>,
+    /// The watch page of the video the pointer rests on was asked for. Once
+    /// per rest, so a fetch that fails is not sent again on every frame.
+    hover_asked: bool,
+    /// Watch pages fetched on hover or on open, kept for five minutes.
+    details: DetailCache,
     preview_id: Option<String>,
     /// Channels the avatar backfill already asked about, so one that has no
     /// avatar to give is asked once per launch.
@@ -1174,6 +1238,8 @@ impl App {
             opened: None,
             hover_card: None,
             hover_now: None,
+            hover_asked: false,
+            details: DetailCache::default(),
             preview_id: None,
             avatar_requests: HashSet::new(),
             avatar_backfill: false,
@@ -2063,13 +2129,43 @@ impl App {
         self.detail_request += 1;
         self.description = Load::Loading;
         let request = self.detail_request;
+        // Resting on the video usually fetched its page already. That page is
+        // handed over as a message, the way a fetched one arrives, so an open
+        // goes through the same steps in the same order either way.
+        if let Some(watch) = self.details.get(id, Instant::now()).cloned() {
+            if stream::timing_enabled() {
+                eprintln!("[rusttube timing] details for {id}: from memory");
+            }
+            let id = id.to_string();
+            self.spawn(async move { Msg::Detail(id, request, Ok(Box::new(watch))) });
+            return;
+        }
+        // A fetch a hover started and that is still on its way answers this.
+        self.fetch_detail(id);
+    }
+
+    /// Fetch a video's watch page, unless a fresh one is kept or one is on its
+    /// way. Hover and open share it, so the page is asked for once. The call
+    /// is the anonymous one in every mode: nothing signed goes out on a hover.
+    fn fetch_detail(&mut self, id: &str) {
+        if !self.details.claim(id, Instant::now()) {
+            return;
+        }
         let youtube = self.youtube.clone();
         let id = id.to_string();
         self.spawn(async move {
+            let started = Instant::now();
             let result = tokio::time::timeout(Duration::from_secs(12), youtube.video(&id))
                 .await
                 .unwrap_or_else(|_| Err("The video API timed out".into()));
-            Msg::Detail(id, request, result.map(Box::new))
+            if stream::timing_enabled() {
+                let outcome = if result.is_ok() { "fetched in" } else { "failed after" };
+                eprintln!(
+                    "[rusttube timing] details for {id}: {outcome} {:.2}s",
+                    started.elapsed().as_secs_f64()
+                );
+            }
+            Msg::DetailFetched(id, result.map(Box::new))
         });
     }
 
@@ -3206,9 +3302,25 @@ impl App {
     ///
     /// A card marked live is left alone: prefetched, it would sit in the
     /// cache from the built-in path and a click would never reach Streamlink.
+    /// Its watch page is fetched like any other.
+    ///
+    /// Every list calls this for the video under the pointer, with or without
+    /// a thumbnail to preview: it is the one way a hover starts anything.
     fn prefetch_hover(&mut self, id: &str, live: bool) {
+        // Without this the end of the frame takes the pointer to have left,
+        // and restarts the timer. A hovered thumbnail adds its preview after.
+        self.hover_now = Some((id.to_string(), live, None));
         if self.hover_card.as_ref().map(|(hovered, _)| hovered.as_str()) != Some(id) {
             self.hover_card = Some((id.to_string(), Instant::now()));
+            self.hover_asked = false;
+        }
+        let rested = self
+            .hover_card
+            .as_ref()
+            .is_some_and(|(_, since)| since.elapsed() >= Duration::from_millis(140));
+        if rested && !self.hover_asked {
+            self.hover_asked = true;
+            self.fetch_detail(id);
         }
         let height = self.player.quality.height();
         if !live && self.streams.get(id, height).is_none() {
@@ -3247,6 +3359,11 @@ impl App {
     fn sync_hover_preview(&mut self) {
         let Some((id, live, start_at)) = self.hover_now.clone() else {
             self.hover_card = None;
+            self.stop_preview();
+            return;
+        };
+        // The pointer is on the video's row, not on a thumbnail that previews.
+        let Some(start_at) = start_at else {
             self.stop_preview();
             return;
         };
@@ -3718,6 +3835,17 @@ impl App {
                         }
                     }
                     self.channel = loaded(result);
+                }
+            }
+            Msg::DetailFetched(id, result) => {
+                match &result {
+                    Ok(watch) => self.details.store(&id, (**watch).clone(), Instant::now()),
+                    Err(_) => self.details.release(&id),
+                }
+                // A hover's page is only kept. The page of the video being
+                // opened is shown, whichever of the two asked for it.
+                if self.detail_id == id && matches!(self.description, Load::Loading) {
+                    self.handle(Msg::Detail(id, self.detail_request, result));
                 }
             }
             Msg::Detail(id, request, result) => {
@@ -6048,6 +6176,7 @@ impl App {
         let response = t::quiet_button(ui, &label)
             .on_hover_text("Videos lined up after this one");
         let mut play: Option<usize> = None;
+        let mut hovered: Option<(String, bool)> = None;
         let mut remove: Option<usize> = None;
         let mut clear = false;
         egui::Popup::menu(&response)
@@ -6082,6 +6211,9 @@ impl App {
                                 if title.clicked() {
                                     play = Some(index);
                                 }
+                                if title.hovered() {
+                                    hovered = Some((queued.id.clone(), queued.live));
+                                }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if ui.small_button("×").clicked() {
                                         remove = Some(index);
@@ -6104,6 +6236,9 @@ impl App {
                     let _ = self.with_db(|conn| db::set_setting(conn, "autoplay_next", value));
                 }
             });
+        if let Some((id, live)) = hovered {
+            self.prefetch_hover(&id, live);
+        }
         if clear {
             self.queue.clear();
         }
@@ -6752,10 +6887,11 @@ impl App {
                             } else {
                                 format!("Next: {short}")
                             };
-                            if t::quiet_button(ui, &label)
-                                .on_hover_text(&next.title)
-                                .clicked()
-                            {
+                            let button = t::quiet_button(ui, &label).on_hover_text(&next.title);
+                            if button.hovered() {
+                                self.prefetch_hover(&next.id, next.live);
+                            }
+                            if button.clicked() {
                                 self.navigate(Route::Watch(next.id.clone()));
                                 if self.attempted.as_deref() != Some(next.id.as_str()) {
                                     self.start_playback(next);
@@ -6853,6 +6989,8 @@ impl App {
     fn related_row(&mut self, ui: &mut Ui, video: &VideoCard) -> Option<Rect> {
         let width = ui.available_width();
         let mut open_title = false;
+        // The title takes clicks of its own, so the row under it is not hovered.
+        let mut title_hovered = false;
         let mut thumb_hovered = false;
         let mut thumb_rect = Rect::NOTHING;
         let response = ui
@@ -6885,6 +7023,7 @@ impl App {
                             .on_hover_text(&video.title)
                             .on_hover_cursor(egui::CursorIcon::PointingHand);
                         open_title |= title.clicked();
+                        title_hovered = title.hovered();
                         ui.label(
                             RichText::new(&video.channel_name).size(11.0).color(t::dim_2()),
                         );
@@ -6901,14 +7040,14 @@ impl App {
                 },
             )
             .response;
-        if response.hovered() {
+        if response.hovered() || title_hovered {
             self.prefetch_hover(&video.id, video.live);
         }
         if thumb_hovered {
             self.hover_now = Some((
                 video.id.clone(),
                 video.live,
-                Self::preview_start(video.duration),
+                Some(Self::preview_start(video.duration)),
             ));
         }
         let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -6969,6 +7108,7 @@ impl App {
                 let mut remove: Option<String> = None;
                 for item in &items {
                     let mut open_title = false;
+                    let mut title_hovered = false;
                     let mut thumb_hovered = false;
                     let mut thumb_rect = Rect::NOTHING;
                     let width = ui.available_width();
@@ -7016,6 +7156,7 @@ impl App {
                                         )
                                         .on_hover_cursor(egui::CursorIcon::PointingHand);
                                     open_title |= title.clicked();
+                                    title_hovered = title.hovered();
                                     ui.label(
                                         RichText::new(format!(
                                             "{} · watched {}",
@@ -7046,7 +7187,7 @@ impl App {
                         .response;
                     let response =
                         response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if response.hovered() {
+                    if response.hovered() || title_hovered {
                         // The history does not know which of its videos are live.
                         self.prefetch_hover(&item.video_id, false);
                     }
@@ -7054,7 +7195,7 @@ impl App {
                         self.hover_now = Some((
                             item.video_id.clone(),
                             false,
-                            Self::preview_start(item.duration),
+                            Some(Self::preview_start(item.duration)),
                         ));
                     }
                     if (response.interact(Sense::click()).clicked() || open_title)
@@ -7353,16 +7494,19 @@ impl App {
 
     /// One compact thumbnail row shared by Saved and the playlist pages.
     /// Returns (open the video, the row's action button was pressed, rect).
+    /// `live` is what the list knows of the video; a stored row says false.
     fn media_row(
         &mut self,
         ui: &mut Ui,
         video_id: &str,
+        live: bool,
         title: &str,
         channel: &str,
         action_label: &str,
     ) -> (bool, bool, Rect) {
         let width = ui.available_width();
         let mut open = false;
+        let mut title_hovered = false;
         let mut action = false;
         let mut thumb_rect = Rect::NOTHING;
         let response = ui
@@ -7378,14 +7522,15 @@ impl App {
                     ui.vertical(|ui| {
                         ui.set_width((width - 210.0).max(120.0));
                         let title = if title.is_empty() { "Untitled" } else { title };
-                        open |= ui
+                        let title = ui
                             .add(
                                 egui::Label::new(RichText::new(title).size(13.5))
                                     .truncate()
                                     .sense(Sense::click()),
                             )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked();
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        open |= title.clicked();
+                        title_hovered = title.hovered();
                         ui.label(
                             RichText::new(if channel.is_empty() {
                                 "Unknown channel"
@@ -7404,6 +7549,9 @@ impl App {
                 },
             )
             .response;
+        if response.hovered() || title_hovered {
+            self.prefetch_hover(video_id, live);
+        }
         // The thumbnail and blank space open the video too; the action button
         // keeps its own click even though the row underneath is clickable.
         if !action && response.interact(Sense::click()).clicked() {
@@ -7439,6 +7587,7 @@ impl App {
                     let (clicked, action, rect) = self.media_row(
                         ui,
                         &item.video_id,
+                        false,
                         &item.title,
                         &item.channel_name,
                         "Remove",
@@ -7679,6 +7828,7 @@ impl App {
             let (clicked, action, rect) = self.media_row(
                 ui,
                 &item.video_id,
+                false,
                 &item.title,
                 &item.channel_name,
                 "Remove",
@@ -7825,6 +7975,7 @@ impl App {
             let (clicked, action, rect) = self.media_row(
                 ui,
                 &video.id,
+                video.live,
                 &video.title,
                 &video.channel_name,
                 "Queue",
@@ -9097,6 +9248,10 @@ impl App {
                     )
                     .on_hover_text(&entry.title);
                 clicked |= title.clicked() || response.clicked();
+                // The history does not know which of its videos are live.
+                if response.hovered() || title.hovered() {
+                    self.prefetch_hover(&entry.video_id, false);
+                }
                 let trailing = if entry.duration > 0 {
                     format!(
                         "{} left",
@@ -9144,7 +9299,7 @@ impl App {
             self.hover_now = Some((
                 card.id.clone(),
                 card.live,
-                Self::preview_start(card.duration),
+                Some(Self::preview_start(card.duration)),
             ));
         }
         if self.preview_showing(&card.id) {
@@ -10812,6 +10967,110 @@ mod tests {
         // A video whose upload time is unknown says nothing about its age.
         let undated = feed_card(db::FeedVideo::default(), "");
         assert_eq!(undated.published, "");
+    }
+
+    /// A watch page with nothing on it but the video's id and a description.
+    fn watch_page(id: &str, description: &str) -> Watch {
+        Watch {
+            detail: VideoDetail {
+                card: App::stored_card(id, "", "", "", 0),
+                description: description.to_string(),
+                likes: 0,
+                related: Vec::new(),
+            },
+            chapters: Vec::new(),
+            comments: None,
+            upcoming: false,
+        }
+    }
+
+    #[test]
+    fn a_watch_page_is_fetched_once_while_its_fetch_is_on_its_way() {
+        let mut details = DetailCache::default();
+        let now = Instant::now();
+        assert!(details.claim("v1", now));
+        assert!(!details.claim("v1", now + Duration::from_secs(1)));
+        // Another video is not held up by it.
+        assert!(details.claim("v2", now));
+    }
+
+    #[test]
+    fn a_kept_watch_page_answers_for_five_minutes_and_is_fetched_again_after() {
+        let mut details = DetailCache::default();
+        let fetched = Instant::now();
+        assert!(details.claim("v1", fetched));
+        details.store("v1", watch_page("v1", "first"), fetched);
+
+        // Hovering again inside five minutes starts nothing: the page is here.
+        let inside = fetched + Duration::from_secs(299);
+        assert_eq!(details.get("v1", inside).map(|watch| watch.detail.description.as_str()), Some("first"));
+        assert!(!details.claim("v1", inside));
+
+        // Past five minutes it is neither served nor in the way of a new fetch.
+        let after = fetched + Duration::from_secs(301);
+        assert!(details.get("v1", after).is_none());
+        assert!(details.claim("v1", after));
+        assert!(!details.claim("v1", after));
+        details.store("v1", watch_page("v1", "second"), after);
+        let later = after + Duration::from_secs(299);
+        assert_eq!(details.get("v1", later).map(|watch| watch.detail.description.as_str()), Some("second"));
+        assert_eq!(details.kept.len(), 1);
+    }
+
+    #[test]
+    fn a_failed_watch_page_fetch_keeps_nothing_and_can_be_tried_again() {
+        let mut details = DetailCache::default();
+        let now = Instant::now();
+        assert!(details.claim("v1", now));
+        details.release("v1");
+        assert!(details.get("v1", now).is_none());
+        assert!(details.kept.is_empty());
+        assert!(details.claim("v1", now));
+    }
+
+    #[test]
+    fn the_kept_watch_pages_stop_at_thirty_two_and_the_oldest_goes_first() {
+        let mut details = DetailCache::default();
+        let start = Instant::now();
+        // One a second, so all forty are younger than five minutes at the end.
+        for index in 0..40u64 {
+            let id = format!("v{index}");
+            let now = start + Duration::from_secs(index);
+            assert!(details.claim(&id, now));
+            details.store(&id, watch_page(&id, ""), now);
+            assert!(details.kept.len() <= 32);
+        }
+        let end = start + Duration::from_secs(40);
+        assert_eq!(details.kept.len(), 32);
+        assert!(details.in_flight.is_empty());
+        for index in 0..8 {
+            assert!(details.get(&format!("v{index}"), end).is_none(), "v{index} should have been dropped");
+        }
+        for index in 8..40 {
+            let id = format!("v{index}");
+            assert_eq!(details.get(&id, end).map(|watch| watch.detail.card.id.as_str()), Some(id.as_str()));
+        }
+        // Fetching one of the kept videos again takes no other video's place.
+        details.store("v8", watch_page("v8", "again"), end);
+        assert_eq!(details.kept.len(), 32);
+        assert!(details.get("v9", end).is_some());
+    }
+
+    #[test]
+    fn the_watch_page_of_a_stream_that_has_not_started_is_not_kept() {
+        let mut details = DetailCache::default();
+        let now = Instant::now();
+        assert!(details.claim("v1", now));
+        details.store("v1", Watch { upcoming: true, ..watch_page("v1", "") }, now);
+        // It is asked about again on the next hover or open: it may have started.
+        assert!(details.get("v1", now + Duration::from_secs(1)).is_none());
+        assert!(details.claim("v1", now + Duration::from_secs(1)));
+
+        // A kept page gives way when the next fetch says the same.
+        let mut details = DetailCache::default();
+        details.store("v2", watch_page("v2", ""), now);
+        details.store("v2", Watch { upcoming: true, ..watch_page("v2", "") }, now + Duration::from_secs(301));
+        assert!(details.kept.is_empty());
     }
 }
 
