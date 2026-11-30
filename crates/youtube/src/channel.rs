@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A channel's page: who it is, and its uploads, newest first.
 
-use crate::parse::{cards, continuation, find, largest_image, parse_count, text, unix_now, walk};
+use crate::parse::{CHANGED, cards, continuation, find, largest_image, parse_count, text, unix_now, walk};
 use crate::{ChannelCard, ChannelSummary, Page, VideoCard, YouTube, is_channel_id};
 use serde_json::{Value, json};
 
@@ -97,10 +97,17 @@ fn header(page: &Value) -> (String, String, u64) {
 /// the tab that was asked for is read.
 fn uploads(page: &Value, now: i64) -> Result<(Vec<VideoCard>, Option<String>), String> {
     let mut uploads = None;
+    let mut any_shown = false;
     walk(page, &mut |object| {
         let shown = object.get("tabRenderer").filter(|tab| tab["selected"] == true);
+        any_shown |= shown.is_some();
         uploads = uploads.or(shown.filter(|tab| tab["endpoint"]["browseEndpoint"]["params"] == UPLOADS));
     });
+    // Some tab is always shown. A page without one is a page YouTube changed,
+    // not a channel without uploads.
+    if !any_shown {
+        return Err(CHANGED.into());
+    }
     let Some(tab) = uploads else { return Ok((Vec::new(), None)) };
     Ok((cards(&tab["content"], now)?, continuation(&tab["content"])))
 }
@@ -200,6 +207,14 @@ mod tests {
         assert!(found.channel.description.starts_with("Visit the YouTube Music Channel"));
         assert!(found.channel.videos.is_empty());
         assert_eq!(found.next, None);
+    }
+
+    /// A page without a selected tab is not a channel without uploads.
+    #[test]
+    fn a_page_without_tabs_is_an_error() {
+        let text = crate::fixture_text("channel.json").replace("\"tabRenderer\"", "\"tabViewModel\"");
+        let page: Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(parse_channel(&page, RICK, NOW).err().as_deref(), Some("YouTube changed this page"));
     }
 
     #[test]

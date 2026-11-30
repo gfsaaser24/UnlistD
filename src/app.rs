@@ -17,8 +17,8 @@ use eframe::egui::{
 use futures::StreamExt;
 use rusqlite::Connection;
 use rusttube_youtube::{
-    ChannelCard, ChannelFeed, ChannelPage, ChannelSummary, Chapter, Comment, FeedError, FeedSource, Page,
-    PlaylistPage, RemotePlaylist, SearchPage, SearchResults, VideoCard, VideoDetail, Watch, YouTube,
+    ChannelCard, ChannelFeed, ChannelPage, ChannelSummary, Chapter, Comment, CommentSection, FeedError, FeedSource,
+    Page, PlaylistPage, RemotePlaylist, SearchPage, SearchResults, VideoCard, VideoDetail, Watch, YouTube,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -974,8 +974,11 @@ pub struct App {
     detail_request: u64,
     description: Load<String>,
     /// The comments under the video `comments_for`, the one whose watch page
-    /// arrived last. `None` when they are turned off.
+    /// arrived last. `None` when they are turned off, or when the page could
+    /// not say, which `comments_changed` tells apart.
     comments: Option<CommentList>,
+    /// The watch page had no comments section that could be read.
+    comments_changed: bool,
     comments_for: String,
     /// The replies the user opened, by the id of the comment they answer.
     replies: HashMap<String, CommentList>,
@@ -1269,6 +1272,7 @@ impl App {
             detail_request: 0,
             description: Load::Idle,
             comments: None,
+            comments_changed: false,
             comments_for: String::new(),
             replies: HashMap::new(),
             history: Load::Idle,
@@ -2168,11 +2172,14 @@ impl App {
         });
     }
 
-    /// Starts the comments of the video whose watch page just arrived. A page
-    /// without a token for them means they are turned off.
-    fn start_comments(&mut self, id: &str, token: Option<String>) {
+    /// Starts the comments of the video whose watch page just arrived.
+    fn start_comments(&mut self, id: &str, section: CommentSection) {
         self.comments_for = id.to_string();
-        self.comments = token.map(CommentList::starting);
+        self.comments_changed = section == CommentSection::Changed;
+        self.comments = match section {
+            CommentSection::Token(token) => Some(CommentList::starting(token)),
+            CommentSection::Off | CommentSection::Changed => None,
+        };
         self.replies.clear();
         self.load_comments(None);
     }
@@ -6495,7 +6502,8 @@ impl App {
         }
         t::section(ui, "Comments");
         let Some(comments) = &self.comments else {
-            ui.label(RichText::new("Comments are turned off").size(12.5).color(t::dim()));
+            let note = if self.comments_changed { rusttube_youtube::parse::CHANGED } else { "Comments are turned off" };
+            ui.label(RichText::new(note).size(12.5).color(t::dim()));
             return;
         };
         if comments.items.is_empty() && comments.next.is_none() {
@@ -10996,7 +11004,7 @@ mod tests {
                 related: Vec::new(),
             },
             chapters: Vec::new(),
-            comments: None,
+            comments: CommentSection::Off,
             upcoming: false,
         }
     }

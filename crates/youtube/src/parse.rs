@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// What a page says when it holds entries and none of them could be read.
-pub(crate) const CHANGED: &str = "YouTube changed this page";
+pub const CHANGED: &str = "YouTube changed this page";
 
 /// The same video entry under the names YouTube has used for it.
 const VIDEO_RENDERERS: [&str; 4] =
@@ -40,13 +40,16 @@ pub fn videos(list: &Value, now: i64) -> Result<Vec<Item>, String> {
     let mut items: Vec<Item> = Vec::new();
     let mut seen = HashSet::new();
     let mut understood = false;
+    // An entry in the shape of a video that could not be read. Shorts and
+    // playlists beside it do not make up for it.
+    let mut unreadable = false;
     walk(list, &mut |object| {
-        let mut item = VIDEO_RENDERERS
-            .iter()
-            .find_map(|key| object.get(*key))
-            .and_then(|renderer| video_renderer(renderer, now));
+        let renderer = VIDEO_RENDERERS.iter().find_map(|key| object.get(*key));
+        let mut video = renderer.is_some();
+        let mut item = renderer.and_then(|renderer| video_renderer(renderer, now));
         if let Some(lockup) = object.get("lockupViewModel") {
             if lockup["contentType"] == "LOCKUP_CONTENT_TYPE_VIDEO" {
+                video = true;
                 item = lockup_video(lockup, now);
             } else {
                 understood = true; // playlists, mixes, courses
@@ -55,13 +58,14 @@ pub fn videos(list: &Value, now: i64) -> Result<Vec<Item>, String> {
         if object.contains_key("shortsLockupViewModel") {
             understood = true;
         }
+        unreadable |= video && item.is_none();
         if let Some(item) = item
             && seen.insert(item.card.id.clone())
         {
             items.push(item);
         }
     });
-    if items.is_empty() && !understood && holds_entries(list) {
+    if items.is_empty() && (unreadable || (!understood && holds_entries(list))) {
         return Err(CHANGED.into());
     }
     Ok(items)
@@ -489,6 +493,26 @@ mod tests {
         // without videos, not a page YouTube changed.
         let without_video = renamed("search_mixed.json", "videoRenderer", "somethingElse");
         assert_eq!(videos(&without_video, NOW).map(|items| items.len()), Ok(0));
+    }
+
+    /// A video that can no longer be read is a changed page even beside the
+    /// Shorts and the playlist that are left out on purpose.
+    #[test]
+    fn an_unreadable_video_beside_shorts_is_an_error() {
+        let mut page = fixture("search_mixed.json");
+        let list = &mut page["contents"]["twoColumnSearchResultsRenderer"]["primaryContents"]["sectionListRenderer"]
+            ["contents"][0]["itemSectionRenderer"]["contents"];
+        assert!(list[1].get("lockupViewModel").is_some() && list[2].get("gridShelfViewModel").is_some());
+        let video = list[0]["videoRenderer"].as_object_mut().expect("the video");
+        assert!(video.remove("videoId").is_some());
+        assert_eq!(videos(&page, NOW).err().as_deref(), Some("YouTube changed this page"));
+
+        // A list of Shorts alone is a list without videos.
+        let list = &mut page["contents"]["twoColumnSearchResultsRenderer"]["primaryContents"]["sectionListRenderer"]
+            ["contents"][0]["itemSectionRenderer"]["contents"];
+        let shorts = list[2].clone();
+        *list = serde_json::json!([shorts]);
+        assert_eq!(videos(&page, NOW).map(|items| items.len()), Ok(0));
     }
 
     #[test]

@@ -8,7 +8,7 @@
 
 use crate::channel::ChannelPage;
 use crate::client::http_status;
-use crate::parse::unix_date;
+use crate::parse::{CHANGED, unix_date};
 use crate::{VideoCard, YouTube, is_channel_id, is_video_id, thumbnail};
 
 const FEEDS: &str = "https://www.youtube.com/feeds/videos.xml";
@@ -157,9 +157,17 @@ fn parse_feed(xml: &str, channel: &str) -> Result<Vec<VideoCard>, String> {
     if !xml.contains("<feed") {
         return Err("YouTube sent an unreadable answer".into());
     }
-    let mut entries = xml.split("<entry>");
+    let mut entries = xml.split("<entry>").peekable();
     let name = unescape(element(entries.next().unwrap_or_default(), "name").unwrap_or_default());
-    Ok(entries.filter_map(|entry| entry_card(entry, channel, &name)).collect())
+    let held = entries.peek().is_some();
+    let cards: Vec<VideoCard> = entries.filter_map(|entry| entry_card(entry, channel, &name)).collect();
+    // A channel without uploads has a feed without entries. Entries of which
+    // none could be read are a feed YouTube changed, and the Videos tab may
+    // still have them.
+    if held && cards.is_empty() {
+        return Err(CHANGED.into());
+    }
+    Ok(cards)
 }
 
 fn entry_card(entry: &str, channel: &str, name: &str) -> Option<VideoCard> {
@@ -282,6 +290,24 @@ mod tests {
         assert_eq!(parse_feed(page, RICK).expect_err("an error"), "YouTube sent an unreadable answer");
         // A feed without entries is a feed.
         assert!(parse_feed("<feed><title>Videos</title></feed>", RICK).expect("a feed").is_empty());
+    }
+
+    /// Entries of which none can be read are a feed YouTube changed, not a
+    /// channel without videos.
+    #[test]
+    fn a_feed_of_unreadable_entries_is_an_error() {
+        let renamed = fixture_text("feed_videos.xml").replace("yt:videoId>", "yt:video>");
+        assert_eq!(parse_feed(&renamed, RICK).expect_err("an error"), "YouTube changed this page");
+        let fractional = fixture_text("feed_videos.xml").replace("+00:00</published>", ".5+00:00</published>");
+        assert_eq!(parse_feed(&fractional, RICK).expect_err("an error"), "YouTube changed this page");
+
+        // Videos that fail this way send the channel to its Videos tab.
+        let answer = both_feeds(RICK, Ok(renamed.clone()), Ok(fixture_text("feed_live.xml")));
+        assert!(matches!(&answer, Feeds::Failed(error) if error == "YouTube changed this page"), "{answer:?}");
+        // Streams that fail this way are done without beside videos that answered.
+        let streams = fixture_text("feed_live.xml").replace("yt:videoId>", "yt:video>");
+        let answer = both_feeds(RICK, Ok(fixture_text("feed_videos.xml")), Ok(streams));
+        assert!(matches!(&answer, Feeds::Answered(videos) if videos.len() == 4), "{answer:?}");
     }
 
     #[test]

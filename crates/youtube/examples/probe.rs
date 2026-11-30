@@ -78,7 +78,7 @@ async fn run(command: &str, argument: &str) -> Result<(), String> {
             println!("{}", card.title);
             println!("{} ({})  {}", card.channel_name, card.channel_id, card.published);
             println!("{} views  {} likes", card.views, watch.detail.likes);
-            println!("live: {}  upcoming: {}  comments: {}", card.live, watch.upcoming, watch.comments.is_some());
+            println!("live: {}  upcoming: {}  comments: {:?}", card.live, watch.upcoming, watch.comments);
             println!("description: {} characters, {} lines", description.chars().count(), description.lines().count());
             println!("{} chapters", watch.chapters.len());
             for chapter in watch.chapters.iter().take(3) {

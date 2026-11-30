@@ -20,11 +20,23 @@ pub struct Watch {
     pub detail: VideoDetail,
     /// YouTube's own chapter list; empty when the video has none.
     pub chapters: Vec<Chapter>,
-    /// The token that loads the comments; `None` when the video has none to
-    /// load.
-    pub comments: Option<String>,
+    /// What the page says about the comments under the video.
+    pub comments: CommentSection,
     /// A stream or premiere that has not started.
     pub upcoming: bool,
+}
+
+/// What a watch page says about the comments under its video.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommentSection {
+    /// The token that loads the first page of them.
+    Token(String),
+    /// The page shows there are none to load: they are turned off, or the
+    /// video is a stream or premiere that has not started.
+    Off,
+    /// The page has no comments section that can be read. It is not the same
+    /// as comments that are turned off, so it is not shown as that.
+    Changed,
 }
 
 /// One comment under a video, or one reply to a comment.
@@ -57,8 +69,8 @@ impl YouTube {
     }
 
     /// One page of the comments under a video, the top ones first. `token` is
-    /// [`Watch::comments`] for the first page and [`Page::next`] of a page for
-    /// the one after it. `None` when YouTube answers that comments are turned
+    /// the one in [`CommentSection::Token`] for the first page and
+    /// [`Page::next`] of a page for the one after it. `None` when YouTube answers that comments are turned
     /// off for the video.
     pub async fn comments(&self, token: &str) -> Result<Option<Page<Comment>>, String> {
         video_comments(&self.call("next", json!({ "continuation": token })).await?)
@@ -118,7 +130,7 @@ fn parse_watch(page: &Value, id: &str, now: i64) -> Result<Watch, String> {
             related,
         },
         chapters: chapters(page),
-        comments: comments_token(page),
+        comments: comments_section(page, upcoming),
         upcoming,
     })
 }
@@ -141,14 +153,25 @@ fn chapters(page: &Value) -> Vec<Chapter> {
 
 /// The comments section starts empty, holding the token that fills it. The
 /// page has a second one for the comments side panel, further down.
-fn comments_token(page: &Value) -> Option<String> {
+///
+/// When comments are turned off, the section holds YouTube's note that says
+/// so instead of a token. A stream or premiere that has not started has no
+/// section at all. Any other page without a token is a page YouTube changed.
+fn comments_section(page: &Value, upcoming: bool) -> CommentSection {
     let mut token = None;
+    let mut noted = false;
     walk(page, &mut |object| {
         if token.is_none() && object.get("sectionIdentifier").and_then(Value::as_str) == Some("comment-item-section") {
-            token = object.get("contents").and_then(continuation);
+            let contents = object.get("contents").unwrap_or(&Value::Null);
+            token = continuation(contents);
+            noted |= find(contents, "messageRenderer").is_some();
         }
     });
-    token
+    match token {
+        Some(token) => CommentSection::Token(token),
+        None if noted || upcoming => CommentSection::Off,
+        None => CommentSection::Changed,
+    }
 }
 
 /// What YouTube writes where the comments would be when they are turned off.
@@ -332,8 +355,8 @@ mod tests {
         // The page holds two comment tokens. This is the one of the comments
         // under the video; the other fills a side panel.
         assert_eq!(
-            watch.comments.as_deref(),
-            Some("Eg0SC2RRdzR3OVdnWGNRGAYyJSIRIgtkUXc0dzlXZ1hjUTAAeAJCEGNvbW1lbnRzLXNlY3Rpb24%3D")
+            watch.comments,
+            CommentSection::Token("Eg0SC2RRdzR3OVdnWGNRGAYyJSIRIgtkUXc0dzlXZ1hjUTAAeAJCEGNvbW1lbnRzLXNlY3Rpb24%3D".into())
         );
         // This video has no chapters.
         assert!(watch.chapters.is_empty());
@@ -364,8 +387,8 @@ mod tests {
         // `date -u -d 2024-05-21 +%s`: the page says "Premiered May 21, 2024".
         assert_eq!(watch.detail.card.published_unix, 1_716_249_600);
         assert_eq!(
-            watch.comments.as_deref(),
-            Some("Eg0SC3JRX0o5V0g2Q0drGAYyJSIRIgtyUV9KOVdINkNHazAAeAJCEGNvbW1lbnRzLXNlY3Rpb24%3D")
+            watch.comments,
+            CommentSection::Token("Eg0SC3JRX0o5V0g2Q0drGAYyJSIRIgtyUV9KOVdINkNHazAAeAJCEGNvbW1lbnRzLXNlY3Rpb24%3D".into())
         );
     }
 
@@ -389,7 +412,7 @@ mod tests {
         assert_eq!(watch.detail.card.published_unix, 1_792_800_000);
         assert_eq!(watch.detail.likes, 5_032);
         // Its comments are turned off.
-        assert_eq!(watch.comments, None);
+        assert_eq!(watch.comments, CommentSection::Off);
 
         let watch = parse_watch(&fixture("watch_upcoming.json"), "W_SDUJKscv8", NOW).expect("a watch page");
         assert!(watch.upcoming);
@@ -399,8 +422,26 @@ mod tests {
         assert_eq!(watch.detail.card.published, "Scheduled for Nov 30, 2026");
         // `date -u -d 2026-11-30 +%s`
         assert_eq!(watch.detail.card.published_unix, 1_795_996_800);
-        assert_eq!(watch.comments, None);
+        assert_eq!(watch.comments, CommentSection::Off);
         assert_eq!(watch.detail.related.len(), 2);
+    }
+
+    /// Without a section of comments that can be read, the page says nothing
+    /// about them, and that is not that they are turned off.
+    #[test]
+    fn a_page_without_a_comments_section_is_a_changed_page() {
+        let renamed = |name: &str| -> Value {
+            let text = crate::fixture_text(name).replace("\"comment-item-section\"", "\"comments-section-v2\"");
+            serde_json::from_str(&text).expect("json")
+        };
+        let watch = parse_watch(&renamed("watch.json"), "dQw4w9WgXcQ", NOW).expect("a watch page");
+        assert_eq!(watch.comments, CommentSection::Changed);
+        // Also where the section said that comments are turned off.
+        let watch = parse_watch(&renamed("watch_live.json"), "KQhNZQ_Uag8", NOW).expect("a watch page");
+        assert_eq!(watch.comments, CommentSection::Changed);
+        // The rest of the page is read as before.
+        assert!(watch.detail.card.live);
+        assert_eq!(watch.detail.likes, 5_032);
     }
 
     #[test]
@@ -720,7 +761,7 @@ mod tests {
         assert!(watch.detail.likes > 1_000_000);
         assert!(!watch.detail.description.is_empty());
         assert!(!watch.detail.related.is_empty());
-        assert!(watch.comments.is_some());
+        assert!(matches!(watch.comments, CommentSection::Token(_)));
         println!(
             "video: {} by {}, {} views, {} likes, {} related",
             watch.detail.card.title,
@@ -736,7 +777,7 @@ mod tests {
     async fn live_comments() {
         let youtube = YouTube::new();
         let watch = youtube.video("dQw4w9WgXcQ").await.expect("a watch page");
-        let token = watch.comments.expect("a token for the comments");
+        let CommentSection::Token(token) = watch.comments else { panic!("a token for the comments") };
         let page = youtube.comments(&token).await.expect("an answer").expect("comments that are on");
         assert!(!page.items.is_empty());
         assert!(page.items.iter().all(|comment| !comment.author.is_empty() && !comment.text.is_empty()));
