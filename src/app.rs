@@ -1854,7 +1854,7 @@ impl App {
     fn pump_downloads(&mut self) {
         loop {
             self.reload_downloads();
-            let Some(next) = downloads::next_to_start(&self.downloads).cloned() else {
+            let Some(next) = downloads::next_to_start(&self.downloads, self.running.len()).cloned() else {
                 return;
             };
             let Some(ffmpeg) = self.ffmpeg() else {

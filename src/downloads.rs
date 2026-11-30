@@ -114,7 +114,8 @@ pub fn ytdlp_args(
     args.extend(["--ffmpeg-location".into(), ffmpeg.into()]);
     args.extend(["-P".into(), home, "-P".into(), temp]);
     // The title becomes the file name, made valid for Windows by yt-dlp.
-    args.extend(["-o".into(), "%(title)s.%(ext)s".into(), "--windows-filenames".into()]);
+    // The id is in the name so that two videos with one title are two files.
+    args.extend(["-o".into(), "%(title)s [%(id)s].%(ext)s".into(), "--windows-filenames".into()]);
     args.extend(["--".into(), format!("https://www.youtube.com/watch?v={video_id}").into()]);
     Ok(args)
 }
@@ -189,9 +190,10 @@ pub fn error_text(line: &str) -> Option<String> {
 }
 
 /// The entry to start now, if any: none while `MAX_RUNNING` are running,
-/// otherwise the one that has waited longest.
-pub fn next_to_start(rows: &[Download]) -> Option<&Download> {
-    let running = rows.iter().filter(|row| row.state == DownloadState::Running).count();
+/// otherwise the one that has waited longest. `running` is how many workers
+/// this app holds, not how many rows say Running: another copy of the app
+/// can rewrite the rows, and it must not make this one start more.
+pub fn next_to_start(rows: &[Download], running: usize) -> Option<&Download> {
     if running >= MAX_RUNNING {
         return None;
     }
@@ -520,7 +522,7 @@ mod tests {
                 "-P",
                 &format!("temp:downloads{separator}.rusttube-7"),
                 "-o",
-                "%(title)s.%(ext)s",
+                "%(title)s [%(id)s].%(ext)s",
                 "--windows-filenames",
                 "--",
                 "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
@@ -632,14 +634,23 @@ mod tests {
     fn a_third_download_waits_until_one_of_two_ends() {
         use DownloadState::*;
         let mut rows = vec![row(1, Running, 10), row(2, Running, 20), row(3, Queued, 30)];
-        assert_eq!(next_to_start(&rows), None);
+        assert_eq!(next_to_start(&rows, 2), None);
 
         rows[0].state = Done;
-        assert_eq!(next_to_start(&rows).map(|row| row.id), Some(3));
+        assert_eq!(next_to_start(&rows, 1).map(|row| row.id), Some(3));
 
         // It started: both slots are taken again.
         rows[2].state = Running;
-        assert_eq!(next_to_start(&rows), None);
+        assert_eq!(next_to_start(&rows, 2), None);
+    }
+
+    /// Another copy of the app marks every running row interrupted when it
+    /// starts. The two workers here are still running, so nothing more starts.
+    #[test]
+    fn rows_rewritten_by_another_copy_of_the_app_do_not_free_a_slot() {
+        use DownloadState::*;
+        let rows = vec![row(1, Interrupted, 10), row(2, Interrupted, 20), row(3, Queued, 30)];
+        assert_eq!(next_to_start(&rows, 2), None);
     }
 
     #[test]
@@ -652,9 +663,9 @@ mod tests {
             row(2, Interrupted, 10),
             row(1, Queued, 200),
         ];
-        assert_eq!(next_to_start(&rows).map(|row| row.id), Some(3));
-        assert_eq!(next_to_start(&[row(1, Cancelled, 10), row(2, Done, 20)]), None);
-        assert_eq!(next_to_start(&[]), None);
+        assert_eq!(next_to_start(&rows, 0).map(|row| row.id), Some(3));
+        assert_eq!(next_to_start(&[row(1, Cancelled, 10), row(2, Done, 20)], 0), None);
+        assert_eq!(next_to_start(&[], 0), None);
     }
 
     #[test]
