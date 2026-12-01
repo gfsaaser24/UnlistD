@@ -240,6 +240,50 @@ pub struct FeedTabChannel {
     pub deleted: bool,
 }
 
+/// A podcast the user follows. It is a YouTube playlist marked as a podcast,
+/// so `playlist_id` is its id. Kept apart from subscriptions: following a
+/// podcast does not subscribe to its channel. Synced like a subscription,
+/// with a tombstone for an unfollow.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Podcast {
+    pub playlist_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub channel_id: String,
+    #[serde(default)]
+    pub channel_name: String,
+    #[serde(default)]
+    pub cover: String,
+    #[serde(default)]
+    pub followed_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub deleted: bool,
+}
+
+/// One episode of a followed podcast, as the episode cache keeps it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PodcastEpisode {
+    pub playlist_id: String,
+    pub video_id: String,
+    pub title: String,
+    pub channel_id: String,
+    pub channel_name: String,
+    /// The podcast's title, filled in when the feed is read.
+    pub podcast_title: String,
+    /// Unix seconds; 0 when the source gave no date.
+    pub published: i64,
+    /// False when `published` was worked out from an age such as "5 days ago".
+    pub published_exact: bool,
+    pub views: u64,
+    pub duration: i64,
+    /// Where the episode sat in what was fetched, first is 0. Orders episodes
+    /// that have the same time, or none.
+    pub position: i64,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct SyncedSetting {
     pub key: String,
@@ -279,6 +323,10 @@ pub struct SyncPayload {
     pub feed_tabs: Vec<FeedTab>,
     #[serde(default)]
     pub feed_tab_channels: Vec<FeedTabChannel>,
+    /// The podcasts followed. A file from a build before them has no such
+    /// field and reads as none; the format stays 2, as it did for the tabs.
+    #[serde(default)]
+    pub podcasts: Vec<Podcast>,
 }
 
 #[derive(Serialize, Default, Debug)]
@@ -294,6 +342,7 @@ pub struct MergeReport {
     pub settings: usize,
     pub feed_tabs: usize,
     pub feed_tab_channels: usize,
+    pub podcasts: usize,
 }
 
 /// What importing a list of channels did.
@@ -616,6 +665,45 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
         );
 
         CREATE INDEX IF NOT EXISTS feed_tab_channels_channel ON feed_tab_channels(channel_id);
+
+        -- The podcasts followed, apart from subscriptions. Synced like them:
+        -- an unfollow stays as a tombstone (deleted = 1).
+        CREATE TABLE IF NOT EXISTS podcasts (
+            playlist_id  TEXT PRIMARY KEY,
+            title        TEXT NOT NULL DEFAULT '',
+            channel_id   TEXT NOT NULL DEFAULT '',
+            channel_name TEXT NOT NULL DEFAULT '',
+            cover        TEXT NOT NULL DEFAULT '',
+            followed_at  INTEGER NOT NULL DEFAULT 0,
+            updated_at   INTEGER NOT NULL DEFAULT 0,
+            deleted      INTEGER NOT NULL DEFAULT 0
+        );
+
+        -- The newest episodes of the followed podcasts as last fetched, and
+        -- when each podcast was asked: the New episodes feed. Like the
+        -- subscriptions feed's tables, both stay on this device.
+        CREATE TABLE IF NOT EXISTS podcast_episodes (
+            playlist_id     TEXT NOT NULL,
+            video_id        TEXT NOT NULL,
+            title           TEXT NOT NULL DEFAULT '',
+            channel_id      TEXT NOT NULL DEFAULT '',
+            channel_name    TEXT NOT NULL DEFAULT '',
+            published       INTEGER NOT NULL DEFAULT 0,
+            published_exact INTEGER NOT NULL DEFAULT 0,
+            views           INTEGER NOT NULL DEFAULT 0,
+            duration        INTEGER NOT NULL DEFAULT 0,
+            position        INTEGER NOT NULL DEFAULT 0,
+            fetched_at      INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (playlist_id, video_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS podcast_episodes_newest ON podcast_episodes(published DESC);
+
+        CREATE TABLE IF NOT EXISTS podcast_fetches (
+            playlist_id TEXT PRIMARY KEY,
+            fetched_at  INTEGER NOT NULL DEFAULT 0,
+            result      TEXT NOT NULL DEFAULT ''
+        );
 
         -- Videos saved to disk, one row per video, and how each download
         -- went. Stays on this device. An id names the entry's temp folder on
@@ -992,6 +1080,213 @@ pub fn prune_feed(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(&format!(
         "DELETE FROM feed_videos WHERE channel_id NOT IN ({FOLLOWED_CHANNELS});
          DELETE FROM feed_channels WHERE channel_id NOT IN ({FOLLOWED_CHANNELS});"
+    ))
+}
+
+// -------------------------------------------------------------------- podcasts
+
+/// How many episodes of one podcast the cache keeps: more than the feed would
+/// ever show of it.
+const PODCAST_EPISODES_KEPT: i64 = 50;
+
+/// Follow or unfollow a podcast. Unfollowing writes a tombstone, as
+/// unsubscribing does, so the change survives a merge with a machine that
+/// still follows it. Following again counts from now. Subscriptions are not
+/// touched either way.
+pub fn set_podcast_follow(conn: &Connection, podcast: &Podcast, follow: bool) -> rusqlite::Result<()> {
+    let now = now_ms();
+    if follow {
+        conn.execute(
+            "INSERT INTO podcasts(playlist_id, title, channel_id, channel_name, cover, followed_at, updated_at, deleted)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?6, 0)
+             ON CONFLICT(playlist_id) DO UPDATE SET
+                title        = CASE WHEN excluded.title = '' THEN podcasts.title ELSE excluded.title END,
+                channel_id   = CASE WHEN excluded.channel_id = '' THEN podcasts.channel_id ELSE excluded.channel_id END,
+                channel_name = CASE WHEN excluded.channel_name = '' THEN podcasts.channel_name
+                                    ELSE excluded.channel_name END,
+                cover        = CASE WHEN excluded.cover = '' THEN podcasts.cover ELSE excluded.cover END,
+                followed_at  = CASE WHEN podcasts.deleted = 1 THEN excluded.followed_at ELSE podcasts.followed_at END,
+                updated_at   = MAX(excluded.updated_at, podcasts.updated_at + 1),
+                deleted      = 0",
+            params![podcast.playlist_id, podcast.title, podcast.channel_id, podcast.channel_name, podcast.cover, now],
+        )?;
+    } else {
+        // Strictly newer than the row it replaces, as for an unsubscribe.
+        conn.execute(
+            "UPDATE podcasts SET deleted = 1, updated_at = MAX(?2, updated_at + 1) WHERE playlist_id = ?1",
+            params![podcast.playlist_id, now],
+        )?;
+    }
+    Ok(())
+}
+
+/// The podcasts followed, the newest follow first.
+pub fn list_podcasts(conn: &Connection) -> Vec<Podcast> {
+    let mut stmt = match conn.prepare(
+        "SELECT playlist_id, title, channel_id, channel_name, cover, followed_at, updated_at, deleted
+         FROM podcasts WHERE deleted = 0
+         ORDER BY followed_at DESC, playlist_id ASC",
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return Vec::new(),
+    };
+    let rows = stmt.query_map([], read_podcast);
+    match rows {
+        Ok(iter) => iter.filter_map(Result::ok).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn read_podcast(row: &rusqlite::Row) -> rusqlite::Result<Podcast> {
+    Ok(Podcast {
+        playlist_id: row.get(0)?,
+        title: row.get(1)?,
+        channel_id: row.get(2)?,
+        channel_name: row.get(3)?,
+        cover: row.get(4)?,
+        followed_at: row.get(5)?,
+        updated_at: row.get(6)?,
+        deleted: row.get::<_, i64>(7)? != 0,
+    })
+}
+
+/// Cache what a podcast's feed returned. An episode seen again keeps one row
+/// with the newer numbers; an exact time is never replaced by one worked out
+/// from an age, and a known length never by an unknown one.
+pub fn upsert_podcast_episodes(
+    conn: &Connection,
+    episodes: &[PodcastEpisode],
+    fetched_at: i64,
+) -> rusqlite::Result<()> {
+    // One commit per podcast: this runs on the interface thread.
+    let tx = conn.unchecked_transaction()?;
+    let mut stmt = tx.prepare(
+        "INSERT INTO podcast_episodes(playlist_id, video_id, title, channel_id, channel_name, published,
+                                      published_exact, views, duration, position, fetched_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(playlist_id, video_id) DO UPDATE SET
+            title           = excluded.title,
+            channel_id      = excluded.channel_id,
+            channel_name    = excluded.channel_name,
+            published       = CASE WHEN podcast_episodes.published_exact = 1 AND excluded.published_exact = 0
+                                   THEN podcast_episodes.published ELSE excluded.published END,
+            published_exact = MAX(podcast_episodes.published_exact, excluded.published_exact),
+            views           = excluded.views,
+            duration        = CASE WHEN excluded.duration > 0 THEN excluded.duration
+                                   ELSE podcast_episodes.duration END,
+            position        = excluded.position,
+            fetched_at      = excluded.fetched_at",
+    )?;
+    for episode in episodes {
+        stmt.execute(params![
+            episode.playlist_id,
+            episode.video_id,
+            episode.title,
+            episode.channel_id,
+            episode.channel_name,
+            episode.published,
+            episode.published_exact as i64,
+            episode.views,
+            episode.duration,
+            episode.position,
+            fetched_at
+        ])?;
+    }
+    drop(stmt);
+    tx.commit()
+}
+
+/// Record that a podcast's feed was asked for at `fetched_at` and how it went:
+/// `ok`, `empty`, or the error. The episodes cached earlier stay.
+pub fn stamp_podcast(conn: &Connection, playlist_id: &str, result: &str, fetched_at: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO podcast_fetches(playlist_id, fetched_at, result) VALUES(?1, ?2, ?3)
+         ON CONFLICT(playlist_id) DO UPDATE SET fetched_at = excluded.fetched_at, result = excluded.result",
+        params![playlist_id, fetched_at, result],
+    )?;
+    Ok(())
+}
+
+/// The newest cached episodes of the podcasts followed right now, newest
+/// first across them. Episodes without a date go last, in the order they were
+/// fetched in.
+pub fn list_podcast_feed(conn: &Connection, limit: i64) -> Vec<PodcastEpisode> {
+    let mut stmt = match conn.prepare(
+        "SELECT e.playlist_id, e.video_id, e.title, e.channel_id, e.channel_name, p.title,
+                e.published, e.published_exact, e.views, e.duration, e.position
+         FROM podcast_episodes e
+         JOIN podcasts p ON p.playlist_id = e.playlist_id AND p.deleted = 0
+         ORDER BY e.published = 0, e.published DESC, e.position ASC, e.playlist_id ASC LIMIT ?1",
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return Vec::new(),
+    };
+    let rows = stmt.query_map(params![limit], |row| {
+        Ok(PodcastEpisode {
+            playlist_id: row.get(0)?,
+            video_id: row.get(1)?,
+            title: row.get(2)?,
+            channel_id: row.get(3)?,
+            channel_name: row.get(4)?,
+            podcast_title: row.get(5)?,
+            published: row.get(6)?,
+            published_exact: row.get::<_, i64>(7)? != 0,
+            views: row.get(8)?,
+            duration: row.get(9)?,
+            position: row.get(10)?,
+        })
+    });
+    match rows {
+        Ok(iter) => iter.filter_map(Result::ok).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Followed podcasts whose episodes are due: never asked for, or last asked
+/// more than half an hour before `now`, as for the channels of the
+/// subscriptions feed. Never-asked first, then the one asked longest ago.
+pub fn stale_podcasts(conn: &Connection, now: i64) -> Vec<String> {
+    podcasts_fetched_before(conn, now - FEED_FRESH_MS)
+}
+
+/// Every followed podcast: what the Refresh button asks for.
+pub fn followed_podcasts(conn: &Connection) -> Vec<String> {
+    podcasts_fetched_before(conn, i64::MAX)
+}
+
+/// Followed podcasts never asked for: one just followed, or arrived by sync.
+pub fn unfetched_podcasts(conn: &Connection) -> Vec<String> {
+    podcasts_fetched_before(conn, i64::MIN)
+}
+
+fn podcasts_fetched_before(conn: &Connection, before: i64) -> Vec<String> {
+    read_ids(
+        conn,
+        "SELECT p.playlist_id FROM podcasts p
+         LEFT JOIN podcast_fetches f ON f.playlist_id = p.playlist_id
+         WHERE p.deleted = 0 AND (f.playlist_id IS NULL OR f.fetched_at < ?1)
+         ORDER BY f.fetched_at IS NOT NULL, f.fetched_at ASC, p.playlist_id ASC",
+        params![before],
+    )
+}
+
+/// Forget the episodes and the stamp of every podcast no longer followed, so
+/// following it again fetches it at once, and all but the newest episodes of
+/// each one still followed.
+pub fn prune_podcast_episodes(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(&format!(
+        "DELETE FROM podcast_episodes
+         WHERE playlist_id NOT IN (SELECT playlist_id FROM podcasts WHERE deleted = 0);
+         DELETE FROM podcast_fetches
+         WHERE playlist_id NOT IN (SELECT playlist_id FROM podcasts WHERE deleted = 0);
+         DELETE FROM podcast_episodes WHERE rowid IN (
+             SELECT rowid FROM (
+                 SELECT rowid, ROW_NUMBER() OVER (
+                     PARTITION BY playlist_id ORDER BY published = 0, published DESC, position ASC
+                 ) AS place
+                 FROM podcast_episodes
+             ) WHERE place > {PODCAST_EPISODES_KEPT}
+         );"
     ))
 }
 
@@ -2534,6 +2829,16 @@ pub fn export_payload(conn: &Connection, generated_by: &str) -> SyncPayload {
         Err(_) => Vec::new(),
     };
 
+    let podcasts = match conn
+        .prepare("SELECT playlist_id, title, channel_id, channel_name, cover, followed_at, updated_at, deleted FROM podcasts")
+        .and_then(|mut stmt| {
+            let rows = stmt.query_map([], read_podcast)?;
+            Ok(rows.flatten().collect::<Vec<_>>())
+        }) {
+        Ok(list) => list,
+        Err(_) => Vec::new(),
+    };
+
     let mut settings = Vec::new();
     for key in SYNCED_SETTINGS {
         let updated_at: i64 = conn
@@ -2571,6 +2876,7 @@ pub fn export_payload(conn: &Connection, generated_by: &str) -> SyncPayload {
         settings,
         feed_tabs,
         feed_tab_channels,
+        podcasts,
     }
 }
 
@@ -2822,6 +3128,35 @@ pub fn merge_payload(conn: &mut Connection, payload: &SyncPayload) -> Result<Mer
         report.feed_tab_channels += changed;
     }
 
+    for podcast in &payload.podcasts {
+        let changed = tx
+            .execute(
+                "INSERT INTO podcasts(playlist_id, title, channel_id, channel_name, cover, followed_at, updated_at, deleted)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(playlist_id) DO UPDATE SET
+                    title        = excluded.title,
+                    channel_id   = excluded.channel_id,
+                    channel_name = excluded.channel_name,
+                    cover        = excluded.cover,
+                    followed_at  = excluded.followed_at,
+                    updated_at   = excluded.updated_at,
+                    deleted      = excluded.deleted
+                 WHERE excluded.updated_at > podcasts.updated_at",
+                params![
+                    podcast.playlist_id,
+                    podcast.title,
+                    podcast.channel_id,
+                    podcast.channel_name,
+                    podcast.cover,
+                    podcast.followed_at,
+                    podcast.updated_at,
+                    podcast.deleted as i64
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        report.podcasts += changed;
+    }
+
     for setting in &payload.settings {
         if !SYNCED_SETTINGS.contains(&setting.key.as_str()) {
             continue;
@@ -2862,7 +3197,8 @@ pub fn merge_payload(conn: &mut Connection, payload: &SyncPayload) -> Result<Mer
         + report.searches
         + report.settings
         + report.feed_tabs
-        + report.feed_tab_channels;
+        + report.feed_tab_channels
+        + report.podcasts;
     Ok(report)
 }
 
@@ -3819,6 +4155,213 @@ mod tests {
         assert_eq!(read.version, 2);
         assert_eq!(read.feed_tabs.len(), 1);
         assert_eq!(read.feed_tab_channels.len(), 1);
+    }
+
+    fn podcast(id: &str, title: &str) -> Podcast {
+        Podcast {
+            playlist_id: id.into(),
+            title: title.into(),
+            channel_id: format!("UC{id}"),
+            channel_name: format!("{title} channel"),
+            cover: format!("https://i.ytimg.com/pl_c/{id}/studio_square_thumbnail.jpg"),
+            ..Default::default()
+        }
+    }
+
+    fn episode(podcast: &str, video: &str, published: i64, position: i64) -> PodcastEpisode {
+        PodcastEpisode {
+            playlist_id: podcast.into(),
+            video_id: video.into(),
+            title: format!("Episode {video}"),
+            published,
+            published_exact: true,
+            position,
+            ..Default::default()
+        }
+    }
+
+    fn followed_ids(conn: &Connection) -> Vec<String> {
+        list_podcasts(conn).into_iter().map(|podcast| podcast.playlist_id).collect()
+    }
+
+    fn feed_ids(conn: &Connection) -> Vec<String> {
+        list_podcast_feed(conn, 100).into_iter().map(|episode| episode.video_id).collect()
+    }
+
+    #[test]
+    fn follow_unfollow_and_follow_again_keep_one_row_with_a_tombstone_between() {
+        let conn = memory_db();
+        set_podcast_follow(&conn, &podcast("PLa", "Alpha"), true).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        set_podcast_follow(&conn, &podcast("PLb", "Beta"), true).unwrap();
+        // The newest follow first.
+        assert_eq!(followed_ids(&conn), ["PLb", "PLa"]);
+        let first = &list_podcasts(&conn)[1];
+        assert_eq!((first.title.as_str(), first.channel_name.as_str()), ("Alpha", "Alpha channel"));
+
+        set_podcast_follow(&conn, &podcast("PLa", ""), false).unwrap();
+        assert_eq!(followed_ids(&conn), ["PLb"]);
+        let tombstone: (i64, String) = conn
+            .query_row("SELECT deleted, title FROM podcasts WHERE playlist_id = 'PLa'", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(tombstone, (1, "Alpha".into()));
+
+        // Following again comes back to the top, keeping what it knew.
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let mut again = podcast("PLa", "");
+        again.cover.clear();
+        set_podcast_follow(&conn, &again, true).unwrap();
+        assert_eq!(followed_ids(&conn), ["PLa", "PLb"]);
+        assert_eq!(list_podcasts(&conn)[0].title, "Alpha");
+        assert!(list_podcasts(&conn)[0].cover.ends_with("studio_square_thumbnail.jpg"));
+    }
+
+    #[test]
+    fn following_a_podcast_does_not_subscribe_to_its_channel() {
+        let conn = memory_db();
+        set_podcast_follow(&conn, &podcast("PLa", "Alpha"), true).unwrap();
+        assert!(list_subscriptions(&conn).is_empty());
+        assert!(!is_subscribed(&conn, "UCPLa"));
+        assert!(followed_feed_channels(&conn).is_empty());
+        // And unfollowing leaves a subscription to the channel alone.
+        set_subscription(&conn, "UCPLa", "Alpha channel", "", true).unwrap();
+        set_podcast_follow(&conn, &podcast("PLa", "Alpha"), false).unwrap();
+        assert!(is_subscribed(&conn, "UCPLa"));
+    }
+
+    #[test]
+    fn the_episode_feed_is_newest_first_across_podcasts() {
+        let conn = memory_db();
+        set_podcast_follow(&conn, &podcast("PLa", "Alpha"), true).unwrap();
+        set_podcast_follow(&conn, &podcast("PLb", "Beta"), true).unwrap();
+        upsert_podcast_episodes(&conn, &[episode("PLa", "a1", 300, 0), episode("PLa", "a2", 100, 1)], 9).unwrap();
+        // Two without a date, after every dated one, in their fetched order.
+        let undated = [episode("PLb", "b0", 0, 1), episode("PLb", "b1", 200, 0), episode("PLb", "bx", 0, 2)];
+        upsert_podcast_episodes(&conn, &undated, 9).unwrap();
+        assert_eq!(feed_ids(&conn), ["a1", "b1", "a2", "b0", "bx"]);
+        let first = &list_podcast_feed(&conn, 1)[0];
+        assert_eq!(first.podcast_title, "Alpha");
+
+        // Seen again with an approximate time: the exact one stays.
+        let mut approximate = episode("PLa", "a2", 900, 3);
+        approximate.published_exact = false;
+        approximate.duration = 0;
+        upsert_podcast_episodes(&conn, &[approximate], 10).unwrap();
+        assert_eq!(feed_ids(&conn), ["a1", "b1", "a2", "b0", "bx"]);
+    }
+
+    #[test]
+    fn pruning_forgets_an_unfollowed_podcast_and_keeps_the_newest_episodes() {
+        let conn = memory_db();
+        set_podcast_follow(&conn, &podcast("PLa", "Alpha"), true).unwrap();
+        set_podcast_follow(&conn, &podcast("PLb", "Beta"), true).unwrap();
+        let many: Vec<PodcastEpisode> =
+            (0..60).map(|n| episode("PLa", &format!("a{n:02}"), 1_000 + n, 59 - n)).collect();
+        upsert_podcast_episodes(&conn, &many, 5).unwrap();
+        upsert_podcast_episodes(&conn, &[episode("PLb", "b1", 50, 0)], 5).unwrap();
+        stamp_podcast(&conn, "PLa", "ok", 5).unwrap();
+        stamp_podcast(&conn, "PLb", "ok", 5).unwrap();
+
+        set_podcast_follow(&conn, &podcast("PLb", "Beta"), false).unwrap();
+        // Hidden at once, before any pruning.
+        assert!(!feed_ids(&conn).contains(&"b1".to_string()));
+        prune_podcast_episodes(&conn).unwrap();
+        let left: i64 = conn.query_row("SELECT COUNT(*) FROM podcast_episodes", [], |row| row.get(0)).unwrap();
+        assert_eq!(left, PODCAST_EPISODES_KEPT);
+        assert_eq!(feed_ids(&conn)[0], "a59");
+        assert!(!feed_ids(&conn).contains(&"a09".to_string()));
+        // Following it again asks for it at once.
+        set_podcast_follow(&conn, &podcast("PLb", "Beta"), true).unwrap();
+        assert_eq!(unfetched_podcasts(&conn), ["PLb"]);
+    }
+
+    #[test]
+    fn a_podcast_is_due_half_an_hour_after_it_was_asked() {
+        let conn = memory_db();
+        let now = 10 * 60 * 60_000;
+        set_podcast_follow(&conn, &podcast("PLa", "Alpha"), true).unwrap();
+        set_podcast_follow(&conn, &podcast("PLb", "Beta"), true).unwrap();
+        set_podcast_follow(&conn, &podcast("PLc", "Gamma"), true).unwrap();
+        stamp_podcast(&conn, "PLa", "ok", now - FEED_FRESH_MS - 1).unwrap();
+        stamp_podcast(&conn, "PLb", "ok", now - FEED_FRESH_MS + 1).unwrap();
+        // Never asked first, then the one asked longest ago; a failure waits too.
+        assert_eq!(stale_podcasts(&conn, now), ["PLc", "PLa"]);
+        stamp_podcast(&conn, "PLc", "HTTP 500", now).unwrap();
+        assert_eq!(stale_podcasts(&conn, now), ["PLa"]);
+        assert_eq!(followed_podcasts(&conn), ["PLa", "PLb", "PLc"]);
+        // An unfollowed podcast is never due.
+        set_podcast_follow(&conn, &podcast("PLa", "Alpha"), false).unwrap();
+        assert!(stale_podcasts(&conn, now).is_empty());
+    }
+
+    #[test]
+    fn followed_podcasts_sync_with_tombstones_and_the_newer_edit_wins() {
+        let mut a = memory_db();
+        set_podcast_follow(&a, &podcast("PLa", "Alpha"), true).unwrap();
+        set_podcast_follow(&a, &podcast("PLb", "Beta"), true).unwrap();
+        let mut b = memory_db();
+        let report = merge_payload(&mut b, &export_payload(&a, "dev-a")).unwrap();
+        assert_eq!(report.podcasts, 2);
+        assert_eq!(report.records_applied, 2);
+        let mut ids = followed_ids(&b);
+        ids.sort();
+        assert_eq!(ids, ["PLa", "PLb"]);
+        assert!(list_subscriptions(&b).is_empty());
+
+        // B unfollows Beta, then A follows Gamma; both reach both.
+        set_podcast_follow(&b, &podcast("PLb", "Beta"), false).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        set_podcast_follow(&a, &podcast("PLc", "Gamma"), true).unwrap();
+        merge_payload(&mut a, &export_payload(&b, "dev-b")).unwrap();
+        merge_payload(&mut b, &export_payload(&a, "dev-a")).unwrap();
+        for conn in [&a, &b] {
+            let mut ids = followed_ids(conn);
+            ids.sort();
+            assert_eq!(ids, ["PLa", "PLc"]);
+        }
+
+        // An old copy brings nothing back.
+        let mut old = memory_db();
+        set_podcast_follow(&old, &podcast("PLb", "Beta"), true).unwrap();
+        conn_set_updated(&old, "PLb", 1);
+        let again = merge_payload(&mut a, &export_payload(&old, "dev-old")).unwrap();
+        assert_eq!(again.podcasts, 0);
+        assert!(!followed_ids(&a).contains(&"PLb".to_string()));
+        // The episode cache is not part of it.
+        upsert_podcast_episodes(&a, &[episode("PLa", "a1", 5, 0)], 1).unwrap();
+        merge_payload(&mut old, &export_payload(&a, "dev-a")).unwrap();
+        let cached: i64 = old.query_row("SELECT COUNT(*) FROM podcast_episodes", [], |row| row.get(0)).unwrap();
+        assert_eq!(cached, 0);
+    }
+
+    fn conn_set_updated(conn: &Connection, id: &str, updated_at: i64) {
+        conn.execute("UPDATE podcasts SET updated_at = ?2 WHERE playlist_id = ?1", params![id, updated_at]).unwrap();
+    }
+
+    #[test]
+    fn a_sync_file_from_before_podcasts_reads_and_leaves_the_follows_here_alone() {
+        let mut conn = memory_db();
+        set_podcast_follow(&conn, &podcast("PLa", "Alpha"), true).unwrap();
+        let old = r#"{"version":2,"generated_at":1,"generated_by":"old","subscriptions":[
+            {"channel_id":"UC2","channel_name":"Two","updated_at":5}]}"#;
+        let payload: SyncPayload = serde_json::from_str(old).unwrap();
+        assert!(payload.podcasts.is_empty());
+        merge_payload(&mut conn, &payload).unwrap();
+        assert_eq!(followed_ids(&conn), ["PLa"]);
+        assert!(is_subscribed(&conn, "UC2"));
+
+        // The library file carries the follows, in the format an older build
+        // accepts.
+        let written = library_snapshot(&conn, "dev-a").unwrap();
+        let read: SyncPayload = serde_json::from_str(&written).unwrap();
+        assert_eq!(read.version, 2);
+        assert_eq!(read.podcasts.len(), 1);
+        assert_eq!(read.podcasts[0].title, "Alpha");
+        let mut fresh = memory_db();
+        merge_payload(&mut fresh, &read).unwrap();
+        assert_eq!(list_podcasts(&fresh)[0].cover, podcast("PLa", "Alpha").cover);
     }
 
     fn download(conn: &Connection, video_id: &str) -> Download {
