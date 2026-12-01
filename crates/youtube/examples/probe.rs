@@ -14,23 +14,38 @@
 //!
 //! ```text
 //! cargo run -p rusttube-youtube --example probe --features probe -- account <cookies.txt> <session folder> <output folder> <video id> <channel id>
+//! cargo run -p rusttube-youtube --example probe --features probe -- account session <session folder> <output folder> <video id> <channel id>
 //! cargo run -p rusttube-youtube --example probe --features probe -- account-again <session folder> <output folder>
 //! cargo run -p rusttube-youtube --example probe --features probe -- sign-out <session folder>
+//! cargo run -p rusttube-youtube --example probe --features probe -- browser-sign-in <session folder> [edge|chrome]
 //! ```
+//!
+//! `account session ...` runs the same checks from the session already stored
+//! in the session folder, with no cookies file.
+//!
+//! `browser-sign-in` (Windows only) is the sign-in without a cookies file: it
+//! starts Edge or Chrome with a fresh profile inside the session folder, on
+//! YouTube's sign-in page, and reads YouTube's cookies from that window once
+//! the person has signed in there. Then it signs in with them as `account`
+//! does with a file, closes the browser and deletes the profile. It stops when
+//! the window is closed, or after 10 minutes. Ctrl+C is not caught: close the
+//! window instead. A profile left behind is removed at the next run.
 
 use rusttube_youtube::{ChannelCard, VideoCard, YouTube};
 
 const USAGE: &str = "usage: probe <search|suggest|video|channel|feed|playlist|transcript> <query or id>
 with --features probe:
        probe account <cookies.txt> <session folder> <output folder> <video id> <channel id>
+       probe account session <session folder> <output folder> <video id> <channel id>
        probe account-again <session folder> <output folder>
-       probe sign-out <session folder>";
+       probe sign-out <session folder>
+       probe browser-sign-in <session folder> [edge|chrome]   (Windows only)";
 
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a tokio runtime");
     let outcome = match arguments.as_slice() {
-        [command, ..] if ["account", "account-again", "sign-out"].contains(&command.as_str()) => {
+        [command, ..] if ["account", "account-again", "sign-out", "browser-sign-in"].contains(&command.as_str()) => {
             runtime.block_on(account::run(&arguments))
         }
         [command, argument] => runtime.block_on(run(command, argument)),
@@ -167,6 +182,10 @@ mod account {
 
     const RESULTS: &str = "results.txt";
 
+    /// Given for the cookies file, `account` uses the session already stored
+    /// in the session folder, by `browser-sign-in` or an earlier run.
+    const STORED: &str = "session";
+
     /// How far into the video the history ping says the person watched.
     const WATCHED_SECONDS: u32 = 30;
 
@@ -178,6 +197,8 @@ mod account {
             }
             ["account-again", session, output] => again(session, output).await,
             ["sign-out", session] => sign_out(session),
+            ["browser-sign-in", session] => browser::sign_in(session, None).await,
+            ["browser-sign-in", session, choice] => browser::sign_in(session, Some(choice)).await,
             _ => Err(super::USAGE.to_string()),
         }
     }
@@ -208,13 +229,28 @@ mod account {
         // cookies file is not read at all.
         let youtube = YouTube::new();
         let stored = youtube.load_session(&session) == SessionState::SignedIn;
+        let use_stored = cookies_file == STORED;
+        if use_stored && !stored {
+            return Err(format!(
+                "No signed-in session is stored in {}: sign in first with probe browser-sign-in, or give a \
+                 cookies.txt in place of the word {STORED}",
+                session.display()
+            ));
+        }
         let mut cookies = if stored { None } else { Some(read_cookies(cookies_file)?) };
         create_output(&output)?;
         keep_private(&output);
-        if stored && !yes("The session folder already holds a signed-in session. Use it, and not the cookies file?") {
+        if stored
+            && !use_stored
+            && !yes("The session folder already holds a signed-in session. Use it, and not the cookies file?")
+        {
             cookies = Some(read_cookies(cookies_file)?);
         }
-        let browser = answer("Which browser were the cookies exported from?");
+        let browser = if use_stored {
+            "none: the session stored in the session folder is used".to_string()
+        } else {
+            answer("Which browser were the cookies exported from?")
+        };
 
         let run = Run { youtube, output };
         run.record("");
@@ -638,6 +674,343 @@ mod account {
             "y" => "yes",
             "n" => "no",
             _ => "not answered",
+        }
+    }
+
+    /// `browser-sign-in`: a sign-in in a browser window the probe starts and
+    /// reads YouTube's cookies from, in place of a cookies file.
+    ///
+    /// The browser is started with a profile of its own inside the session
+    /// folder and the debugging port it picks itself, on 127.0.0.1, with no
+    /// flag that lets anyone else connect. The cookies never leave this
+    /// process except into the core's sign-in, which stores the session, and
+    /// no cookie of another site is kept.
+    mod browser {
+        use super::{absolute, outside_repositories};
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use rusttube_youtube::{YouTube, browser_sign_in};
+        use serde_json::{Value, json};
+        use std::path::{Path, PathBuf};
+        use std::process::{Child, Command, Stdio};
+        use std::time::{Duration, Instant};
+        use tokio::net::TcpStream;
+        use tokio::time::sleep;
+        use tokio_tungstenite::WebSocketStream;
+        use tokio_tungstenite::tungstenite::Message;
+
+        /// The profile folder, inside the session folder.
+        const PROFILE: &str = "browser-profile";
+
+        const SIGN_IN_PAGE: &str =
+            "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F";
+
+        type Installed = (&'static str, &'static str, &'static [(&'static str, &'static str)]);
+
+        /// Each browser by the name it is asked for, the name it is shown as,
+        /// and where it is installed: an environment variable that names a
+        /// folder, and the program's path below it. Never `PATH`, never the
+        /// current folder.
+        const BROWSERS: [Installed; 2] = [
+            (
+                "edge",
+                "Edge",
+                &[
+                    ("ProgramFiles(x86)", r"Microsoft\Edge\Application\msedge.exe"),
+                    ("ProgramFiles", r"Microsoft\Edge\Application\msedge.exe"),
+                ],
+            ),
+            (
+                "chrome",
+                "Chrome",
+                &[
+                    ("ProgramFiles", r"Google\Chrome\Application\chrome.exe"),
+                    ("ProgramFiles(x86)", r"Google\Chrome\Application\chrome.exe"),
+                    ("LOCALAPPDATA", r"Google\Chrome\Application\chrome.exe"),
+                ],
+            ),
+        ];
+
+        const PORT_WAIT: Duration = Duration::from_secs(20);
+        const POLL: Duration = Duration::from_secs(2);
+        const PROGRESS: Duration = Duration::from_secs(10);
+        const LIMIT: Duration = Duration::from_secs(10 * 60);
+        /// YouTube sets a few more cookies right after the redirect.
+        const SETTLE: Duration = Duration::from_secs(3);
+        const ANSWER_WAIT: Duration = Duration::from_secs(10);
+        const CLOSE_WAIT: Duration = Duration::from_secs(3);
+
+        const WINDOW_CLOSED: &str = "the browser window was closed before a YouTube sign-in appeared in it";
+
+        pub async fn sign_in(session: &str, choice: Option<&str>) -> Result<(), String> {
+            let (name, program) = find_browser(choice)?;
+            let session = absolute(session)?;
+            outside_repositories("session", &session)?;
+            let profile = session.join(PROFILE);
+            std::fs::create_dir_all(&session)
+                .map_err(|error| format!("Could not create the session folder {}: {error}", session.display()))?;
+            if std::fs::symlink_metadata(&profile).is_ok() {
+                println!("Removing the browser profile an earlier run left in {}", profile.display());
+                if !remove_profile(&profile).await {
+                    return Err(format!(
+                        "Could not delete the browser profile folder {}. Close every window of a browser an earlier \
+                         run started, then delete that folder by hand and run this again.",
+                        profile.display()
+                    ));
+                }
+            }
+            std::fs::create_dir(&profile)
+                .map_err(|error| format!("Could not create the profile folder {}: {error}", profile.display()))?;
+
+            println!("Starting {name}: {}", program.display());
+            let started = Command::new(&program)
+                .args(arguments(&profile))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            let child = match started {
+                Ok(child) => child,
+                Err(error) => {
+                    report_removal(&profile).await;
+                    return Err(format!("Could not start {name}: {error}"));
+                }
+            };
+            let mut browser = Browser { child, devtools: None, last_id: 0 };
+            let captured = capture(&mut browser, name, &profile).await;
+            browser.close().await;
+            report_removal(&profile).await;
+
+            let cookies = captured.map_err(|why| format!("Stopped, and no sign-in was read: {why}."))?;
+            println!("1. Signing in with the cookies read from the {name} window");
+            let youtube = YouTube::new();
+            if let Err(error) = youtube.sign_in(&cookies, &session).await {
+                return Err(format!("The browser sign-in was captured but not accepted. The sign-in said: {error}"));
+            }
+            println!("   sign-in: ok");
+            println!("   session state: {:?}", youtube.session_state());
+            println!("   browser: {name} ({})", program.display());
+            println!("2. Next");
+            println!("   The account checks, from this session (the word session stands for the cookies file):");
+            println!("     probe account session \"{}\" <output folder> <video id> <channel id>", session.display());
+            println!("   A day after those, whether the session still works:");
+            println!("     probe account-again \"{}\" <output folder>", session.display());
+            println!("   When the account checks are over, this deletes the session folder:");
+            println!("     probe sign-out \"{}\"", session.display());
+            Ok(())
+        }
+
+        /// The browser's arguments, and no others.
+        fn arguments(profile: &Path) -> Vec<String> {
+            vec![
+                format!("--user-data-dir={}", profile.display()),
+                "--remote-debugging-port=0".to_string(),
+                "--no-first-run".to_string(),
+                "--no-default-browser-check".to_string(),
+                SIGN_IN_PAGE.to_string(),
+            ]
+        }
+
+        /// The browser asked for, or Edge and then Chrome, where it is
+        /// installed.
+        fn find_browser(choice: Option<&str>) -> Result<(&'static str, PathBuf), String> {
+            if !cfg!(windows) {
+                return Err("browser-sign-in works only on Windows: it starts Edge or Chrome there.".to_string());
+            }
+            if let Some(choice) = choice
+                && !BROWSERS.iter().any(|(asked, ..)| *asked == choice)
+            {
+                return Err(format!("{choice} is not a browser this command knows: give edge or chrome"));
+            }
+            let asked = BROWSERS.iter().filter(|(asked, ..)| choice.is_none_or(|choice| choice == *asked));
+            for (_, name, places) in asked {
+                for (variable, below) in *places {
+                    let Some(folder) = std::env::var_os(variable).map(PathBuf::from) else { continue };
+                    let program = folder.join(below);
+                    if folder.is_absolute() && program.is_file() {
+                        return Ok((name, program));
+                    }
+                }
+            }
+            let which = match choice {
+                Some("chrome") => "Chrome",
+                Some(_) => "Edge",
+                None => "Edge or Chrome",
+            };
+            Err(format!("{which} was not found where it is installed, so no browser was started."))
+        }
+
+        /// The browser the probe started, and its DevTools connection once
+        /// there is one.
+        struct Browser {
+            child: Child,
+            devtools: Option<WebSocketStream<TcpStream>>,
+            last_id: u64,
+        }
+
+        impl Browser {
+            fn exited(&mut self) -> bool {
+                !matches!(self.child.try_wait(), Ok(None))
+            }
+
+            /// One DevTools command without parameters, and its `result`.
+            async fn call(&mut self, method: &str) -> Result<Value, String> {
+                let Some(socket) = self.devtools.as_mut() else { return Err(WINDOW_CLOSED.to_string()) };
+                self.last_id += 1;
+                let id = self.last_id;
+                let request = json!({ "id": id, "method": method }).to_string();
+                socket.send(Message::text(request)).await.map_err(|_| WINDOW_CLOSED.to_string())?;
+                let answer = tokio::time::timeout(ANSWER_WAIT, async {
+                    while let Some(message) = socket.next().await {
+                        match message {
+                            Ok(Message::Text(text)) => {
+                                let answer: Value = serde_json::from_str(text.as_str()).unwrap_or_default();
+                                if answer["id"] == id {
+                                    return Some(answer);
+                                }
+                            }
+                            Ok(Message::Close(_)) | Err(_) => return None,
+                            Ok(_) => {}
+                        }
+                    }
+                    None
+                })
+                .await;
+                match answer {
+                    Err(_) => Err(format!("the browser did not answer {method} within 10 seconds")),
+                    Ok(None) => Err(WINDOW_CLOSED.to_string()),
+                    Ok(Some(answer)) => match answer.get("error") {
+                        Some(error) => Err(format!("the browser refused {method}: {}", error["message"])),
+                        None => Ok(answer["result"].clone()),
+                    },
+                }
+            }
+
+            /// `Browser.close`, and the process ended when it is still there
+            /// 3 seconds later.
+            async fn close(&mut self) {
+                if let Some(socket) = self.devtools.as_mut() {
+                    self.last_id += 1;
+                    let request = json!({ "id": self.last_id, "method": "Browser.close" }).to_string();
+                    let _ = socket.send(Message::text(request)).await;
+                }
+                let asked = Instant::now();
+                while !self.exited() && asked.elapsed() < CLOSE_WAIT {
+                    sleep(Duration::from_millis(100)).await;
+                }
+                if self.exited() {
+                    println!("The browser is closed.");
+                } else {
+                    let _ = self.child.kill();
+                    println!("The browser did not close within 3 seconds, so its process was ended.");
+                }
+                let _ = self.child.wait();
+                self.devtools = None;
+            }
+        }
+
+        /// Waits for the person to sign in, and returns the cookies, as the
+        /// text of a cookies file, once they hold a YouTube sign-in. An error
+        /// says why it stopped, and holds no cookie.
+        async fn capture(browser: &mut Browser, name: &str, profile: &Path) -> Result<String, String> {
+            let (port, path) = devtools_address(browser, profile).await?;
+            // Loopback only: the address is never taken from anywhere else.
+            let refused = |error: String| format!("the DevTools connection was refused: {error}");
+            let stream = TcpStream::connect(("127.0.0.1", port)).await.map_err(|error| refused(error.to_string()))?;
+            let url = format!("ws://127.0.0.1:{port}{path}");
+            let (socket, _) =
+                tokio_tungstenite::client_async(url, stream).await.map_err(|error| refused(error.to_string()))?;
+            browser.devtools = Some(socket);
+            println!("Sign in to YouTube in the {name} window that opened. Closing that window stops this.");
+
+            let (started, mut said) = (Instant::now(), Instant::now());
+            let mut seen_page = false;
+            loop {
+                if started.elapsed() >= LIMIT {
+                    return Err("10 minutes passed without a YouTube sign-in".to_string());
+                }
+                if browser.exited() {
+                    return Err(WINDOW_CLOSED.to_string());
+                }
+                // Some browsers stay running with no window, so the windows
+                // are counted too.
+                let targets = browser.call("Target.getTargets").await?;
+                let mut targets = targets["targetInfos"].as_array().into_iter().flatten();
+                let has_page = targets.any(|target| target["type"] == "page");
+                if seen_page && !has_page {
+                    return Err(WINDOW_CLOSED.to_string());
+                }
+                seen_page |= has_page;
+
+                let cookies = browser_sign_in::cookies_txt(&browser.call("Storage.getCookies").await?["cookies"]);
+                if browser_sign_in::is_sign_in(&cookies) {
+                    println!("A YouTube sign-in is in the window. Reading the cookies once more in 3 seconds.");
+                    sleep(SETTLE).await;
+                    let again = browser.call("Storage.getCookies").await;
+                    let again = again.map(|answer| browser_sign_in::cookies_txt(&answer["cookies"]));
+                    return Ok(match again {
+                        Ok(again) if browser_sign_in::is_sign_in(&again) => again,
+                        _ => cookies,
+                    });
+                }
+                if said.elapsed() >= PROGRESS {
+                    println!("waiting for the sign-in to finish in the browser window…");
+                    said = Instant::now();
+                }
+                sleep(POLL).await;
+            }
+        }
+
+        /// The port and the browser endpoint's path from the profile's
+        /// `DevToolsActivePort` file, which the browser writes once it
+        /// listens.
+        async fn devtools_address(browser: &mut Browser, profile: &Path) -> Result<(u16, String), String> {
+            let file = profile.join("DevToolsActivePort");
+            let started = Instant::now();
+            while started.elapsed() < PORT_WAIT {
+                if browser.exited() {
+                    return Err("the browser stopped before it opened its DevTools port".to_string());
+                }
+                if let Some(address) = std::fs::read_to_string(&file).ok().and_then(|text| read_port_file(&text)) {
+                    return Ok(address);
+                }
+                sleep(Duration::from_millis(250)).await;
+            }
+            Err(format!("within 20 seconds the browser wrote no {} holding a port and a browser path", file.display()))
+        }
+
+        /// Line 1 the port, line 2 a path such as `/devtools/browser/<id>`.
+        /// Anything else is not used.
+        fn read_port_file(text: &str) -> Option<(u16, String)> {
+            let mut lines = text.lines().map(str::trim);
+            let port = lines.next()?.parse::<u16>().ok().filter(|port| *port != 0)?;
+            let path = lines.next()?;
+            let plain = path.chars().all(|c| c.is_ascii_alphanumeric() || c == '/' || c == '-');
+            (plain && path.starts_with("/devtools/browser/")).then(|| (port, path.to_string()))
+        }
+
+        /// Deletes the profile folder, trying for a few seconds: the
+        /// browser's processes let go of its files slowly.
+        async fn remove_profile(profile: &Path) -> bool {
+            for _ in 0..10 {
+                match std::fs::remove_dir_all(profile) {
+                    Ok(()) => return true,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+                    Err(_) => sleep(Duration::from_millis(500)).await,
+                }
+            }
+            false
+        }
+
+        async fn report_removal(profile: &Path) {
+            if remove_profile(profile).await {
+                println!("The browser profile folder is deleted.");
+            } else {
+                println!(
+                    "COULD NOT DELETE the browser profile folder {}. It holds a browser profile that may be signed \
+                     in to your Google account: delete it by hand once no window of that browser is open.",
+                    profile.display()
+                );
+            }
         }
     }
 }

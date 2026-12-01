@@ -18,8 +18,12 @@ tokio = { version = "1", features = ["rt", "time", "macros"] }
 # Reads a Google Takeout archive in memory. The same version the app's updater
 # already brings in.
 zip = { version = "9", default-features = false, features = ["deflate"] }
+# For `probe browser-sign-in` only: a plain `ws://` client for the DevTools
+# socket of a browser the probe started itself, on 127.0.0.1. No TLS.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
 
 [features]
 # Hands signed answers, as YouTube sent them, to `examples/probe.rs`, which a
 # person runs once against their own account. The app never enables it.
-probe = []
+probe = ["dep:tokio-tungstenite", "dep:futures-util", "tokio/net"]

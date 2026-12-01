@@ -32,6 +32,24 @@ pub mod takeout;
 pub mod text;
 mod watch;
 
+/// What `probe browser-sign-in` needs to turn the cookies of a browser window
+/// it started into a sign-in. The probe hands the text to
+/// [`YouTube::sign_in`], as `probe account` does with a file.
+#[cfg(feature = "probe")]
+pub mod browser_sign_in {
+    /// The `cookies` array of a DevTools `Storage.getCookies` answer, as the
+    /// text of a Netscape cookie file with YouTube's cookies only.
+    pub fn cookies_txt(devtools_cookies: &serde_json::Value) -> String {
+        crate::session::netscape_from_devtools(devtools_cookies)
+    }
+
+    /// Whether `cookies_txt` passes the check [`crate::YouTube::sign_in`]
+    /// makes before it asks YouTube anything: a YouTube sign-in is in it.
+    pub fn is_sign_in(cookies_txt: &str) -> bool {
+        crate::session::Session::from_netscape(cookies_txt).is_ok()
+    }
+}
+
 pub use channel::ChannelPage;
 pub use feed::{ChannelFeed, FeedError, FeedSource};
 pub use playlist::PlaylistPage;

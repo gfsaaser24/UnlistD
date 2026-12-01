@@ -193,6 +193,41 @@ impl Jar {
     }
 }
 
+/// The cookie list a browser's DevTools `Storage.getCookies` answers with (its
+/// `cookies` array), as the text of a Netscape cookie file that holds only
+/// YouTube's cookies, by the same rule as a browser export. For the sign-in of
+/// `probe browser-sign-in`.
+///
+/// A cookie with a control character in any field is left out: a tab or a
+/// line end would split its line in the file, and no real cookie has one. A
+/// cookie that lasts as long as the browser session (`session`, or `expires`
+/// -1) gets 0, as in a browser export.
+#[cfg(any(test, feature = "probe"))]
+pub(crate) fn netscape_from_devtools(cookies: &Value) -> String {
+    let mut jar = Jar::default();
+    for cookie in cookies.as_array().into_iter().flatten() {
+        let text = |field: &str| cookie[field].as_str().unwrap_or_default();
+        let flag = |field: &str| cookie[field].as_bool().unwrap_or(false);
+        let (domain, path, name, value) = (text("domain"), text("path"), text("name"), text("value"));
+        let breaks_a_line = [domain, path, name, value].iter().any(|field| field.chars().any(char::is_control));
+        if !is_youtube(domain) || breaks_a_line {
+            continue;
+        }
+        let expires = cookie["expires"].as_f64().unwrap_or(-1.0);
+        jar.set(Cookie {
+            domain: domain.trim_start_matches('.').to_string(),
+            subdomains: domain.starts_with('.'),
+            path: path.to_string(),
+            secure: flag("secure"),
+            expires: if flag("session") || expires <= 0.0 { 0 } else { expires as i64 },
+            http_only: flag("httpOnly"),
+            name: name.to_string(),
+            value: value.to_string(),
+        });
+    }
+    jar.to_netscape()
+}
+
 /// The date of a cookie's `Expires` in unix seconds, as in
 /// `Tue, 28-Nov-2028 12:00:00 GMT`, with dashes or spaces. A date that cannot
 /// be read is `None`: a cookie must not end because its date was misread.
@@ -1002,6 +1037,100 @@ SAPISID3PHASH 1700000000_898be6c615e322770fcdc5dd5d0a8a799ff7f1d6_u";
         let signed_out = html.replace(r#""LOGGED_IN":true"#, r#""LOGGED_IN":false"#);
         assert_eq!(parse_bootstrap(&signed_out).err().as_deref(), Some("YouTube did not accept this sign-in"));
         assert_eq!(parse_bootstrap("<html></html>").err().as_deref(), Some("YouTube sent an unreadable answer"));
+    }
+
+    /// One cookie of a `Storage.getCookies` answer, written by hand in the
+    /// shape DevTools gives it. Every value is made up.
+    fn devtools_cookie(domain: &str, name: &str, value: &str, expires: f64, session: bool, http_only: bool) -> Value {
+        json!({
+            "name": name, "value": value, "domain": domain, "path": "/", "expires": expires,
+            "size": name.len() + value.len(), "httpOnly": http_only, "secure": true, "session": session,
+            "sameSite": "None", "priority": "High", "sourceScheme": "Secure", "sourcePort": 443
+        })
+    }
+
+    /// A browser just signed in to YouTube through Google: YouTube's sign-in
+    /// cookies, two that last the browser session, and other sites' cookies,
+    /// look-alikes of YouTube's domain among them.
+    fn devtools_sign_in() -> Vec<Value> {
+        let lasting =
+            |domain: &str, name: &str, value: &str| devtools_cookie(domain, name, value, 1859025600.25, false, false);
+        vec![
+            lasting(".youtube.com", "SAPISID", "fake-sapisid"),
+            lasting(".youtube.com", "__Secure-1PAPISID", "fake-1papisid"),
+            lasting(".youtube.com", "__Secure-3PAPISID", "fake-3papisid"),
+            devtools_cookie(".youtube.com", "LOGIN_INFO", "fake-login-info", 1859025600.0, false, true),
+            devtools_cookie("www.youtube.com", "YSC", "fake-ysc", -1.0, true, true),
+            // Marked as lasting the browser session, whatever its date says.
+            devtools_cookie(".youtube.com", "PREF", "fake-pref", 1859025600.0, true, false),
+            lasting(".google.com", "SAPISID", "fake-google-sapisid"),
+            lasting("accounts.google.com", "LSID", "fake-lsid"),
+            lasting(".notyoutube.com", "LOGIN_INFO", "fake-impostor"),
+            lasting("youtube.com.evil.example", "LOGIN_INFO", "fake-evil"),
+        ]
+    }
+
+    #[test]
+    fn a_devtools_cookie_list_becomes_a_youtube_sign_in() {
+        let text = netscape_from_devtools(&Value::Array(devtools_sign_in()));
+        assert_eq!(
+            text,
+            "# Netscape HTTP Cookie File\n\
+             .youtube.com\tTRUE\t/\tTRUE\t1859025600\tSAPISID\tfake-sapisid\n\
+             .youtube.com\tTRUE\t/\tTRUE\t1859025600\t__Secure-1PAPISID\tfake-1papisid\n\
+             .youtube.com\tTRUE\t/\tTRUE\t1859025600\t__Secure-3PAPISID\tfake-3papisid\n\
+             #HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1859025600\tLOGIN_INFO\tfake-login-info\n\
+             #HttpOnly_www.youtube.com\tFALSE\t/\tTRUE\t0\tYSC\tfake-ysc\n\
+             .youtube.com\tTRUE\t/\tTRUE\t0\tPREF\tfake-pref\n"
+        );
+        assert!(Session::from_netscape(&text).is_ok());
+
+        // Stored and loaded again, the session-long cookies are still sent.
+        let folder = Folder::new("devtools");
+        sign_in(&Session::new(), &text, bootstrap(), &folder.session());
+        let session = Session::new();
+        assert_eq!(session.load(&folder.session()), SessionState::SignedIn);
+        assert_eq!(
+            credentials(&session).cookies,
+            "SAPISID=fake-sapisid; __Secure-1PAPISID=fake-1papisid; __Secure-3PAPISID=fake-3papisid; \
+             LOGIN_INFO=fake-login-info; YSC=fake-ysc; PREF=fake-pref"
+        );
+    }
+
+    #[test]
+    fn a_devtools_cookie_list_without_a_login_is_not_a_sign_in() {
+        let mut cookies = devtools_sign_in();
+        cookies.retain(|cookie| cookie["name"] != "LOGIN_INFO");
+        let text = netscape_from_devtools(&Value::Array(cookies));
+        assert_eq!(text.lines().count(), 6);
+        assert_eq!(Session::from_netscape(&text).err().as_deref(), Some("This file has no YouTube sign-in"));
+
+        // Before the sign-in: Google's cookies only, or none at all.
+        let google = vec![devtools_cookie(".google.com", "LOGIN_INFO", "fake", 1859025600.0, false, true)];
+        assert_eq!(netscape_from_devtools(&Value::Array(google)), "# Netscape HTTP Cookie File\n");
+        assert_eq!(netscape_from_devtools(&json!([])), "# Netscape HTTP Cookie File\n");
+        assert_eq!(netscape_from_devtools(&json!(null)), "# Netscape HTTP Cookie File\n");
+    }
+
+    /// A value with a line end in it could otherwise add a line of its own to
+    /// the file: here, a `LOGIN_INFO` that YouTube never set.
+    #[test]
+    fn a_control_character_cannot_break_a_cookie_line() {
+        let cookie = |name: &str, value: &str| devtools_cookie(".youtube.com", name, value, 1859025600.0, false, false);
+        let cookies = json!([
+            cookie("SAPISID", "fake-sapisid"),
+            cookie("NID", "fake\n.youtube.com\tTRUE\t/\tTRUE\t0\tLOGIN_INFO\tfake-injected"),
+            cookie("TAB", "fake\tvalue"),
+            cookie("CR", "fake\rvalue"),
+            cookie("NAME\tWITH_TAB", "fake"),
+            devtools_cookie(".youtube.com\n", "LOGIN_INFO", "fake", 1859025600.0, false, false),
+        ]);
+        let text = netscape_from_devtools(&cookies);
+        assert_eq!(
+            text,
+            "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t1859025600\tSAPISID\tfake-sapisid\n"
+        );
+        assert!(Session::from_netscape(&text).is_err());
     }
 
     /// What can be printed ends up in a log sooner or later.
