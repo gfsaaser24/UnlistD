@@ -6536,7 +6536,9 @@ impl App {
     }
 
     /// The followed podcasts, newest follow first, each with Unfollow, which
-    /// asks for a second click.
+    /// asks for a second click. A row opens the podcast's own page, wherever
+    /// it is clicked: the channel's page has everything else the channel
+    /// uploads, and is reached from the podcast's page.
     fn podcast_following_tab(&mut self, ui: &mut Ui) {
         if self.podcasts.is_empty() {
             self.empty_block(
@@ -6551,7 +6553,6 @@ impl App {
             return;
         }
         let mut open: Option<String> = None;
-        let mut channel: Option<String> = None;
         let mut press: Option<String> = None;
         for podcast in &self.podcasts {
             let armed = self.unfollow_armed.as_deref() == Some(podcast.playlist_id.as_str());
@@ -6575,17 +6576,8 @@ impl App {
             let text_width = (button.left() - 12.0 - text_left).max(40.0);
             let title = elided(&painter, &podcast.title, t::medium(14.0), t::text(), text_width, 1);
             painter.galley(egui::pos2(text_left, row.center().y - 19.0), title, t::text());
-            let channel_galley = elided(&painter, &podcast.channel_name, t::regular(12.0), t::dim(), text_width, 1);
-            let channel_rect = Rect::from_min_size(
-                egui::pos2(text_left, row.center().y + 3.0),
-                channel_galley.size(),
-            );
-            painter.galley(channel_rect.min, channel_galley, t::dim());
-            let channel_link = !podcast.channel_id.is_empty()
-                && ui
-                    .interact(channel_rect, ui.id().with(("podcast-channel", &podcast.playlist_id)), Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked();
+            let channel = elided(&painter, &podcast.channel_name, t::regular(12.0), t::dim(), text_width, 1);
+            painter.galley(egui::pos2(text_left, row.center().y + 3.0), channel, t::dim());
             let label = if armed { "Click again to unfollow" } else { "Unfollow" };
             let unfollow = put_button(
                 ui,
@@ -6602,8 +6594,6 @@ impl App {
             .on_hover_cursor(egui::CursorIcon::PointingHand);
             if unfollow.clicked() {
                 press = Some(podcast.playlist_id.clone());
-            } else if channel_link {
-                channel = Some(podcast.channel_id.clone());
             } else if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 open = Some(podcast.playlist_id.clone());
             }
@@ -6616,8 +6606,6 @@ impl App {
             } else {
                 self.unfollow_armed = Some(id);
             }
-        } else if let Some(id) = channel {
-            self.navigate(Route::Channel(id));
         } else if let Some(id) = open {
             self.navigate(Route::Podcast(id));
         }
@@ -6688,7 +6676,7 @@ impl App {
             return;
         }
 
-        let (open, channel, toggle) = self.podcast_tiles(ui);
+        let (open, toggle) = self.podcast_tiles(ui);
         if let Some(card) = toggle {
             let follow = !self.podcast_ids.contains(&card.id);
             let podcast = db::Podcast {
@@ -6700,9 +6688,6 @@ impl App {
                 ..Default::default()
             };
             self.set_podcast_follow(&podcast, follow);
-        } else if let Some(id) = channel {
-            self.navigate(Route::Channel(id));
-            return;
         } else if let Some(id) = open {
             self.navigate(Route::Podcast(id));
             return;
@@ -6727,11 +6712,11 @@ impl App {
     }
 
     /// The search results as tiles: a square cover, the title, the channel
-    /// and the episode count, and Follow. Returns the podcast to open, the
-    /// channel to open, and the podcast whose Follow was pressed.
-    fn podcast_tiles(&self, ui: &mut Ui) -> (Option<String>, Option<String>, Option<PodcastCard>) {
+    /// and the episode count, and Follow. Returns the podcast to open and the
+    /// podcast whose Follow was pressed. A tile opens the podcast's own page
+    /// wherever it is clicked, as a row of Following does.
+    fn podcast_tiles(&self, ui: &mut Ui) -> (Option<String>, Option<PodcastCard>) {
         let mut open = None;
-        let mut channel = None;
         let mut toggle = None;
         let gap = 18.0;
         let available = ui.available_width();
@@ -6753,19 +6738,14 @@ impl App {
                     painter.galley(egui::pos2(tile.left(), y), title, t::text());
                     y += title_height + 3.0;
                     let channel_name = if card.channel_name.is_empty() { "Podcast" } else { card.channel_name.as_str() };
-                    let galley = elided(&painter, channel_name, t::regular(12.0), t::dim(), width, 1);
-                    let byline_rect = Rect::from_min_size(egui::pos2(tile.left(), y), galley.size());
-                    painter.galley(byline_rect.min, galley, t::dim());
-                    y += byline_rect.height() + 1.0;
+                    let byline = elided(&painter, channel_name, t::regular(12.0), t::dim(), width, 1);
+                    let byline_height = byline.size().y;
+                    painter.galley(egui::pos2(tile.left(), y), byline, t::dim());
+                    y += byline_height + 1.0;
                     if card.episode_count > 0 {
                         let count = elided(&painter, &episode_count_text(card.episode_count), t::regular(11.5), t::dim_2(), width, 1);
                         painter.galley(egui::pos2(tile.left(), y), count, t::dim_2());
                     }
-                    let channel_link = !card.channel_id.is_empty()
-                        && ui
-                            .interact(byline_rect.intersect(tile), ui.id().with(("podcast-by", &card.id)), Sense::click())
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked();
                     let followed = self.podcast_ids.contains(&card.id);
                     let button_rect = Rect::from_min_size(
                         egui::pos2(tile.left(), tile.bottom() - 28.0),
@@ -6787,8 +6767,6 @@ impl App {
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                     if button.clicked() {
                         toggle = Some(card.clone());
-                    } else if channel_link {
-                        channel = Some(card.channel_id.clone());
                     } else if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         open = Some(card.id.clone());
                     }
@@ -6796,7 +6774,7 @@ impl App {
             });
             ui.add_space(14.0);
         }
-        (open, channel, toggle)
+        (open, toggle)
     }
 
     /// The heading of a podcast's page: the cover, the title, the channel,
