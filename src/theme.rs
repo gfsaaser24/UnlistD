@@ -369,6 +369,11 @@ pub const ICON_KEYS: &[&str] = &[
     "back",
     "forward",
     "sidebar",
+    "pop-out",
+    "pop-in",
+    "expand",
+    "pin",
+    "close",
 ];
 
 #[derive(Clone)]
@@ -616,6 +621,16 @@ pub enum Icon {
     VolumeMuted,
     Fullscreen,
     ExitFullscreen,
+    /// Moves the picture to its own window.
+    PopOut,
+    /// Brings the picture from its window back into the app.
+    PopIn,
+    /// Back to the video's page from the mini player.
+    Expand,
+    /// Keeps the pop-out window above other windows.
+    Pin,
+    /// Closes a player surface.
+    Close,
 }
 
 impl Icon {
@@ -637,6 +652,11 @@ impl Icon {
             Icon::Back => "back",
             Icon::Forward => "forward",
             Icon::Sidebar => "sidebar",
+            Icon::PopOut => "pop-out",
+            Icon::PopIn => "pop-in",
+            Icon::Expand => "expand",
+            Icon::Pin => "pin",
+            Icon::Close => "close",
         }
     }
 }
@@ -734,6 +754,11 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: &Icon, color: Color
         VolumeMuted => Some(("volume-x", &include_bytes!("../assets/lucide/volume-x.png")[..])),
         Fullscreen => Some(("maximize", &include_bytes!("../assets/lucide/maximize.png")[..])),
         ExitFullscreen => Some(("minimize", &include_bytes!("../assets/lucide/minimize.png")[..])),
+        PopOut => Some(("picture-in-picture-2", &include_bytes!("../assets/lucide/picture-in-picture-2.png")[..])),
+        PopIn => Some(("picture-in-picture", &include_bytes!("../assets/lucide/picture-in-picture.png")[..])),
+        Expand => Some(("maximize-2", &include_bytes!("../assets/lucide/maximize-2.png")[..])),
+        Pin => Some(("pin", &include_bytes!("../assets/lucide/pin.png")[..])),
+        Close => Some(("x", &include_bytes!("../assets/lucide/x.png")[..])),
         Back | Forward | Sidebar => None,
     };
     if let Some((name, bytes)) = asset {

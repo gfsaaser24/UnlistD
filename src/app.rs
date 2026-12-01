@@ -32,6 +32,8 @@ use std::time::{Duration, Instant};
 
 use crate::update::{self, Release};
 
+mod away;
+
 /// Left inset shared by the sidebar heading, nav labels and channel rows, so
 /// their text and icons all start on the same edge.
 const SUB_ROW_INDENT: i8 = 12;
@@ -588,6 +590,9 @@ struct OpenAnim {
     /// The best still available at the click: maxres when it was prefetched,
     /// otherwise the card's 320 px thumb.
     texture: egui::TextureHandle,
+    /// This opening started the playback, rather than finding the video
+    /// already playing, so cancelling it stops what it started.
+    started_playback: bool,
 }
 
 /// Leaving a video: the player shrinks back toward the card that opened it
@@ -1305,6 +1310,12 @@ impl Backend {
             self.embedded.paint(ui, rect);
         }
     }
+
+    fn paint_with_radius(&self, ui: &egui::Ui, rect: Rect, radius: f32) {
+        if !self.is_external() {
+            self.embedded.paint_with_radius(ui, rect, radius);
+        }
+    }
 }
 
 pub struct App {
@@ -1503,6 +1514,9 @@ pub struct App {
     /// Whether the graphics card may decode video. Stays on this device,
     /// whose graphics card it is about.
     hardware_decoding: crate::embed::HardwareDecoding,
+    /// The playing video away from its page: where its picture goes, the
+    /// mini player and the pop-out window.
+    away: away::AwayState,
     /// Last background sync attempt, so auto-sync does not hammer the cloud
     /// client every frame.
     last_auto_sync: Instant,
@@ -1762,6 +1776,7 @@ impl App {
             None
         };
 
+        let away = away::AwayState::load(&conn);
         let player = Backend::new(
             mode,
             volume,
@@ -1871,6 +1886,7 @@ impl App {
             streamlink_enabled,
             streamlink_found: None,
             hardware_decoding,
+            away,
             last_auto_sync: Instant::now(),
             update: UpdateState::Idle,
             wide_player: false,
@@ -2078,8 +2094,14 @@ impl App {
             return true;
         }
         if !self.shot_requested && self.shot_started.elapsed() > self.shot_delay {
-            self.shot_requested = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+            if self.away.aids.shot_popout {
+                // The pop-out window saves its own frame and closes the app;
+                // until it is open there is nothing to capture.
+                self.shot_requested = self.ask_pop_out_capture();
+            } else {
+                self.shot_requested = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+            }
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         false
@@ -2639,8 +2661,9 @@ impl App {
 
     // ------------------------------------------------------------- navigation
 
-    /// Leaving the watch page ends playback: otherwise backing out of a live
-    /// stream or a video leaves it running under the next page.
+    /// Leaving the watch page keeps the video playing: its picture goes where
+    /// the "When you browse away" setting says, and Now playing controls it.
+    /// The position is saved, as it is every few seconds.
     fn leave_watch(&mut self) {
         if matches!(self.route, Route::Watch(_)) {
             self.invalidate_pending_detail();
@@ -2656,10 +2679,7 @@ impl App {
                     .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             }
             self.flush_watch();
-            if self.player.is_active() {
-                self.player.stop();
-                self.attempted = None;
-            }
+            self.left_watch_page();
         }
     }
 
@@ -4135,6 +4155,9 @@ impl App {
         }
         // A live stream starts where it is now, never at a stored position.
         let start_at = if stream.live { 0.0 } else { start_at };
+        if self.away.aids.log {
+            eprintln!("[away] load {id} at {start_at:.1}");
+        }
         self.player
             .load(&stream.video, stream.audio.as_deref(), id, start_at);
     }
@@ -4415,6 +4438,7 @@ impl App {
         }
 
         if snapshot.ended {
+            let ended = self.player.now().map(|now| now.video_id.clone());
             self.flush_watch();
             self.player.stop();
             self.attempted = None;
@@ -4428,10 +4452,15 @@ impl App {
                 if let Some(next) = self.queue.first().cloned() {
                     self.queue.remove(0);
                     self.persist_queue();
-                    // Navigate first: leaving one watch page for another stops
-                    // the player, which would kill a stream started before it.
-                    self.navigate(Route::Watch(next.id.clone()));
-                    if self.attempted.as_deref() != Some(next.id.as_str()) {
+                    // On the ended video's page the next one opens there. On
+                    // any other page it plays where the last one did, without
+                    // taking the user anywhere.
+                    if away::next_opens_its_page(&self.route, ended.as_deref()) {
+                        self.navigate(Route::Watch(next.id.clone()));
+                        if self.attempted.as_deref() != Some(next.id.as_str()) {
+                            self.start_playback(&next);
+                        }
+                    } else {
                         self.start_playback(&next);
                     }
                 }
@@ -5534,7 +5563,7 @@ impl App {
 
     /// An undecorated Windows window loses the native resize border with the
     /// frame, so the app hit-tests the edges and hands the drag back to the OS.
-    fn resize_edges(&self, ctx: &egui::Context) {
+    fn resize_edges(ctx: &egui::Context) {
         if !cfg!(windows) {
             return;
         }
@@ -5719,6 +5748,7 @@ impl App {
         matches!(self.route, Route::Watch(_))
             && self.player.is_active()
             && !self.player.is_external()
+            && self.away.detached != crate::pip::Detached::PopOut
     }
 
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
@@ -5919,7 +5949,12 @@ impl App {
         };
         self.hover_now = None;
         self.stop_preview();
-        self.start_playback(&card);
+        // The video playing in the mini player or the pop-out goes on where
+        // it is; it is not loaded again.
+        let started_playback = !self.player.now().is_some_and(|now| now.video_id == id);
+        if started_playback {
+            self.start_playback(&card);
+        }
         self.load_detail(&id);
         self.open_origins
             .insert(id.clone(), (self.route.clone(), from));
@@ -5929,6 +5964,7 @@ impl App {
             target,
             started: Instant::now(),
             texture,
+            started_playback,
         });
         self.ctx.request_repaint();
     }
@@ -5966,9 +6002,9 @@ impl App {
     /// Abandon an opening (Escape or another navigation) and stop the stream it
     /// already started, so a cancelled open never plays under the grid.
     fn cancel_opening(&mut self) {
-        if self.opening.take().is_some() {
+        if let Some(open) = self.opening.take() {
             self.invalidate_pending_detail();
-            if self.player.is_active() {
+            if open.started_playback && self.player.is_active() {
                 self.player.stop();
                 self.attempted = None;
                 self.last_pos = 0.0;
@@ -6202,7 +6238,14 @@ impl App {
                     .show(ui, |ui| t::section(ui, "Subscriptions"));
 
                 let subs = self.subs.clone();
-                let height = (ui.available_height() - 16.0).max(60.0);
+                // Now playing sits under the list, so it shows however long
+                // the list is.
+                let now_playing = if self.player.is_active() {
+                    away::NOW_PLAYING_HEIGHT + 16.0
+                } else {
+                    0.0
+                };
+                let height = (ui.available_height() - 16.0 - now_playing).max(60.0);
                 egui::ScrollArea::vertical()
                     .id_salt("subs")
                     .max_height(height)
@@ -6246,6 +6289,10 @@ impl App {
                             ui.add_space(4.0);
                         }
                     });
+                if now_playing > 0.0 {
+                    ui.add_space(8.0);
+                    self.now_playing(ui);
+                }
     }
 
     fn paint_thumb(&self, ui: &mut Ui, rect: Rect, video_id: &str, quality: &str) {
@@ -8107,8 +8154,11 @@ impl App {
                     },
                 );
             }
+            // The right-hand controls take a Pop out button more outside
+            // fullscreen.
+            let right = if self.fullscreen { 0.0 } else { 36.0 };
             ui.allocate_ui_with_layout(
-                Vec2::new((hud_width - if hud_width >= 380.0 { 272.0 } else { 200.0 }).clamp(24.0, 112.0), 38.0),
+                Vec2::new((hud_width - right - if hud_width >= 380.0 { 272.0 } else { 200.0 }).clamp(24.0, 112.0), 38.0),
                 Layout::left_to_right(Align::Center),
                 |ui| { ui.add(egui::Label::new(time).truncate().selectable(false)); },
             );
@@ -8126,6 +8176,13 @@ impl App {
                     .clicked()
                 {
                     self.toggle_fullscreen(ui.ctx());
+                }
+                if !full
+                    && t::player_icon_button(ui, t::Icon::PopOut, 34.0)
+                        .on_hover_text("Pop out")
+                        .clicked()
+                {
+                    self.pop_out();
                 }
                 let settings = t::player_icon_button(ui, t::Icon::Settings, 34.0)
                     .on_hover_text("Playback settings");
@@ -9634,7 +9691,10 @@ impl App {
                     // Once mpv has produced a frame, the video surface replaces
                     // the poster; the paint callback composites it in this rect.
                     let external = self.player.is_external();
-                    let video_ready = !external && playing_this && snapshot.started;
+                    let popped = !external
+                        && playing_this
+                        && self.away.detached == crate::pip::Detached::PopOut;
+                    let video_ready = !external && !popped && playing_this && snapshot.started;
                     if external {
                         self.paint_poster(ui, poster, &id);
                         if playing_this {
@@ -9684,6 +9744,8 @@ impl App {
                                 t::text(),
                             );
                         }
+                    } else if popped {
+                        self.popped_out_poster(ui, poster, &id);
                     } else if video_ready {
                         // Underlay the video with the still: if the GL callback
                         // is skipped for a frame (or WGL delays it), the poster
@@ -9768,7 +9830,7 @@ impl App {
                         );
                     }
 
-                    let hud_rect = if playing_this && !external {
+                    let hud_rect = if playing_this && !external && !popped {
                         self.video_hud(ui, &card, poster, snapshot)
                     } else {
                         self.scrubbing = false;
@@ -9779,7 +9841,7 @@ impl App {
                             .pointer_hover_pos()
                             .is_some_and(|pos| rect.contains(pos))
                     });
-                    if response.clicked() && !over_hud {
+                    if response.clicked() && !over_hud && !popped {
                         if !playing_this {
                             self.start_playback(&card);
                         } else if !external {
@@ -9811,7 +9873,7 @@ impl App {
                     });
                     ui.add_space(8.0);
 
-                    let bookmark_in_player = playing_this && !external && snapshot.started
+                    let bookmark_in_player = playing_this && !external && !popped && snapshot.started
                         && Self::has_player_hud(poster);
                     ui.horizontal_wrapped(|ui| {
                         self.paint_avatar(ui, &card.channel_name, &card.channel_avatar, 34.0);
@@ -11373,6 +11435,8 @@ impl App {
             self.streamlink_setting(ui);
             ui.add_space(8.0);
             self.hardware_decoding_setting(ui);
+            ui.add_space(8.0);
+            self.away_picture_setting(ui);
             if self.settings.playback == "mpv" {
                 ui.add_space(8.0);
                 ui.label(RichText::new("mpv executable").size(12.0).color(t::dim()));
@@ -12237,18 +12301,9 @@ impl App {
         {
             return;
         }
-        let (space, k, j, l, left, right, up, down, m, o, p, f, chapter, sleep) =
-            ctx.input(|input| {
+        self.transport_keys(ctx);
+        let (o, p, f, chapter, sleep) = ctx.input(|input| {
             (
-                input.key_pressed(egui::Key::Space),
-                input.key_pressed(egui::Key::K),
-                input.key_pressed(egui::Key::J),
-                input.key_pressed(egui::Key::L),
-                input.key_pressed(egui::Key::ArrowLeft),
-                input.key_pressed(egui::Key::ArrowRight),
-                input.key_pressed(egui::Key::ArrowUp),
-                input.key_pressed(egui::Key::ArrowDown),
-                input.key_pressed(egui::Key::M),
                 input.key_pressed(egui::Key::O),
                 input.key_pressed(egui::Key::P),
                 input.key_pressed(egui::Key::F),
@@ -12256,41 +12311,14 @@ impl App {
                 input.key_pressed(egui::Key::T),
             )
         });
-        if space || k {
-            self.player.toggle_pause();
-        }
-        let snapshot = self.player.snapshot();
-        let duration = snapshot.duration.max(0.0);
-        if j {
-            self.player.seek_to((snapshot.position - 10.0).max(0.0));
-        }
-        if l {
-            let limit = if duration > 0.0 { duration } else { f64::MAX };
-            self.player.seek_to((snapshot.position + 10.0).min(limit));
-        }
-        if left {
-            self.player.seek_to((snapshot.position - 5.0).max(0.0));
-        }
-        if right {
-            let limit = if duration > 0.0 { duration } else { f64::MAX };
-            self.player.seek_to((snapshot.position + 5.0).min(limit));
-        }
-        if up {
-            self.set_volume(self.player.volume() + 5);
-        }
-        if down {
-            self.set_volume(self.player.volume() - 5);
-        }
-        if m {
-            self.set_muted(!self.player.muted);
-        }
         if o {
             self.set_speed(self.player.speed - 0.25);
         }
         if p {
             self.set_speed(self.player.speed + 0.25);
         }
-        if f {
+        // Fullscreen is the big player's; a popped-out picture has its own.
+        if f && self.away.detached != crate::pip::Detached::PopOut {
             self.toggle_fullscreen(ctx);
         }
         if chapter {
@@ -12898,7 +12926,9 @@ impl App {
             self.toast = None;
             return;
         }
+        // Above the mini player, which shares the middle layers with windows.
         egui::Area::new(egui::Id::new("toast"))
+            .order(egui::Order::Foreground)
             .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -110.0))
             .show(ctx, |ui| {
                 egui::Frame::NONE
@@ -13306,7 +13336,7 @@ impl eframe::App for App {
                 self.top_bar(ctx);
             }
             self.sidebar_grip(ctx);
-            self.resize_edges(ctx);
+            Self::resize_edges(ctx);
         }
         #[cfg(target_os = "macos")]
         self.sync_traffic_lights(ctx, immersive);
@@ -13417,6 +13447,7 @@ impl eframe::App for App {
         }
         self.draw_opening(ctx);
         self.draw_closing(ctx);
+        self.show_away_picture(ctx);
         if self.scrubbing {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         } else if self.fullscreen && !self.bookmark_menu_open && !self.playback_menu_open

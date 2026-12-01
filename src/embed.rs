@@ -587,14 +587,22 @@ impl Player {
         }
     }
 
-    /// Paint the current video frame into `rect`. Must be called from the UI
-    /// thread; the GL work happens in egui's paint callback.
+    /// Paint the current video frame into `rect` with the app's rounded
+    /// corners. Must be called from the UI thread; the GL work happens in
+    /// egui's paint callback.
     pub fn paint(&self, ui: &egui::Ui, rect: egui::Rect) {
+        self.paint_with_radius(ui, rect, 8.0);
+    }
+
+    /// Paint the frame with corners of `radius` points. Any window's painter
+    /// can take it: eframe draws every viewport with one OpenGL context, so
+    /// the same frame shows in the pop-out window as in the main one.
+    pub fn paint_with_radius(&self, ui: &egui::Ui, rect: egui::Rect, radius: f32) {
         let Some(inner) = self.inner.clone() else {
             return;
         };
         let callback = CallbackFn::new(move |info, painter| {
-            inner.draw(painter.gl(), info);
+            inner.draw(painter.gl(), info, radius);
         });
         ui.painter().add(egui::PaintCallback {
             rect,
@@ -935,7 +943,7 @@ impl Inner {
         }
     }
 
-    fn draw(&self, gl: &Arc<glow::Context>, info: egui::PaintCallbackInfo) {
+    fn draw(&self, gl: &Arc<glow::Context>, info: egui::PaintCallbackInfo, radius: f32) {
         // Render the whole video even when scrolling clips part of it. Using
         // the clipped viewport here shrank the render target and made the
         // picture look cut off as it moved behind the scroll edge.
@@ -1042,7 +1050,7 @@ impl Inner {
                 gl.uniform_2_f32(Some(&location), width as f32, height as f32);
             }
             if let Some(location) = state.gl.radius_uniform {
-                gl.uniform_1_f32(Some(&location), 8.0 * info.pixels_per_point);
+                gl.uniform_1_f32(Some(&location), radius * info.pixels_per_point);
             }
             if let Some(location) = state.gl.clip_pos_uniform {
                 gl.uniform_2_f32(

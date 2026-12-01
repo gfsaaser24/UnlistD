@@ -6,6 +6,7 @@ mod db;
 mod downloads;
 mod embed;
 mod notes;
+mod pip;
 mod player;
 mod signin;
 mod sponsor;
