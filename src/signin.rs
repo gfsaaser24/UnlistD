@@ -151,10 +151,11 @@ pub struct AccountCard {
     pub sign_out: bool,
 }
 
-/// While the account's own pages are not in the app, signing in changes
-/// nothing else, and the card says so.
-const NOTHING_YET: &str = "This build does not show your home feed, history, likes or playlists from \
-                           the account yet, so signing in changes nothing else in RustTube for now.";
+/// What signing in brings into the library, and the promise that it only adds.
+const IMPORTS: &str = "While you are signed in, RustTube brings your subscriptions, Watch later, liked \
+                       videos, playlists and watch history into its library: after you sign in, then \
+                       at launch once twelve hours have passed. It only adds. Nothing you have here is \
+                       changed or removed, and nothing you removed here comes back.";
 
 const STAYS_VALID: &str = "Signing out deletes the session from this computer. It stays valid at Google \
                            until you remove it from the devices listed in your Google account.";
@@ -179,20 +180,20 @@ pub fn account_card(state: SessionState, available: bool) -> AccountCard {
                  to that account: Google may restrict an account it sees used this way.",
                 "Google's sign-in page opens inside RustTube. Once you are signed in, RustTube reads \
                  the YouTube cookies from that page and keeps them on this computer only.",
-                NOTHING_YET,
+                IMPORTS,
             ],
             sign_in: Some("Sign in to YouTube"),
             sign_out: false,
         },
         SessionState::SignedIn => AccountCard {
             mode: "Signed in",
-            lines: vec![NOTHING_YET, STAYS_VALID],
+            lines: vec![IMPORTS, STAYS_VALID],
             sign_in: None,
             sign_out: true,
         },
         SessionState::Expired => AccountCard {
             mode: "Signed in, but the session has expired",
-            lines: vec!["YouTube no longer accepts this session. Sign in again, or sign out.", NOTHING_YET, STAYS_VALID],
+            lines: vec!["YouTube no longer accepts this session. Sign in again, or sign out.", IMPORTS, STAYS_VALID],
             sign_in: Some("Sign in again"),
             sign_out: true,
         },
@@ -497,7 +498,7 @@ mod tests {
             "While you are signed in, Google sees what you watch.",
             "carries a risk to that account",
             "RustTube reads the YouTube cookies from that page",
-            "signing in changes nothing else in RustTube for now",
+            "It only adds.",
         ] {
             assert!(text.contains(statement), "{statement}");
         }

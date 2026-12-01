@@ -2,11 +2,447 @@
 //! The signed-in user's own pages and actions: the one module that asks
 //! `client.rs` for a signed request.
 //!
-//! The typed calls of the account (feeds, history, playlists, actions) are
-//! built once a run of `examples/probe.rs` against a real account has shown
-//! what YouTube answers. Until then this file holds only what that probe
-//! needs, behind the `probe` feature, which the app never enables: nothing in
-//! an ordinary build hands a signed answer to code outside the crate.
+//! The app reads the account to import it into the local library: the
+//! channels it follows, its playlists with Watch later and Liked videos, and
+//! its watch history. These calls only read. Each follows the pages of its
+//! list one after another, with a short pause, and returns plain data: no
+//! signed answer leaves the crate. The probe's helpers sit behind the `probe`
+//! feature, which the app never enables.
+
+use crate::parse::{CHANGED, cards, continuation, find, holds_entries, text, unix_date, unix_now, videos, walk};
+use crate::{SessionState, VideoCard, YouTube, is_channel_id, is_playlist_id};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::time::Duration;
+
+/// The pause between two pages of a list, so that an import reads the account
+/// at about the pace a person scrolling it would.
+const PAGE_PAUSE: Duration = Duration::from_millis(400);
+
+/// No list is followed past this many pages, whatever its tokens say: a token
+/// that led back to an earlier page would otherwise never end.
+const MAX_PAGES: usize = 200;
+
+/// Why a read of the account gave nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AccountError {
+    /// YouTube answered as it does someone signed out: the session is over.
+    /// The session state is Expired from here on.
+    Expired,
+    /// YouTube asked for a pause (HTTP 429). Nothing more should be asked now.
+    TooMany,
+    /// Anything else, worded for the person reading it.
+    Failed(String),
+}
+
+impl AccountError {
+    /// The line the app shows.
+    pub fn message(&self) -> String {
+        match self {
+            AccountError::Expired => "your YouTube sign-in has expired".to_string(),
+            AccountError::TooMany => "YouTube asked RustTube to slow down; try again later".to_string(),
+            AccountError::Failed(why) => why.clone(),
+        }
+    }
+}
+
+/// A list read from the account, and whether a cap cut it short.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Capped<T> {
+    pub items: Vec<T>,
+    /// The account holds more than the cap let through.
+    pub cut: bool,
+}
+
+/// A channel the account follows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountChannel {
+    pub id: String,
+    pub name: String,
+    /// Empty when the page names none.
+    pub avatar: String,
+}
+
+/// A playlist the account made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountPlaylist {
+    pub id: String,
+    pub title: String,
+}
+
+/// A video of the watch history.
+#[derive(Clone, Debug)]
+pub struct Watched {
+    pub card: VideoCard,
+    /// Midnight UTC, in unix seconds, of the day the history lists it under;
+    /// `None` when the heading of that day could not be read. Every request
+    /// asks for UTC, so "Today" is the current day in UTC.
+    pub day: Option<i64>,
+}
+
+impl YouTube {
+    /// Every channel the account is subscribed to, each once: the full list
+    /// of channels (`FEchannels`) with all its pages, and the channels of the
+    /// side menu (`guide`) that list did not name. The menu is read as well
+    /// because YouTube has been seen to stop the full list short.
+    pub async fn subscriptions(&self) -> Result<Vec<AccountChannel>, AccountError> {
+        let mut channels: Vec<AccountChannel> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut body = json!({ "browseId": "FEchannels" });
+        for page in 0..MAX_PAGES {
+            let (answer, epoch) = self.account_page(&body, page).await?;
+            let found = account_channels(&answer);
+            if self.ended(&answer, found.as_ref().map_or(0, Vec::len), page, epoch) {
+                return Err(AccountError::Expired);
+            }
+            let found = found?;
+            for channel in found {
+                if seen.insert(channel.id.clone()) {
+                    channels.push(channel);
+                }
+            }
+            match continuation(&answer) {
+                Some(token) => body = json!({ "continuation": token }),
+                None => break,
+            }
+        }
+        // The menu is a second opinion; when it cannot be read, the full list
+        // stands as it is.
+        tokio::time::sleep(PAGE_PAUSE).await;
+        if let Ok((answer, epoch)) = self.signed_call("guide", json!({})).await {
+            let found = guide_channels(&answer);
+            if self.session_ended(&answer, found.len() + channels.len(), epoch) {
+                return Err(AccountError::Expired);
+            }
+            for channel in found {
+                if seen.insert(channel.id.clone()) {
+                    channels.push(channel);
+                }
+            }
+        }
+        Ok(channels)
+    }
+
+    /// The playlists the account made, from its list of playlists
+    /// (`FEplaylist_aggregation`). Watch later and Liked videos are left out,
+    /// as are playlists of other people that the account only saved.
+    pub async fn playlists(&self) -> Result<Vec<AccountPlaylist>, AccountError> {
+        let mut playlists: Vec<AccountPlaylist> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut body = json!({ "browseId": "FEplaylist_aggregation" });
+        for page in 0..MAX_PAGES {
+            let (answer, epoch) = self.account_page(&body, page).await?;
+            let found = own_playlists(&answer);
+            if self.ended(&answer, found.as_ref().map_or(0, Vec::len), page, epoch) {
+                return Err(AccountError::Expired);
+            }
+            let found = found?;
+            for playlist in found {
+                if seen.insert(playlist.id.clone()) {
+                    playlists.push(playlist);
+                }
+            }
+            match continuation(&answer) {
+                Some(token) => body = json!({ "continuation": token }),
+                None => break,
+            }
+        }
+        Ok(playlists)
+    }
+
+    /// The videos of one of the account's playlists, in its order, `cap` at
+    /// most. `WL` is Watch later and `LL` Liked videos. A video that is
+    /// deleted or private is left out.
+    pub async fn playlist_videos(&self, id: &str, cap: usize) -> Result<Capped<VideoCard>, AccountError> {
+        if !is_playlist_id(id) {
+            return Err(AccountError::Failed("Invalid playlist id".to_string()));
+        }
+        let mut items: Vec<VideoCard> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut body = json!({ "browseId": format!("VL{id}") });
+        for page in 0..MAX_PAGES {
+            let (answer, epoch) = self.account_page(&body, page).await?;
+            let read = playlist_page(&answer, page == 0, unix_now());
+            if self.ended(&answer, read.as_ref().map_or(0, |(found, _)| found.len()), page, epoch) {
+                return Err(AccountError::Expired);
+            }
+            let (found, next) = read?;
+            for card in found {
+                if items.len() == cap {
+                    return Ok(Capped { items, cut: true });
+                }
+                if seen.insert(card.id.clone()) {
+                    items.push(card);
+                }
+            }
+            match next {
+                Some(token) if items.len() < cap => body = json!({ "continuation": token }),
+                Some(_) => return Ok(Capped { items, cut: true }),
+                None => break,
+            }
+        }
+        Ok(Capped { items, cut: false })
+    }
+
+    /// The most recent `cap` videos of the watch history, newest first, each
+    /// once, with the day it was watched on where the page says.
+    pub async fn history(&self, cap: usize) -> Result<Capped<Watched>, AccountError> {
+        let mut items: Vec<Watched> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut body = json!({ "browseId": "FEhistory" });
+        let now = unix_now();
+        for page in 0..MAX_PAGES {
+            let (answer, epoch) = self.account_page(&body, page).await?;
+            let found = history_page(&answer, now);
+            if self.ended(&answer, found.as_ref().map_or(0, Vec::len), page, epoch) {
+                return Err(AccountError::Expired);
+            }
+            let found = found?;
+            for watched in found {
+                if items.len() == cap {
+                    return Ok(Capped { items, cut: true });
+                }
+                if seen.insert(watched.card.id.clone()) {
+                    items.push(watched);
+                }
+            }
+            match continuation(&answer) {
+                Some(token) if items.len() < cap => body = json!({ "continuation": token }),
+                Some(_) => return Ok(Capped { items, cut: true }),
+                None => break,
+            }
+        }
+        Ok(Capped { items, cut: false })
+    }
+
+    /// One page of an account list: the first, or the one a token names after
+    /// a pause. Signing it is left to `client.rs`; a session that is not
+    /// signed in has nothing to sign with.
+    async fn account_page(&self, body: &Value, page: usize) -> Result<(Value, u64), AccountError> {
+        if self.session_state() == SessionState::Expired {
+            return Err(AccountError::Expired);
+        }
+        if page > 0 {
+            tokio::time::sleep(PAGE_PAUSE).await;
+        }
+        match self.signed_call("browse", body.clone()).await {
+            Ok(answer) => Ok(answer),
+            Err(why) if crate::client::http_status(&why) == Some(429) => Err(AccountError::TooMany),
+            Err(_) if self.session_state() == SessionState::Expired => Err(AccountError::Expired),
+            Err(why) => Err(AccountError::Failed(why)),
+        }
+    }
+
+    /// Whether the page just read is the one YouTube shows someone signed out.
+    /// Only a first page can be: a token is handed out to a session that was
+    /// signed in.
+    fn ended(&self, answer: &Value, items: usize, page: usize, epoch: u64) -> bool {
+        page == 0 && self.session_ended(answer, items, epoch)
+    }
+}
+
+/// The channels of one page of the full list. Avatars come protocol-relative
+/// (`//yt3…`) and are given a scheme.
+fn account_channels(answer: &Value) -> Result<Vec<AccountChannel>, AccountError> {
+    let mut channels = Vec::new();
+    let mut unreadable = false;
+    walk(answer, &mut |object| {
+        let Some(renderer) = object.get("channelRenderer") else { return };
+        let id = renderer["channelId"].as_str().filter(|id| is_channel_id(id));
+        let name = text(&renderer["title"]).filter(|name| !name.is_empty());
+        match (id, name) {
+            (Some(id), Some(name)) => channels.push(AccountChannel {
+                id: id.to_string(),
+                name,
+                avatar: image(&renderer["thumbnail"]["thumbnails"]),
+            }),
+            _ => unreadable = true,
+        }
+    });
+    if channels.is_empty() && (unreadable || holds_entries(answer)) {
+        return Err(AccountError::Failed(CHANGED.to_string()));
+    }
+    Ok(channels)
+}
+
+/// The channels of the side menu's Subscriptions section, the expanded part
+/// ("Show more") included. The menu's other entries are pages, not channels.
+fn guide_channels(answer: &Value) -> Vec<AccountChannel> {
+    let mut channels = Vec::new();
+    let Some(section) = find(answer, "guideSubscriptionsSectionRenderer") else { return channels };
+    walk(section, &mut |object| {
+        let Some(entry) = object.get("guideEntryRenderer") else { return };
+        let id = entry["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str().filter(|id| is_channel_id(id));
+        let name = text(&entry["formattedTitle"]).or_else(|| entry["accessibility"]["accessibilityData"]["label"]
+            .as_str()
+            .map(str::to_string));
+        if let (Some(id), Some(name)) = (id, name.filter(|name| !name.is_empty())) {
+            channels.push(AccountChannel {
+                id: id.to_string(),
+                name,
+                avatar: image(&entry["thumbnail"]["thumbnails"]),
+            });
+        }
+    });
+    channels
+}
+
+/// The last (largest) image of a list, with a scheme.
+fn image(images: &Value) -> String {
+    let url = crate::parse::largest_image(images);
+    if url.starts_with("//") { format!("https:{url}") } else { url }
+}
+
+/// The words a playlist of the account's own shows where another person's
+/// playlist shows its owner.
+const VISIBILITY: [&str; 3] = ["Private", "Public", "Unlisted"];
+
+/// The playlists of one page of the list of playlists that the account made.
+///
+/// A playlist is a `lockupViewModel` of the playlist type. Its first line
+/// below the title says, for one of the account's own, how visible it is
+/// ("Private", "Public", "Unlisted"), and for one only saved, whose it is. One
+/// that says neither cannot be told apart, and is kept.
+fn own_playlists(answer: &Value) -> Result<Vec<AccountPlaylist>, AccountError> {
+    let mut playlists = Vec::new();
+    let mut understood = false;
+    let mut unreadable = false;
+    walk(answer, &mut |object| {
+        if let Some(lockup) = object.get("lockupViewModel") {
+            if lockup["contentType"] != "LOCKUP_CONTENT_TYPE_PLAYLIST" {
+                understood = true;
+                return;
+            }
+            let metadata = &lockup["metadata"]["lockupMetadataViewModel"];
+            let id = lockup["contentId"].as_str().filter(|id| is_playlist_id(id));
+            let title = metadata["title"]["content"].as_str().filter(|title| !title.is_empty());
+            let (Some(id), Some(title)) = (id, title) else {
+                unreadable = true;
+                return;
+            };
+            understood = true;
+            let first = metadata["metadata"]["contentMetadataViewModel"]["metadataRows"][0]["metadataParts"][0]["text"]
+                ["content"]
+                .as_str();
+            let saved = first.is_some_and(|line| !VISIBILITY.iter().any(|word| line.starts_with(word)));
+            if !saved && id != "WL" && id != "LL" {
+                playlists.push(AccountPlaylist { id: id.to_string(), title: title.to_string() });
+            }
+        } else if let Some(grid) = object.get("gridPlaylistRenderer") {
+            // The older layout names the owner of a playlist only when it is
+            // someone else.
+            let id = grid["playlistId"].as_str().filter(|id| is_playlist_id(id));
+            let title = text(&grid["title"]).filter(|title| !title.is_empty());
+            let (Some(id), Some(title)) = (id, title) else {
+                unreadable = true;
+                return;
+            };
+            understood = true;
+            let owner = grid["shortBylineText"]["runs"][0]["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str();
+            if owner.is_none() && id != "WL" && id != "LL" {
+                playlists.push(AccountPlaylist { id: id.to_string(), title });
+            }
+        }
+    });
+    if !understood && (unreadable || holds_entries(answer)) {
+        return Err(AccountError::Failed(CHANGED.to_string()));
+    }
+    Ok(playlists)
+}
+
+/// The videos of one page of a playlist and the token for the next. On the
+/// first page the token is the one that ends the section of videos: the page
+/// can hold another after it, and following that one returns nothing.
+fn playlist_page(answer: &Value, first: bool, now: i64) -> Result<(Vec<VideoCard>, Option<String>), AccountError> {
+    let found = cards(answer, now).map_err(AccountError::Failed)?;
+    let available = found.into_iter().filter(|card| !is_unavailable(card)).collect();
+    let next = if first { find(answer, "itemSectionRenderer").and_then(continuation) } else { continuation(answer) };
+    Ok((available, next))
+}
+
+/// What a playlist shows in place of a video that was deleted or made
+/// private: an entry with only this as its title.
+fn is_unavailable(card: &VideoCard) -> bool {
+    matches!(card.title.as_str(), "[Deleted video]" | "[Private video]")
+}
+
+/// The videos of one page of the watch history, each with the day its
+/// section is headed with. A page groups its videos in one section per day.
+fn history_page(answer: &Value, now: i64) -> Result<Vec<Watched>, AccountError> {
+    let today = now.div_euclid(86_400);
+    let mut found = Vec::new();
+    let mut changed = false;
+    walk(answer, &mut |object| {
+        let Some(section) = object.get("itemSectionRenderer") else { return };
+        let heading = find(&section["header"], "title").and_then(|title| text(title).or_else(|| {
+            title["content"].as_str().map(str::to_string)
+        }));
+        let day = heading.as_deref().and_then(|heading| day_of_heading(heading, today));
+        match videos(&section["contents"], now) {
+            Ok(items) => {
+                found.extend(items.into_iter().map(|item| Watched { card: item.card, day: day.map(|day| day * 86_400) }))
+            }
+            Err(_) => changed = true,
+        }
+    });
+    if found.is_empty() && changed {
+        return Err(AccountError::Failed(CHANGED.to_string()));
+    }
+    Ok(found)
+}
+
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const WEEKDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+/// The day a heading of the history names, in days since 1970-01-01, given
+/// `today` in the same count: "Today", "Yesterday", a weekday of the past
+/// week, "Nov 3" of the past year, or "Nov 3, 2024". `None` for anything
+/// else.
+pub fn day_of_heading(heading: &str, today: i64) -> Option<i64> {
+    let heading = heading.trim();
+    match heading {
+        "Today" => return Some(today),
+        "Yesterday" => return Some(today - 1),
+        _ => {}
+    }
+    if let Some(weekday) = WEEKDAYS.iter().position(|name| *name == heading) {
+        // 1970-01-01 was a Thursday. A weekday names one of the five days
+        // before yesterday.
+        return (2..=6).map(|back| today - back).find(|day| (day + 4).rem_euclid(7) == weekday as i64);
+    }
+    let (date, year) = match heading.split_once(',') {
+        Some((date, year)) => (date, Some(year.trim().parse::<i64>().ok()?)),
+        None => (heading, None),
+    };
+    let (month, day) = date.trim().split_once(' ')?;
+    let month = MONTHS.iter().position(|name| *name == month)? as i64 + 1;
+    let day: i64 = day.trim().parse().ok()?;
+    match year {
+        Some(year) => Some(unix_date(year, month, day)? / 86_400),
+        None => {
+            // A date without a year is of the past twelve months.
+            let this_year = civil_year(today);
+            let this = unix_date(this_year, month, day).map(|date| date / 86_400);
+            match this {
+                Some(this) if this <= today => Some(this),
+                _ => Some(unix_date(this_year - 1, month, day)? / 86_400),
+            }
+        }
+    }
+}
+
+/// The year, in UTC, of a day counted from 1970-01-01.
+fn civil_year(day: i64) -> i64 {
+    // Close enough to start from, then corrected by the exact start of year.
+    let mut year = 1970 + day.div_euclid(365);
+    while unix_date(year, 1, 1).is_some_and(|start| start / 86_400 > day) {
+        year -= 1;
+    }
+    while unix_date(year + 1, 1, 1).is_some_and(|start| start / 86_400 <= day) {
+        year += 1;
+    }
+    year
+}
 
 /// What `examples/probe.rs` needs for its one sitting with a real account:
 /// signed answers as YouTube sent them, and the few decisions the probe makes
@@ -500,5 +936,296 @@ pub mod probe {
             assert_eq!(utc(1_798_761_600), "2027-01-01 00:00 UTC");
             assert_eq!(utc(1_835_395_200), "2028-02-29 00:00 UTC");
         }
+    }
+}
+
+// Every page here is written by hand with made-up ids and names, in the shape
+// of the account's pages: the lists sit where the anonymous pages keep theirs,
+// in an `itemSectionRenderer` or a `richGridRenderer`, and a next page arrives
+// in an `appendContinuationItemsAction`.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHANNEL: &str = "UCaaaaaaaaaaaaaaaaaaaaaa";
+    const OTHER_CHANNEL: &str = "UCbbbbbbbbbbbbbbbbbbbbbb";
+    const THIRD_CHANNEL: &str = "UCcccccccccccccccccccccc";
+    /// 2026-11-30 12:00 UTC, a Monday.
+    const NOW: i64 = 1_796_040_000;
+    const TODAY: i64 = NOW / 86_400;
+    const MORE: &str = r#"{"continuationItemRenderer":{"continuationEndpoint":
+        {"continuationCommand":{"token":"made-up-token"}}}}"#;
+
+    fn json(text: &str) -> Value {
+        serde_json::from_str(text).expect("the test's own JSON")
+    }
+
+    /// A first page: one section holding `entries`.
+    fn first_page(entries: &str) -> Value {
+        json(&format!(
+            r#"{{"contents":{{"twoColumnBrowseResultsRenderer":{{"tabs":[{{"tabRenderer":{{"content":
+                {{"sectionListRenderer":{{"contents":[{{"itemSectionRenderer":{{"contents":[{entries}]}}}}]}}}}
+            }}}}]}}}}}}"#
+        ))
+    }
+
+    /// A next page, holding `items`.
+    fn next_page(items: &str) -> Value {
+        json(&format!(
+            r#"{{"onResponseReceivedActions":[{{"appendContinuationItemsAction":{{"continuationItems":[{items}]}}}}]}}"#
+        ))
+    }
+
+    fn channel(id: &str, name: &str) -> String {
+        format!(
+            r#"{{"channelRenderer":{{"channelId":"{id}","title":{{"simpleText":"{name}"}},
+                "thumbnail":{{"thumbnails":[{{"url":"//yt3.example/small"}},{{"url":"//yt3.example/{id}"}}]}}}}}}"#
+        )
+    }
+
+    fn video(id: &str, title: &str) -> String {
+        format!(
+            r#"{{"lockupViewModel":{{"contentId":"{id}","contentType":"LOCKUP_CONTENT_TYPE_VIDEO",
+                "metadata":{{"lockupMetadataViewModel":{{"title":{{"content":"{title}"}},
+                    "metadata":{{"contentMetadataViewModel":{{"metadataRows":[
+                        {{"metadataParts":[{{"text":{{"content":"A channel"}}}}]}},
+                        {{"metadataParts":[{{"text":{{"content":"1K views"}}}},{{"text":{{"content":"2 days ago"}}}}]}}
+                    ]}}}}}}}}}}}}"#
+        )
+    }
+
+    fn playlist(id: &str, title: &str, line: &str) -> String {
+        format!(
+            r#"{{"lockupViewModel":{{"contentId":"{id}","contentType":"LOCKUP_CONTENT_TYPE_PLAYLIST",
+                "metadata":{{"lockupMetadataViewModel":{{"title":{{"content":"{title}"}},
+                    "metadata":{{"contentMetadataViewModel":{{"metadataRows":[
+                        {{"metadataParts":[{{"text":{{"content":"{line}"}}}}]}},
+                        {{"metadataParts":[{{"text":{{"content":"View full playlist"}}}}]}}
+                    ]}}}}}}}}}}}}"#
+        )
+    }
+
+    /// A day of the history: a section with a heading and its videos.
+    fn day(heading: &str, entries: &str) -> String {
+        format!(
+            r#"{{"itemSectionRenderer":{{"header":{{"itemSectionHeaderRenderer":{{"title":{{"simpleText":"{heading}"}}}}}},
+                "contents":[{entries}]}}}}"#
+        )
+    }
+
+    fn ids(cards: &[VideoCard]) -> Vec<&str> {
+        cards.iter().map(|card| card.id.as_str()).collect()
+    }
+
+    #[test]
+    fn reads_the_channels_of_the_full_list_and_of_its_next_page() {
+        let first = first_page(&format!("{},{},{MORE}", channel(CHANNEL, "A channel"), channel(OTHER_CHANNEL, "B")));
+        let found = account_channels(&first).expect("channels");
+        assert_eq!(
+            found,
+            vec![
+                AccountChannel {
+                    id: CHANNEL.to_string(),
+                    name: "A channel".to_string(),
+                    avatar: format!("https://yt3.example/{CHANNEL}"),
+                },
+                AccountChannel {
+                    id: OTHER_CHANNEL.to_string(),
+                    name: "B".to_string(),
+                    avatar: format!("https://yt3.example/{OTHER_CHANNEL}"),
+                },
+            ]
+        );
+        assert_eq!(continuation(&first).as_deref(), Some("made-up-token"));
+
+        let next = next_page(&channel(THIRD_CHANNEL, "C"));
+        let found = account_channels(&next).expect("channels");
+        assert_eq!(found.iter().map(|channel| channel.id.as_str()).collect::<Vec<_>>(), [THIRD_CHANNEL]);
+        assert_eq!(continuation(&next), None);
+    }
+
+    #[test]
+    fn reads_the_channels_of_the_side_menu_and_nothing_else_of_it() {
+        let guide = json(&format!(
+            r#"{{"items":[
+                {{"guideSectionRenderer":{{"items":[
+                    {{"guideEntryRenderer":{{"navigationEndpoint":{{"browseEndpoint":{{"browseId":"FEhistory"}}}},
+                        "formattedTitle":{{"simpleText":"History"}}}}}}
+                ]}}}},
+                {{"guideSubscriptionsSectionRenderer":{{"items":[
+                    {{"guideEntryRenderer":{{"navigationEndpoint":{{"browseEndpoint":{{"browseId":"{CHANNEL}"}}}},
+                        "formattedTitle":{{"simpleText":"A channel"}},
+                        "thumbnail":{{"thumbnails":[{{"url":"https://yt3.example/a"}}]}}}}}},
+                    {{"guideCollapsibleEntryRenderer":{{"expandableItems":[
+                        {{"guideEntryRenderer":{{"navigationEndpoint":{{"browseEndpoint":{{"browseId":"{OTHER_CHANNEL}"}}}},
+                            "formattedTitle":{{"simpleText":"B"}}}}}},
+                        {{"guideEntryRenderer":{{"navigationEndpoint":{{"browseEndpoint":{{"browseId":"FEchannels"}}}},
+                            "formattedTitle":{{"simpleText":"All subscriptions"}}}}}}
+                    ]}}}}
+                ]}}}}
+            ]}}"#
+        ));
+        let found = guide_channels(&guide);
+        assert_eq!(found.iter().map(|channel| channel.id.as_str()).collect::<Vec<_>>(), [CHANNEL, OTHER_CHANNEL]);
+        assert_eq!(found[0].avatar, "https://yt3.example/a");
+        assert_eq!(found[1].avatar, "");
+        assert!(guide_channels(&json(r#"{"items":[]}"#)).is_empty());
+    }
+
+    /// A list that holds entries none of which could be read is not an empty
+    /// list.
+    #[test]
+    fn a_page_of_entries_that_cannot_be_read_is_a_changed_page() {
+        let changed = AccountError::Failed(CHANGED.to_string());
+        let broken_channel = first_page(r#"{"channelRenderer":{"title":{"simpleText":"No id"}}}"#);
+        assert_eq!(account_channels(&broken_channel), Err(changed.clone()));
+        let unknown = first_page(r#"{"somethingNewRenderer":{"channelId":"UCaaaaaaaaaaaaaaaaaaaaaa"}}"#);
+        assert_eq!(account_channels(&unknown), Err(changed.clone()));
+
+        let broken_playlist = first_page(r#"{"lockupViewModel":{"contentType":"LOCKUP_CONTENT_TYPE_PLAYLIST"}}"#);
+        assert_eq!(own_playlists(&broken_playlist), Err(changed.clone()));
+        assert_eq!(own_playlists(&first_page(r#"{"somethingNewRenderer":{}}"#)), Err(changed.clone()));
+
+        let broken_video = first_page(r#"{"lockupViewModel":{"contentType":"LOCKUP_CONTENT_TYPE_VIDEO"}}"#);
+        assert_eq!(playlist_page(&broken_video, true, NOW).map(|_| ()), Err(changed.clone()));
+
+        let broken_day = json(&format!(r#"{{"contents":[{}]}}"#, day("Today", r#"{"videoRenderer":{"title":{}}}"#)));
+        assert_eq!(history_page(&broken_day, NOW).map(|_| ()), Err(changed));
+
+        // An empty list is empty, and YouTube's own note says so.
+        let empty = first_page(r#"{"messageRenderer":{"text":{"simpleText":"No subscriptions"}}}"#);
+        assert_eq!(account_channels(&empty), Ok(Vec::new()));
+        assert_eq!(own_playlists(&empty), Ok(Vec::new()));
+        assert!(history_page(&empty, NOW).expect("a page").is_empty());
+    }
+
+    /// The page YouTube shows someone signed out ends the session; a page that
+    /// lists something, or a next page, does not.
+    #[test]
+    fn a_signed_out_page_is_reported_as_an_expired_session() {
+        let youtube = YouTube::new();
+        let signed_out = first_page(
+            r#"{"backgroundPromoRenderer":{"title":{"simpleText":"Keep track of what you watch"},
+                "button":{"buttonRenderer":{"navigationEndpoint":{"signInEndpoint":{}}}}}}"#,
+        );
+        assert_eq!(account_channels(&signed_out), Ok(Vec::new()));
+        assert!(youtube.ended(&signed_out, 0, 0, 0));
+        assert!(!youtube.ended(&signed_out, 0, 1, 0));
+        assert!(!youtube.ended(&signed_out, 3, 0, 0));
+        assert!(!youtube.ended(&first_page(&channel(CHANNEL, "A channel")), 0, 0, 0));
+        assert_eq!(AccountError::Expired.message(), "your YouTube sign-in has expired");
+    }
+
+    #[test]
+    fn keeps_the_accounts_own_playlists_and_leaves_out_saved_ones_watch_later_and_liked() {
+        let page = json(&format!(
+            r#"{{"contents":{{"richGridRenderer":{{"contents":[
+                {{"richItemRenderer":{{"content":{}}}}},
+                {{"richItemRenderer":{{"content":{}}}}},
+                {{"richItemRenderer":{{"content":{}}}}},
+                {{"richItemRenderer":{{"content":{}}}}},
+                {{"richItemRenderer":{{"content":{}}}}},
+                {MORE}
+            ]}}}}}}"#,
+            playlist("WL", "Watch later", "Private"),
+            playlist("LL", "Liked videos", "Private"),
+            playlist("PLaaaaaaaaaaaaaaaa", "A playlist", "Private · Playlist"),
+            playlist("PLbbbbbbbbbbbbbbbb", "Another one", "Another channel · Playlist"),
+            playlist("PLcccccccccccccccc", "Shared one", "Unlisted"),
+        ));
+        let found = own_playlists(&page).expect("playlists");
+        let expected = [("PLaaaaaaaaaaaaaaaa", "A playlist"), ("PLcccccccccccccccc", "Shared one")];
+        assert_eq!(
+            found,
+            expected.map(|(id, title)| AccountPlaylist { id: id.to_string(), title: title.to_string() })
+        );
+        assert_eq!(continuation(&page).as_deref(), Some("made-up-token"));
+
+        let next = next_page(&format!(
+            "{{\"richItemRenderer\":{{\"content\":{}}}}}",
+            playlist("PLdddddddddddddddd", "D", "Public")
+        ));
+        assert_eq!(own_playlists(&next).expect("playlists")[0].id, "PLdddddddddddddddd");
+    }
+
+    #[test]
+    fn reads_a_playlist_in_order_without_unavailable_videos_and_its_next_page() {
+        let first = first_page(&format!(
+            "{},{},{},{MORE}",
+            video("aaaaaaaaaaa", "First"),
+            video("bbbbbbbbbbb", "[Private video]"),
+            video("ccccccccccc", "Third"),
+        ));
+        let (found, next) = playlist_page(&first, true, NOW).expect("a page");
+        assert_eq!(ids(&found), ["aaaaaaaaaaa", "ccccccccccc"]);
+        assert_eq!(found[0].title, "First");
+        assert_eq!(next.as_deref(), Some("made-up-token"));
+
+        let more = next_page(&format!("{},{}", video("ddddddddddd", "[Deleted video]"), video("eeeeeeeeeee", "Fifth")));
+        let (found, next) = playlist_page(&more, false, NOW).expect("a page");
+        assert_eq!(ids(&found), ["eeeeeeeeeee"]);
+        assert_eq!(next, None);
+
+        // Only unavailable videos: an empty page, not a changed one.
+        let gone = first_page(&video("bbbbbbbbbbb", "[Private video]"));
+        assert!(playlist_page(&gone, true, NOW).expect("a page").0.is_empty());
+    }
+
+    #[test]
+    fn reads_the_history_with_the_day_of_each_section() {
+        let first = json(&format!(
+            r#"{{"contents":{{"twoColumnBrowseResultsRenderer":{{"tabs":[{{"tabRenderer":{{"content":
+                {{"sectionListRenderer":{{"contents":[{},{},{MORE}]}}}}}}}}]}}}}}}"#,
+            day("Today", &format!("{},{}", video("aaaaaaaaaaa", "A"), video("bbbbbbbbbbb", "B"))),
+            day("Yesterday", &video("ccccccccccc", "C")),
+        ));
+        let found = history_page(&first, NOW).expect("a page");
+        let days: Vec<(&str, Option<i64>)> = found.iter().map(|w| (w.card.id.as_str(), w.day)).collect();
+        assert_eq!(
+            days,
+            [
+                ("aaaaaaaaaaa", Some(TODAY * 86_400)),
+                ("bbbbbbbbbbb", Some(TODAY * 86_400)),
+                ("ccccccccccc", Some((TODAY - 1) * 86_400)),
+            ]
+        );
+        assert_eq!(continuation(&first).as_deref(), Some("made-up-token"));
+
+        let next = next_page(&format!(
+            "{},{}",
+            day("Nov 3", &video("ddddddddddd", "D")),
+            day("Something new", &video("eeeeeeeeeee", "E"))
+        ));
+        let found = history_page(&next, NOW).expect("a page");
+        assert_eq!(found[0].day, unix_date(2026, 11, 3));
+        // A heading that cannot be read leaves the day unknown.
+        assert_eq!(found[1].card.id, "eeeeeeeeeee");
+        assert_eq!(found[1].day, None);
+    }
+
+    #[test]
+    fn turns_each_heading_of_the_history_into_its_day() {
+        let date = |year, month, day| unix_date(year, month, day).map(|unix| unix / 86_400);
+        // TODAY is Monday 2026-11-30.
+        assert_eq!(day_of_heading("Today", TODAY), date(2026, 11, 30));
+        assert_eq!(day_of_heading("Yesterday", TODAY), date(2026, 11, 29));
+        assert_eq!(day_of_heading("Saturday", TODAY), date(2026, 11, 28));
+        assert_eq!(day_of_heading("Wednesday", TODAY), date(2026, 11, 25));
+        assert_eq!(day_of_heading("Tuesday", TODAY), date(2026, 11, 24));
+        // Today is a Monday, which the history calls "Today".
+        assert_eq!(day_of_heading("Monday", TODAY), None);
+        assert_eq!(day_of_heading("Nov 3", TODAY), date(2026, 11, 3));
+        assert_eq!(day_of_heading("Nov 30", TODAY), date(2026, 11, 30));
+        // Later in the year than today: last year's.
+        assert_eq!(day_of_heading("Dec 24", TODAY), date(2025, 12, 24));
+        assert_eq!(day_of_heading("Oct 8, 2024", TODAY), date(2024, 10, 8));
+        assert_eq!(day_of_heading("Feb 29, 2024", TODAY), date(2024, 2, 29));
+        for heading in ["", "Feb 30", "Smarch 3", "Nov", "Nov 3, twenty", "This week"] {
+            assert_eq!(day_of_heading(heading, TODAY), None, "{heading}");
+        }
+        // Early in a year.
+        let new_year = date(2027, 1, 2).expect("a date");
+        assert_eq!(day_of_heading("Dec 31", new_year), date(2026, 12, 31));
+        assert_eq!(day_of_heading("Jan 1", new_year), date(2027, 1, 1));
     }
 }

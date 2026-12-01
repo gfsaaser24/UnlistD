@@ -5,6 +5,7 @@
 //! content area, and a persistent player bar at the bottom once something is
 //! playing.
 
+use crate::account_import;
 use crate::db::{self, DownloadState, HistoryEntry, StatsOverview, Subscription};
 use crate::downloads;
 use crate::signin;
@@ -145,6 +146,10 @@ enum Msg {
     Library(LibraryJob, Option<Result<String, String>>),
     /// What `YouTube::sign_in` answered for the cookies of the sign-in view.
     SignedIn(Result<(), String>),
+    /// The import from the YouTube account started this step.
+    AccountImportStep(account_import::Step),
+    /// The import from the YouTube account ended.
+    AccountImported(account_import::Report),
     /// The sign-in view's profile folder was deleted, or why it was not.
     SignInProfileRemoved(Result<(), String>),
     /// What the worker of the download with this row id reports.
@@ -1150,6 +1155,15 @@ pub struct App {
     /// The view's profile folder is being deleted. No view opens until it is
     /// gone, so a new view never shares it with the one before.
     sign_in_profile_removing: bool,
+    /// The step the import from the YouTube account is on; `None` when no
+    /// import runs. Only one runs at a time.
+    account_import: Option<account_import::Step>,
+    /// When the last import from the account ran, in unix milliseconds, and
+    /// what it said.
+    account_import_last: Option<(i64, String)>,
+    /// Frames drawn since launch, up to 2: the launch import waits for the
+    /// first one, so it never delays the window.
+    frames_drawn: u8,
 }
 
 /// The sign-in page while it is open: its view, and how far the sign-in got.
@@ -1438,6 +1452,9 @@ impl App {
             sign_in: None,
             sign_in_rect: None,
             sign_in_profile_removing: false,
+            account_import: None,
+            account_import_last: None,
+            frames_drawn: 0,
         };
         app.load_session();
 
@@ -4093,9 +4110,38 @@ impl App {
             Msg::SignedIn(result) => {
                 self.account = self.youtube.session_state();
                 let stop = if result.is_ok() { "signed in" } else { "YouTube did not take the sign-in" };
+                let signed_in = result.is_ok();
                 self.account_note = Some(result.map(|()| "Signed in to YouTube.".to_string()));
                 self.close_sign_in(stop);
                 self.leave_sign_in_page();
+                if signed_in {
+                    self.start_account_import();
+                }
+            }
+            Msg::AccountImportStep(step) => self.account_import = Some(step),
+            Msg::AccountImported(report) => {
+                self.account_import = None;
+                // An expired sign-in moved the session to Expired; the card says so.
+                self.account = self.youtube.session_state();
+                let line = account_import::summary(&report);
+                let now = db::now_ms();
+                let _ = self.with_db(|conn| {
+                    if report.succeeded() {
+                        let _ = db::set_setting(conn, account_import::LAST_SUCCESS_KEY, &now.to_string());
+                    }
+                    db::set_setting(conn, account_import::LAST_RESULT_KEY, &format!("{now}\t{line}"))
+                });
+                self.account_import_last = Some((now, line.clone()));
+                self.toast(line);
+                self.refresh_subs();
+                self.read_feed();
+                self.refresh_feed(FeedRefresh::Missing);
+                self.backfill_avatars();
+                self.history = Load::Idle;
+                self.saved = Load::Idle;
+                self.playlists = Load::Idle;
+                self.playlist_items = Load::Idle;
+                self.ensure_loaded();
             }
             Msg::SignInProfileRemoved(result) => {
                 self.sign_in_profile_removing = false;
@@ -9912,6 +9958,47 @@ impl App {
             self.account_note = Some(Err(why));
         }
         self.account = self.youtube.load_session(folder);
+        self.account_import_last = self
+            .with_db(|conn| db::get_setting(conn, account_import::LAST_RESULT_KEY))
+            .flatten()
+            .and_then(|stored| {
+                let (at, line) = stored.split_once('\t')?;
+                Some((at.parse().ok()?, line.to_string()))
+            });
+    }
+
+    /// Reads the YouTube account into the library in the background, unless
+    /// an import runs already or nobody is signed in.
+    fn start_account_import(&mut self) {
+        if self.account_import.is_some() || self.youtube.session_state() != SessionState::SignedIn {
+            return;
+        }
+        self.account_import = Some(account_import::Step::Subscriptions);
+        let youtube = self.youtube.clone();
+        let conn = Arc::clone(&self.db);
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        self.spawn(async move {
+            let on_step = |step| {
+                let _ = tx.send(Msg::AccountImportStep(step));
+                ctx.request_repaint();
+            };
+            Msg::AccountImported(account_import::run(youtube, &conn, on_step).await)
+        });
+    }
+
+    /// Once the first frame is drawn: imports when signed in and the last
+    /// import that finished was twelve hours ago or more.
+    /// `RUSTTUBE_ACCOUNT_IMPORT` imports at every launch, for testing.
+    fn import_on_launch(&mut self) {
+        let last = self
+            .with_db(|conn| db::get_setting(conn, account_import::LAST_SUCCESS_KEY))
+            .flatten()
+            .and_then(|at| at.parse().ok());
+        let signed_in = self.youtube.session_state() == SessionState::SignedIn;
+        let forced = signed_in && std::env::var_os("RUSTTUBE_ACCOUNT_IMPORT").is_some();
+        if forced || account_import::due(signed_in, last, db::now_ms()) {
+            self.start_account_import();
+        }
     }
 
     fn account_card(&mut self, ui: &mut Ui) {
@@ -9923,16 +10010,35 @@ impl App {
             ui.label(RichText::new(*line).size(11.8).color(t::dim_2()));
             ui.add_space(2.0);
         }
+        if self.account == SessionState::SignedIn || self.account_import_last.is_some() {
+            let status = match (self.account_import, &self.account_import_last) {
+                (Some(step), _) => Some(format!("Importing from YouTube: {}…", step.label())),
+                (None, Some((at, line))) => Some(format!("Last import {}: {line}", t::format_relative(*at))),
+                (None, None) => None,
+            };
+            if let Some(status) = status {
+                ui.add_space(4.0);
+                ui.label(RichText::new(status).size(11.8).color(t::text()));
+            }
+        }
         ui.add_space(8.0);
-        let (mut open, mut sign_out) = (false, false);
+        let (mut open, mut sign_out, mut import) = (false, false, false);
         ui.horizontal_wrapped(|ui| {
             if let Some(label) = card.sign_in {
                 ui.add_enabled_ui(!self.sign_in_profile_removing, |ui| open = t::accent_button(ui, label).clicked());
+            }
+            if self.account == SessionState::SignedIn {
+                ui.add_enabled_ui(self.account_import.is_none(), |ui| {
+                    import = t::accent_button(ui, "Import from YouTube now").clicked();
+                });
             }
             if card.sign_out {
                 sign_out = t::quiet_button(ui, "Sign out").clicked();
             }
         });
+        if import {
+            self.start_account_import();
+        }
         if let Some(note) = &self.account_note {
             let (line, color) = match note {
                 Ok(line) => (line, t::text()),
@@ -10171,6 +10277,10 @@ impl eframe::App for App {
         if self.capture_if_requested(ctx) {
             return;
         }
+        if self.frames_drawn == 1 {
+            self.frames_drawn = 2;
+            self.import_on_launch();
+        }
         self.account_watch();
         self.log_first_frame();
         self.auto_sync_tick();
@@ -10336,6 +10446,11 @@ impl eframe::App for App {
         self.suggestions_layer(ctx);
         self.toast_layer(ctx);
         self.drive_sign_in(ctx, window);
+        if self.frames_drawn == 0 {
+            // The launch import starts at the next frame.
+            self.frames_drawn = 1;
+            ctx.request_repaint();
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

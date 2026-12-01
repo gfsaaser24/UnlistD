@@ -430,8 +430,36 @@ sign-in.
 The session is not part of cloud sync, the library export or the settings.
 **Sign out** on the same card deletes it from this computer. The session stays
 valid at Google until you remove it from the devices listed in your Google
-account. This build does not yet show anything from the account (home feed,
-history, likes, playlists), so for now signing in changes nothing else.
+account.
+
+While you are signed in, RustTube imports the account into its own library:
+
+- **Subscriptions**: every channel the account follows, into Subscriptions. A
+  channel you follow already keeps its row; only a missing name or picture is
+  filled in.
+- **Watch later**: into Saved, in Watch later's order.
+- **Liked videos**: into a playlist named "Liked videos".
+- **Your playlists**: each into a playlist of the same name. Playlists of
+  other people that the account only saved are left out.
+- **Watch history**: into History, dated to the day YouTube lists each video
+  under (the import's time when that day cannot be read), with no position to
+  resume from.
+
+The import runs right after you sign in, at launch once twelve hours have
+passed since the last one that finished, and from **Import from YouTube now**
+on the Account card. Only one runs at a time, and it starts after the window
+has drawn. It reads up to 5,000 videos of each playlist (Watch later and
+Liked videos included) and the latest 2,000 entries of the history; the result
+line says when a cap cut a list short, and which step failed and why.
+
+The import only adds. Nothing in the library is changed or removed, and
+nothing you removed in RustTube comes back: an unsubscribed channel, a deleted
+playlist, a video taken out of Saved, a playlist or History stays removed. An
+imported playlist gets an id made from its YouTube id (`yt-<id>`), so a later
+import adds to it instead of making a copy. The import only reads the account;
+it never changes anything on YouTube, and what it reads is sent nowhere but
+into the library. Once there it is ordinary library data, so cloud sync and
+the library export carry it like everything else.
 
 ## Layout
 
