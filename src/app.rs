@@ -7252,6 +7252,7 @@ impl App {
 
             toggled = self.channel_picker(
                 ui,
+                "tab-picker",
                 "Channels in this tab",
                 "Subscribe to channels, or use Add to tab on a channel’s page.",
                 &mut editor.filter,
@@ -7324,10 +7325,12 @@ impl App {
 
     /// The channel list of an editor: a heading with how many are ticked, the
     /// filter field, and a row per channel. `none` is what an empty list says.
+    /// `id_salt` keeps each editor's scroll position its own.
     /// Returns the rows whose tick or name was clicked, as indices.
     fn channel_picker(
         &self,
         ui: &mut Ui,
+        id_salt: &str,
         heading: &str,
         none: &str,
         filter: &mut String,
@@ -7359,7 +7362,7 @@ impl App {
         }
         let spacing = ui.spacing().item_spacing.y;
         egui::ScrollArea::vertical()
-            .id_salt("tab-picker")
+            .id_salt(id_salt)
             .max_height(320.0)
             .auto_shrink([false, true])
             .show_rows(ui, TAB_PICKER_ROW - spacing, shown.len(), |ui, range| {
@@ -7396,6 +7399,7 @@ impl App {
             card_field_visuals(ui);
             toggled = self.channel_picker(
                 ui,
+                "all-picker",
                 "Channels shown in All",
                 "Subscribe to channels to choose which ones show here.",
                 &mut editor.filter,
