@@ -1,12 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! A channel's page: who it is, and its uploads, newest first.
+//! A channel's page: who it is, its uploads, newest first, and its podcasts.
+//!
+//! A channel that has podcasts has a Podcasts tab, as checked anonymously on
+//! 2026-12-01 against channels with one podcast, with two, and with none. The
+//! tab lists the channel's podcasts as search lists them, each a playlist
+//! marked `LOCKUP_CONTENT_TYPE_PODCAST` with its cover and "N episodes", but
+//! without the channel on each entry. Asked for on a channel without the tab,
+//! YouTube answers with the channel's Home tab.
 
-use crate::parse::{CHANGED, cards, continuation, find, largest_image, parse_count, text, unix_now, walk};
-use crate::{ChannelCard, ChannelSummary, Page, VideoCard, YouTube, is_channel_id};
+use crate::parse::{CHANGED, cards, continuation, find, holds_entries, largest_image, parse_count, text, unix_now, walk};
+use crate::search::playlist_card;
+use crate::{ChannelCard, ChannelSummary, Page, PodcastCard, VideoCard, YouTube, is_channel_id};
 use serde_json::{Value, json};
 
 /// What selects the "Videos" tab of a channel, which lists its uploads.
 const UPLOADS: &str = "EgZ2aWRlb3PyBgQKAjoA";
+
+/// What selects the "Podcasts" tab of a channel.
+const PODCASTS: &str = "Eghwb2RjYXN0c_IGBQoDugEA";
 
 /// A channel and the first page of its uploads.
 #[derive(Clone, Debug)]
@@ -23,6 +34,17 @@ impl YouTube {
         }
         let page = self.call("browse", json!({ "browseId": id, "params": UPLOADS })).await?;
         parse_channel(&page, id, unix_now())
+    }
+
+    /// The podcasts on a channel's Podcasts tab, in the channel's order; none
+    /// for a channel without the tab. Only the tab's first page is read: no
+    /// channel checked had more podcasts than it holds.
+    pub async fn channel_podcasts(&self, id: &str) -> Result<Vec<PodcastCard>, String> {
+        if !is_channel_id(id) {
+            return Err("Invalid channel id".into());
+        }
+        let page = self.call("browse", json!({ "browseId": id, "params": PODCASTS })).await?;
+        parse_podcasts(&page, id)
     }
 
     /// The uploads after a page of them. `channel` is whose they are: a
@@ -47,6 +69,10 @@ fn parse_channel(page: &Value, id: &str, now: i64) -> Result<ChannelPage, String
     let (avatar, banner, subscribers) = header(page);
     let (mut videos, next) = uploads(page, now)?;
     sign(&mut videos, id, name, &avatar);
+    let mut has_podcasts = false;
+    walk(page, &mut |object| {
+        has_podcasts |= object.get("tabRenderer").is_some_and(|tab| tab["endpoint"]["browseEndpoint"]["params"] == PODCASTS);
+    });
     let channel = ChannelSummary {
         id: id.to_owned(),
         name: name.to_owned(),
@@ -55,8 +81,31 @@ fn parse_channel(page: &Value, id: &str, now: i64) -> Result<ChannelPage, String
         subscribers,
         description: about["description"].as_str().unwrap_or_default().to_owned(),
         videos,
+        has_podcasts,
     };
     Ok(ChannelPage { channel, next })
+}
+
+/// The podcasts of the Podcasts tab, each with the channel put on it, since
+/// a channel's own page leaves it off. Entries none of which can be read are
+/// a page YouTube changed, not a channel without podcasts.
+fn parse_podcasts(page: &Value, id: &str) -> Result<Vec<PodcastCard>, String> {
+    let Some(tab) = shown_tab(page, PODCASTS)? else { return Ok(Vec::new()) };
+    let name = find(page, "channelMetadataRenderer").and_then(|about| about["title"].as_str()).unwrap_or_default();
+    let mut podcasts = Vec::new();
+    let mut readable = false;
+    walk(&tab["content"], &mut |object| {
+        let Some(lockup) = object.get("lockupViewModel") else { return };
+        let Some(card) = playlist_card(lockup) else { return };
+        readable = true;
+        if lockup["contentType"] == "LOCKUP_CONTENT_TYPE_PODCAST" {
+            podcasts.push(PodcastCard { channel_id: id.to_owned(), channel_name: name.to_owned(), ..card.into() });
+        }
+    });
+    if !readable && holds_entries(&tab["content"]) {
+        return Err(CHANGED.into());
+    }
+    Ok(podcasts)
 }
 
 fn older_uploads(page: &Value, channel: &ChannelCard, now: i64) -> Result<Page<VideoCard>, String> {
@@ -96,20 +145,26 @@ fn header(page: &Value) -> (String, String, u64) {
 /// channel's Home tab instead. That one shows other channels' videos, so only
 /// the tab that was asked for is read.
 fn uploads(page: &Value, now: i64) -> Result<(Vec<VideoCard>, Option<String>), String> {
-    let mut uploads = None;
+    let Some(tab) = shown_tab(page, UPLOADS)? else { return Ok((Vec::new(), None)) };
+    Ok((cards(&tab["content"], now)?, continuation(&tab["content"])))
+}
+
+/// The tab the page shows, when it is the one `params` selects; `None` when
+/// YouTube shows another one because the channel has no such tab.
+fn shown_tab<'a>(page: &'a Value, params: &str) -> Result<Option<&'a Value>, String> {
+    let mut wanted = None;
     let mut any_shown = false;
     walk(page, &mut |object| {
         let shown = object.get("tabRenderer").filter(|tab| tab["selected"] == true);
         any_shown |= shown.is_some();
-        uploads = uploads.or(shown.filter(|tab| tab["endpoint"]["browseEndpoint"]["params"] == UPLOADS));
+        wanted = wanted.or(shown.filter(|tab| tab["endpoint"]["browseEndpoint"]["params"] == params));
     });
     // Some tab is always shown. A page without one is a page YouTube changed,
-    // not a channel without uploads.
+    // not a channel without the tab.
     if !any_shown {
         return Err(CHANGED.into());
     }
-    let Some(tab) = uploads else { return Ok((Vec::new(), None)) };
-    Ok((cards(&tab["content"], now)?, continuation(&tab["content"])))
+    Ok(wanted)
 }
 
 /// Puts the channel on its own uploads.
@@ -250,6 +305,54 @@ mod tests {
         assert_eq!(channel.banner, "https://yt3.googleusercontent.com/b=w1060");
         assert_eq!(channel.subscribers, 4_560_000);
         assert_eq!(channel.videos.len(), 30);
+    }
+
+    const ROGAN: &str = "UCzQUP1qoWDoEbmsQxvdjxgQ";
+
+    #[test]
+    fn the_podcasts_tab_lists_the_channels_podcasts_with_the_channel_on_each() {
+        let podcasts = parse_podcasts(&fixture("channel_podcasts.json"), ROGAN).expect("podcasts");
+        let ids: Vec<&str> = podcasts.iter().map(|podcast| podcast.id.as_str()).collect();
+        assert_eq!(ids, ["PLk1Sqn_f33KuWf3tW9BBe_4TP7x8l0m3T", "PLk1Sqn_f33KuU_aJDvMPPAy_SoxXTt_ub"]);
+        let first = &podcasts[0];
+        assert_eq!(first.title, "The Joe Rogan Experience");
+        assert_eq!(first.episode_count, 2607);
+        assert!(first.cover.starts_with("https://i.ytimg.com/pl_c/PLk1Sqn_f33KuWf3tW9BBe_4TP7x8l0m3T/studio_square"));
+        // The tab's entries do not name the channel; the page does.
+        assert!(podcasts.iter().all(|podcast| podcast.channel_id == ROGAN && podcast.channel_name == "PowerfulJRE"));
+    }
+
+    /// Asked for the Podcasts tab, YouTube shows this channel's Home tab.
+    #[test]
+    fn a_channel_without_a_podcasts_tab_has_no_podcasts() {
+        let podcasts = parse_podcasts(&fixture("channel_podcasts_none.json"), RICK).expect("an answer");
+        assert!(podcasts.is_empty());
+    }
+
+    #[test]
+    fn a_podcasts_tab_whose_entries_cannot_be_read_is_changed() {
+        let text = crate::fixture_text("channel_podcasts.json").replace("\"lockupViewModel\"", "\"lockupCardViewModel\"");
+        let page: Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(parse_podcasts(&page, ROGAN).err().as_deref(), Some(CHANGED));
+    }
+
+    #[test]
+    fn a_podcasts_page_without_tabs_is_an_error() {
+        assert_eq!(parse_podcasts(&json!({ "contents": {} }), ROGAN).err().as_deref(), Some(CHANGED));
+    }
+
+    #[test]
+    fn a_channel_page_says_whether_the_channel_has_a_podcasts_tab() {
+        let with = parse_channel(&fixture("channel_podcasts.json"), ROGAN, NOW).expect("a channel");
+        assert!(with.channel.has_podcasts);
+        let without = parse_channel(&fixture("channel_podcasts_none.json"), RICK, NOW).expect("a channel");
+        assert!(!without.channel.has_podcasts);
+    }
+
+    #[tokio::test]
+    async fn refuses_a_malformed_podcasts_channel_id() {
+        let youtube = YouTube::new();
+        assert_eq!(youtube.channel_podcasts("UC/../x").await.err().as_deref(), Some("Invalid channel id"));
     }
 
     #[tokio::test]

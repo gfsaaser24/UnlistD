@@ -34,7 +34,7 @@
 
 use rusttube_youtube::{ChannelCard, VideoCard, YouTube};
 
-const USAGE: &str = "usage: probe <search|suggest|video|channel|feed|playlist|podcasts|podcast|transcript> <query or id>
+const USAGE: &str = "usage: probe <search|suggest|video|channel|channel-podcasts|feed|playlist|podcasts|podcast|transcript> <query or id>
 with --features probe:
        probe account <cookies.txt> <session folder> <output folder> <video id> <channel id>
        probe account session <session folder> <output folder> <video id> <channel id>
@@ -143,6 +143,13 @@ async fn run(command: &str, argument: &str) -> Result<(), String> {
             let found = youtube.search_podcasts(argument).await?;
             println!("{} podcasts, more after them: {}", found.items.len(), found.next.is_some());
             for podcast in &found.items {
+                println!("  {}  {}  {} episodes  by {}", podcast.id, podcast.title, podcast.episode_count, podcast.channel_name);
+            }
+        }
+        "channel-podcasts" => {
+            let found = youtube.channel_podcasts(argument).await?;
+            println!("{} podcasts", found.len());
+            for podcast in &found {
                 println!("  {}  {}  {} episodes  by {}", podcast.id, podcast.title, podcast.episode_count, podcast.channel_name);
             }
         }

@@ -117,14 +117,7 @@ fn podcasts(page: &Value) -> Result<Page<PodcastCard>, String> {
         let Some(card) = playlist_card(lockup) else { return };
         readable = true;
         if lockup["contentType"] == "LOCKUP_CONTENT_TYPE_PODCAST" {
-            items.push(PodcastCard {
-                id: card.id,
-                title: card.title,
-                channel_id: card.channel_id,
-                channel_name: card.channel_name,
-                cover: card.thumbnail,
-                episode_count: card.video_count,
-            });
+            items.push(card.into());
         }
     });
     if !readable && holds_entries(page) {

@@ -431,6 +431,7 @@ mod tests {
             subscribers: 0,
             description: String::new(),
             videos,
+            has_podcasts: false,
         };
         let feed = from_tab(Ok(ChannelPage { channel, next: None })).expect("a feed");
         assert_eq!(feed.source, FeedSource::VideosTab);

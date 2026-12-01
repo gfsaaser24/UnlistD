@@ -288,6 +288,20 @@ pub struct PodcastCard {
     pub episode_count: i64,
 }
 
+/// A podcast is listed as a playlist is: the same entry, read the same way.
+impl From<PlaylistCard> for PodcastCard {
+    fn from(card: PlaylistCard) -> Self {
+        Self {
+            id: card.id,
+            title: card.title,
+            channel_id: card.channel_id,
+            channel_name: card.channel_name,
+            cover: card.thumbnail,
+            episode_count: card.video_count,
+        }
+    }
+}
+
 /// What a podcast's own page says beyond what a playlist's says.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PodcastInfo {
@@ -326,6 +340,9 @@ pub struct ChannelSummary {
     pub subscribers: u64,
     pub description: String,
     pub videos: Vec<VideoCard>,
+    /// True when the channel's page has a Podcasts tab, which YouTube gives
+    /// only to a channel that has podcasts.
+    pub has_podcasts: bool,
 }
 
 /// One page of a list.
