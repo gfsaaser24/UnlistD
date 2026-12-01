@@ -6261,6 +6261,16 @@ impl App {
                 {
                     self.set_muted(!muted);
                 }
+                // The volume itself, beside its mute button. Without it the
+                // only slider is inside the playback menu, where nobody looks.
+                // Dragging it while muted unmutes, as `set_volume` does.
+                let volume = self.player.volume();
+                let shown = if muted { 0.0 } else { volume as f32 / 130.0 };
+                let (slider, _, target) = t::progress(ui, 72.0, shown, 3.0, Color32::WHITE);
+                slider.on_hover_text(format!("Volume {volume}% (Up / Down)"));
+                if let Some(target) = target {
+                    self.set_volume((target * 130.0).round() as i32);
+                }
             });
         });
 
