@@ -728,6 +728,15 @@ struct TabEditor {
     shown: Vec<usize>,
 }
 
+/// The editor of what "All" shows: every subscription with a tick, where a
+/// tick means shown. Read and filtered as the tab editor's list is.
+struct AllEditor {
+    filter: String,
+    rows: Vec<PickerRow>,
+    /// The rows the filter lets through, as indices into `rows`.
+    shown: Vec<usize>,
+}
+
 /// What a button of the Library card does.
 #[derive(Clone, Copy)]
 enum LibraryJob {
@@ -1322,6 +1331,10 @@ pub struct App {
     new_tab: Option<TabNameField>,
     /// The editor of the shown tab, while it is open.
     tab_editor: Option<TabEditor>,
+    /// The subscriptions left out of "All". Read with the subscriptions.
+    feed_hidden: HashSet<String>,
+    /// The editor of what "All" shows, while it is open.
+    all_editor: Option<AllEditor>,
     /// The tabs the open channel page's channel is in, read once per channel
     /// and kept in step by the Add to tab menu.
     channel_tabs: Option<(String, HashSet<String>)>,
@@ -1750,6 +1763,8 @@ impl App {
             feed_tab_size: 0,
             new_tab: None,
             tab_editor: None,
+            feed_hidden: HashSet::new(),
+            all_editor: None,
             channel_tabs: None,
             channel_tab_name: None,
             podcast_tab: PodcastTab::Episodes,
@@ -3618,6 +3633,11 @@ impl App {
                 sub.channel_avatar.clear();
             }
         }
+        self.reload_feed_hidden();
+    }
+
+    fn reload_feed_hidden(&mut self) {
+        self.feed_hidden = self.with_db(db::feed_hidden_channels).unwrap_or_default();
     }
 
     /// Fetches the avatar of each subscription that has none, three channel
@@ -6890,6 +6910,9 @@ impl App {
         if self.tab_editor.is_some() {
             ui.add_space(10.0);
             self.tab_editor_panel(ui);
+        } else if self.all_editor.is_some() {
+            ui.add_space(10.0);
+            self.all_editor_panel(ui);
         }
         ui.add_space(14.0);
 
@@ -6997,14 +7020,16 @@ impl App {
         shown
     }
 
-    /// "All", the user's tabs, "+", and Edit tab while a tab is shown. The
-    /// chips are the Settings page's; the row wraps when it runs out of room.
+    /// "All", the user's tabs, "+", and Edit tab while a tab is shown, or
+    /// Edit feed and how many channels are hidden while "All" is. The chips
+    /// are the Settings page's; the row wraps when it runs out of room.
     fn feed_tab_row(&mut self, ui: &mut Ui) {
         let mut select: Option<Option<String>> = None;
         let mut open_new = false;
         let mut create = false;
         let mut cancel = false;
         let mut toggle_editor = false;
+        let mut toggle_all_editor = false;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
             if settings_tab_chip(ui, self.feed_tab.is_none(), "All").clicked() {
@@ -7032,6 +7057,20 @@ impl App {
                 ui.add_space(6.0);
                 let label = if self.tab_editor.is_some() { "Done" } else { "Edit tab" };
                 toggle_editor = t::quiet_button(ui, label).clicked();
+            } else if !self.subs.is_empty() {
+                ui.add_space(6.0);
+                let label = if self.all_editor.is_some() { "Done" } else { "Edit feed" };
+                toggle_all_editor = t::quiet_button(ui, label)
+                    .on_hover_text("Choose which subscriptions show in All")
+                    .clicked();
+                let note = match self.feed_hidden.len() {
+                    0 => None,
+                    1 => Some("1 channel hidden".to_string()),
+                    hidden => Some(format!("{hidden} channels hidden")),
+                };
+                if let Some(note) = note {
+                    ui.label(RichText::new(note).size(11.5).color(t::dim_2()));
+                }
             }
         });
         if let Some(error) = self.new_tab.as_ref().and_then(|field| field.error.as_deref()) {
@@ -7054,6 +7093,13 @@ impl App {
                 self.tab_editor = None;
             } else {
                 self.open_tab_editor();
+            }
+        }
+        if toggle_all_editor {
+            if self.all_editor.is_some() {
+                self.all_editor = None;
+            } else {
+                self.open_all_editor();
             }
         }
     }
@@ -7113,6 +7159,9 @@ impl App {
     fn show_feed_tab(&mut self, tab: Option<String>) {
         if self.tab_editor.as_ref().is_some_and(|editor| Some(&editor.tab_id) != tab.as_ref()) {
             self.tab_editor = None;
+        }
+        if tab.is_some() {
+            self.all_editor = None;
         }
         self.feed_tab = tab;
         self.read_feed();
@@ -7197,45 +7246,14 @@ impl App {
             ui.separator();
             ui.add_space(6.0);
 
-            let inside = editor.rows.iter().filter(|row| row.inside).count();
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Channels in this tab").size(13.0).strong());
-                ui.label(RichText::new(format!("{inside} of {}", editor.rows.len())).size(11.5).color(t::dim_2()));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let filter = ui.add(
-                        egui::TextEdit::singleline(&mut editor.filter)
-                            .hint_text(RichText::new("Filter channels").color(t::dim_2()))
-                            .desired_width(200.0)
-                            .margin(Vec2::new(8.0, 5.0)),
-                    );
-                    if filter.changed() {
-                        editor.shown = filter_picker(&editor.rows, &editor.filter);
-                    }
-                });
-            });
-            ui.add_space(6.0);
-            if editor.rows.is_empty() {
-                ui.label(
-                    RichText::new("Subscribe to channels, or use Add to tab on a channel’s page.")
-                        .size(12.0)
-                        .color(t::dim_2()),
-                );
-            } else if editor.shown.is_empty() {
-                ui.label(RichText::new("No channel matches.").size(12.0).color(t::dim_2()));
-            }
-            let spacing = ui.spacing().item_spacing.y;
-            egui::ScrollArea::vertical()
-                .id_salt("tab-picker")
-                .max_height(320.0)
-                .auto_shrink([false, true])
-                .show_rows(ui, TAB_PICKER_ROW - spacing, editor.shown.len(), |ui, range| {
-                    for &row_index in &editor.shown[range] {
-                        let row = &editor.rows[row_index];
-                        if self.tab_picker_row(ui, row) {
-                            toggled.push(row_index);
-                        }
-                    }
-                });
+            toggled = self.channel_picker(
+                ui,
+                "Channels in this tab",
+                "Subscribe to channels, or use Add to tab on a channel’s page.",
+                &mut editor.filter,
+                &editor.rows,
+                &mut editor.shown,
+            );
             ui.add_space(4.0);
             ui.label(
                 RichText::new("Changes are saved as you tick. Removing a channel or the tab never unsubscribes.")
@@ -7298,6 +7316,143 @@ impl App {
         if added {
             self.refresh_feed(FeedRefresh::Missing);
         }
+    }
+
+    /// The channel list of an editor: a heading with how many are ticked, the
+    /// filter field, and a row per channel. `none` is what an empty list says.
+    /// Returns the rows whose tick or name was clicked, as indices.
+    fn channel_picker(
+        &self,
+        ui: &mut Ui,
+        heading: &str,
+        none: &str,
+        filter: &mut String,
+        rows: &[PickerRow],
+        shown: &mut Vec<usize>,
+    ) -> Vec<usize> {
+        let mut toggled = Vec::new();
+        let inside = rows.iter().filter(|row| row.inside).count();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(heading).size(13.0).strong());
+            ui.label(RichText::new(format!("{inside} of {}", rows.len())).size(11.5).color(t::dim_2()));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let field = ui.add(
+                    egui::TextEdit::singleline(filter)
+                        .hint_text(RichText::new("Filter channels").color(t::dim_2()))
+                        .desired_width(200.0)
+                        .margin(Vec2::new(8.0, 5.0)),
+                );
+                if field.changed() {
+                    *shown = filter_picker(rows, filter);
+                }
+            });
+        });
+        ui.add_space(6.0);
+        if rows.is_empty() {
+            ui.label(RichText::new(none).size(12.0).color(t::dim_2()));
+        } else if shown.is_empty() {
+            ui.label(RichText::new("No channel matches.").size(12.0).color(t::dim_2()));
+        }
+        let spacing = ui.spacing().item_spacing.y;
+        egui::ScrollArea::vertical()
+            .id_salt("tab-picker")
+            .max_height(320.0)
+            .auto_shrink([false, true])
+            .show_rows(ui, TAB_PICKER_ROW - spacing, shown.len(), |ui, range| {
+                for &row_index in &shown[range] {
+                    if self.tab_picker_row(ui, &rows[row_index]) {
+                        toggled.push(row_index);
+                    }
+                }
+            });
+        toggled
+    }
+
+    /// Opens the editor of what "All" shows, with the subscriptions read now.
+    fn open_all_editor(&mut self) {
+        let mut rows = picker_rows(&self.subs, &[]);
+        for row in &mut rows {
+            row.inside = !self.feed_hidden.contains(&row.channel_id);
+        }
+        let shown = filter_picker(&rows, "");
+        self.all_editor = Some(AllEditor { filter: String::new(), rows, shown });
+    }
+
+    /// The editor of what "All" shows: a tick per subscription. Unticking a
+    /// channel leaves it out of "All" only: it stays subscribed and stays in
+    /// its tabs, and ticking it shows it again. Every change is saved at once.
+    fn all_editor_panel(&mut self, ui: &mut Ui) {
+        // Taken out for the frame so the list can be drawn by `self`.
+        let Some(mut editor) = self.all_editor.take() else {
+            return;
+        };
+        let mut toggled: Vec<usize> = Vec::new();
+        t::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            card_field_visuals(ui);
+            toggled = self.channel_picker(
+                ui,
+                "Channels shown in All",
+                "Subscribe to channels to choose which ones show here.",
+                &mut editor.filter,
+                &editor.rows,
+                &mut editor.shown,
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Changes are saved as you tick. A channel you untick stays subscribed and stays in your tabs.",
+                )
+                .size(11.0)
+                .color(t::dim_2()),
+            );
+        });
+
+        let mut changed = false;
+        let mut failed = false;
+        for row_index in toggled {
+            let row = &mut editor.rows[row_index];
+            // A ticked channel is shown, so clicking its tick hides it.
+            let hide = row.inside;
+            match self.with_db(|conn| db::set_feed_hidden(conn, &row.channel_id, hide)) {
+                Some(Ok(())) => {
+                    row.inside = !row.inside;
+                    changed = true;
+                }
+                Some(Err(err)) => {
+                    eprintln!("[feed] could not change what All shows: {err}");
+                    failed = true;
+                }
+                None => failed = true,
+            }
+        }
+        if failed {
+            self.toast("Couldn’t save that change to the feed");
+        }
+        self.all_editor = Some(editor);
+        if changed {
+            self.reload_feed_hidden();
+            self.read_feed();
+        }
+    }
+
+    /// Leaves a subscription out of "All" or shows it there again, from the
+    /// channel's page.
+    fn set_channel_hidden(&mut self, channel_id: &str, hidden: bool) {
+        let saved = self.with_db(|conn| db::set_feed_hidden(conn, channel_id, hidden));
+        if !matches!(saved, Some(Ok(()))) {
+            if let Some(Err(err)) = saved {
+                eprintln!("[feed] could not change what All shows: {err}");
+            }
+            self.toast("Couldn’t save that change to the feed");
+            return;
+        }
+        self.reload_feed_hidden();
+        // An open editor would show the old tick.
+        self.all_editor = None;
+        // The page reads it afresh when it is next shown.
+        self.feed = Load::Idle;
+        self.toast(if hidden { "Hidden from the All feed. You’re still subscribed." } else { "Showing in the All feed again" });
     }
 
     /// One channel of the editor's list: its tick, avatar and name, and
@@ -7518,6 +7673,17 @@ impl App {
                     self.toggle_subscription(&id, &channel.name, &channel.avatar);
                 }
                 self.add_to_tab_button(ui, &id, &channel.name, &channel.avatar);
+                if subscribed {
+                    let hidden = self.feed_hidden.contains(&id);
+                    let (label, hint) = if hidden {
+                        ("Show in feed", "Show this channel’s videos in the All tab of Subscriptions again")
+                    } else {
+                        ("Hide from feed", "Stay subscribed, but leave this channel’s videos out of the All tab of Subscriptions")
+                    };
+                    if t::quiet_button(ui, label).on_hover_text(hint).clicked() {
+                        self.set_channel_hidden(&id, !hidden);
+                    }
+                }
             });
         });
 
