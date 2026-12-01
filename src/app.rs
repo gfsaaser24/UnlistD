@@ -2231,10 +2231,16 @@ impl App {
         if key.trim().is_empty() {
             return None;
         }
+        // A blank model field shows the provider's default as its hint, so
+        // that is the model asked for.
+        let model = match self.settings.ai_model.trim() {
+            "" => provider.default_model(),
+            typed => typed,
+        };
         Some(crate::summary::SummaryConfig {
             provider,
             endpoint: self.settings.ai_endpoint.trim().to_string(),
-            model: self.settings.ai_model.trim().to_string(),
+            model: model.to_string(),
             key,
         })
     }
@@ -11771,14 +11777,8 @@ impl App {
                     );
                 });
             });
-            let about_key = match provider.keys_page() {
-                Some(page) => format!(
-                    "Each provider keeps its own key, so switching never sends one provider another's. Get a {} key at {page}. Keys are stored locally in RustTube's database, never in the synced file.",
-                    provider.label()
-                ),
-                None => "Any OpenAI-compatible API works, including a local server. The key is stored locally in RustTube's database, never in the synced file, and is sent only to the endpoint above.".to_string(),
-            };
-            ui.label(RichText::new(about_key).size(11.0).color(t::dim_2()));
+            ui.add_space(2.0);
+            ui.label(RichText::new(provider.key_note()).size(11.0).color(t::dim_2()));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if t::quiet_button(ui, "Test connection").clicked() {

@@ -97,13 +97,15 @@ impl Provider {
         }
     }
 
-    /// Where the provider hands out keys.
-    pub fn keys_page(self) -> Option<&'static str> {
+    /// The note under the key field: where the provider hands out keys, and
+    /// where a key is kept and sent. Whole sentences, so there is nothing to
+    /// format each frame.
+    pub fn key_note(self) -> &'static str {
         match self {
-            Self::OpenAi => Some("platform.openai.com/api-keys"),
-            Self::OpenRouter => Some("openrouter.ai/settings/keys"),
-            Self::Groq => Some("console.groq.com/keys"),
-            Self::Custom => None,
+            Self::OpenAi => "Get your OpenAI key at platform.openai.com/api-keys. Each provider keeps its own key, so switching never sends one provider another's. Keys are stored locally in RustTube's database, never in the synced file.",
+            Self::OpenRouter => "Get your OpenRouter key at openrouter.ai/settings/keys. Each provider keeps its own key, so switching never sends one provider another's. Keys are stored locally in RustTube's database, never in the synced file.",
+            Self::Groq => "Get your Groq key at console.groq.com/keys. Each provider keeps its own key, so switching never sends one provider another's. Keys are stored locally in RustTube's database, never in the synced file.",
+            Self::Custom => "Any OpenAI-compatible API works, including a local server. The key is stored locally in RustTube's database, never in the synced file, and is sent only to the endpoint above.",
         }
     }
 
