@@ -181,6 +181,14 @@ jobs:
           New-Item -ItemType Directory -Force $out | Out-Null
           Copy-Item "target\x86_64-pc-windows-gnu\release\rusttube.exe" "$out\RustTube.exe"
           Copy-Item $env:LIBMPV_DLL "$out\libmpv-2.dll"
+          # A GNU build links WebView2's loader as a DLL, and the exe does not
+          # start without it. The webview2-com-sys crate's build puts a copy
+          # under target.
+          $loader = Get-ChildItem "target\x86_64-pc-windows-gnu\release\build" -Recurse -Filter "WebView2Loader.dll" |
+            Where-Object { $_.Directory.Name -eq "x64" -and $_.FullName -like "*webview2-com-sys*" } |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $loader) { throw "No x64 WebView2Loader.dll under the release build folder" }
+          Copy-Item $loader.FullName "$out\WebView2Loader.dll"
           Copy-Item "assets\lucide\LICENSE" "$out\Lucide-LICENSE.txt"
           curl.exe -L --fail --retry 3 `
             "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" `
@@ -205,7 +213,7 @@ jobs:
           RustTube $env:TAG
           ================
 
-          1. Keep RustTube.exe, libmpv-2.dll, yt-dlp.exe and rclone.exe in the same folder.
+          1. Keep RustTube.exe, libmpv-2.dll, WebView2Loader.dll, yt-dlp.exe and rclone.exe in the same folder.
           2. Run RustTube.exe.
           3. If SmartScreen appears: More info -> Run anyway.
 
