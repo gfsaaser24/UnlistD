@@ -34,7 +34,7 @@
 
 use rusttube_youtube::{ChannelCard, VideoCard, YouTube};
 
-const USAGE: &str = "usage: probe <search|suggest|video|channel|feed|playlist|transcript> <query or id>
+const USAGE: &str = "usage: probe <search|suggest|video|channel|feed|playlist|podcasts|podcast|transcript> <query or id>
 with --features probe:
        probe account <cookies.txt> <session folder> <output folder> <video id> <channel id>
        probe account session <session folder> <output folder> <video id> <channel id>
@@ -137,6 +137,27 @@ async fn run(command: &str, argument: &str) -> Result<(), String> {
             if let Some(token) = found.next {
                 let more = youtube.playlist_more(&token).await?;
                 println!("{} more videos, more after them: {}", more.items.len(), more.next.is_some());
+            }
+        }
+        "podcasts" => {
+            let found = youtube.search_podcasts(argument).await?;
+            println!("{} podcasts, more after them: {}", found.items.len(), found.next.is_some());
+            for podcast in &found.items {
+                println!("  {}  {}  {} episodes  by {}", podcast.id, podcast.title, podcast.episode_count, podcast.channel_name);
+            }
+        }
+        "podcast" => {
+            let found = youtube.playlist(argument).await?;
+            let playlist = &found.playlist;
+            println!("{}  by {} ({})", playlist.title, playlist.channel_name, playlist.channel_id);
+            match &playlist.podcast {
+                Some(podcast) => println!("podcast: {} episodes, cover {}", podcast.episode_count, podcast.cover),
+                None => println!("not marked as a podcast"),
+            }
+            let feed = youtube.podcast_feed(argument).await.map_err(|error| format!("{error:?}"))?;
+            println!("{} newest episodes, exact times: {}", feed.episodes.len(), feed.exact);
+            for video in &feed.episodes {
+                println!("  {}  {}  {}", video.id, video.published_unix, video.title);
             }
         }
         "transcript" => {

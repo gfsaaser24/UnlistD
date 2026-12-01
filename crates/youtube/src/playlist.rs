@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A playlist someone else made: its name, its owner and its videos.
 
-use crate::parse::{cards, continuation, find, owner, unix_now};
-use crate::{Page, RemotePlaylist, VideoCard, YouTube, is_playlist_id};
+use crate::parse::{cards, continuation, find, owner, parse_count, unix_now, walk};
+use crate::{Page, PodcastInfo, RemotePlaylist, VideoCard, YouTube, is_playlist_id};
 use serde_json::{Value, json};
 
 /// A playlist and the first page of its videos, a hundred at most.
@@ -27,7 +27,7 @@ impl YouTube {
     }
 }
 
-fn parse_playlist(page: &Value, id: &str, now: i64) -> Result<PlaylistPage, String> {
+pub(crate) fn parse_playlist(page: &Value, id: &str, now: i64) -> Result<PlaylistPage, String> {
     // A playlist that is private, deleted or never existed has no title.
     let title = find(page, "playlistMetadataRenderer").and_then(|about| about["title"].as_str()).unwrap_or_default();
     if title.is_empty() {
@@ -43,12 +43,44 @@ fn parse_playlist(page: &Value, id: &str, now: i64) -> Result<PlaylistPage, Stri
         // A playlist is pictured by its first video.
         thumbnail: videos.first().map(|video| video.thumbnail.clone()).unwrap_or_default(),
         videos,
+        podcast: podcast_info(page),
     };
     // The token for the next videos ends the section that lists them. The
     // page can hold another one after that section, even when the playlist
     // fits on one page, and following that one returns nothing.
     let next = find(page, "itemSectionRenderer").and_then(continuation);
     Ok(PlaylistPage { playlist, next })
+}
+
+/// What the page's header says when the playlist is a podcast: its second
+/// line reads "Podcast • 459 episodes • Updated 5 days ago" where an ordinary
+/// playlist's reads "Playlist • 44 videos". Every request asks in English.
+fn podcast_info(page: &Value) -> Option<PodcastInfo> {
+    let header = find(page, "pageHeaderViewModel")?;
+    let mut parts = Vec::new();
+    walk(&header["metadata"], &mut |object| {
+        if let Some(text) = object.get("text").and_then(|text| text["content"].as_str()) {
+            parts.push(text);
+        }
+    });
+    if !parts.contains(&"Podcast") {
+        return None;
+    }
+    let episodes = parts.iter().find(|part| part.ends_with(" episodes") || part.ends_with(" episode"));
+    let cover = find(header, "contentPreviewImageViewModel")
+        .and_then(|image| image["image"]["sources"].as_array())
+        .and_then(|sources| sources.last())
+        .and_then(|source| source["url"].as_str())
+        .unwrap_or_default();
+    let description = find(page, "playlistMetadataRenderer")
+        .and_then(|about| about["description"].as_str())
+        .or_else(|| header["description"]["descriptionPreviewViewModel"]["description"]["content"].as_str())
+        .unwrap_or_default();
+    Some(PodcastInfo {
+        cover: cover.to_owned(),
+        description: description.trim().to_owned(),
+        episode_count: episodes.and_then(|part| parse_count(part)).unwrap_or(0) as i64,
+    })
 }
 
 fn next_page(page: &Value, now: i64) -> Result<Page<VideoCard>, String> {
@@ -113,6 +145,34 @@ mod tests {
         assert_eq!(found.playlist.videos[0].title, "Three Ways to Destroy the Universe");
         assert_eq!(found.playlist.videos[0].duration, 6 * 60 + 17);
         assert_eq!(found.next, None);
+    }
+
+    #[test]
+    fn a_podcast_page_says_it_is_one() {
+        let page = fixture("playlist_podcast.json");
+        let found = parse_playlist(&page, "PLhW2xUEb-B-Y92Q1wVWw6TyMNr4idD-yv", NOW).expect("a podcast");
+        let playlist = &found.playlist;
+        assert_eq!(playlist.title, "The Mel Robbins Podcast");
+        assert_eq!(playlist.channel_name, "Mel Robbins");
+        assert_eq!(playlist.channel_id, "UCk2U-Oqn7RXf-ydPqfSxG5g");
+        assert_eq!(ids(&playlist.videos), ["M6KFJxYoot0", "N7rShowwYro", "Xc_mWstSM6U"]);
+        // Each episode says how long ago it came out; nothing says which way
+        // the list runs.
+        let ages: Vec<&str> = playlist.videos.iter().map(|video| video.published.as_str()).collect();
+        assert_eq!(ages, ["1 day ago", "5 days ago", "10 days ago"]);
+        assert!(found.next.is_some());
+
+        let podcast = playlist.podcast.as_ref().expect("a podcast");
+        assert_eq!(podcast.episode_count, 459);
+        assert!(podcast.cover.contains("/pl_c/PLhW2xUEb-B-Y92Q1wVWw6TyMNr4idD-yv/studio_square_thumbnail.jpg"));
+        assert!(podcast.description.starts_with("You can change your life and Mel Robbins will show you how."));
+    }
+
+    #[test]
+    fn an_ordinary_playlist_is_not_a_podcast() {
+        let found = parse_playlist(&fixture("playlist_100.json"), "PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI", NOW)
+            .expect("a playlist");
+        assert_eq!(found.playlist.podcast, None);
     }
 
     #[test]

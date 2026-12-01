@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/" xmlns="http://www.w3.org/2005/Atom">
+ <link rel="self" href="http://www.youtube.com/feeds/videos.xml?playlist_id=PLhKmHfWT5YmIlx6cUNKD_llMUmZCila_E"/>
+ <id>yt:playlist:PLhKmHfWT5YmIlx6cUNKD_llMUmZCila_E</id>
+ <yt:playlistId>PLhKmHfWT5YmIlx6cUNKD_llMUmZCila_E</yt:playlistId>
+ <yt:channelId>UC23_r1bpkTWaBltbXsQxysA</yt:channelId>
+ <title>The Joe Budden Podcast</title>
+ <author>
+  <name>Joe Budden TV</name>
+  <uri>https://www.youtube.com/channel/UC23_r1bpkTWaBltbXsQxysA</uri>
+ </author>
+ <published>2016-05-27T00:14:19+00:00</published>
+ <entry>
+  <id>yt:video:87eWquU1jPg</id>
+  <yt:videoId>87eWquU1jPg</yt:videoId>
+  <yt:channelId>UC23_r1bpkTWaBltbXsQxysA</yt:channelId>
+  <title>The Joe Budden Podcast Episode 984 | You Get What You Get</title>
+  <link rel="alternate" href="https://www.youtube.com/watch?v=87eWquU1jPg"/>
+  <author>
+   <name>Joe Budden TV</name>
+   <uri>https://www.youtube.com/channel/UC23_r1bpkTWaBltbXsQxysA</uri>
+  </author>
+  <published>2026-11-26T13:00:30+00:00</published>
+  <updated>2026-11-30T21:35:26+00:00</updated>
+  <media:group>
+   <media:title>The Joe Budden Podcast Episode 984 | You Get What You Get</media:title>
+   <media:content url="https://www.youtube.com/v/87eWquU1jPg?version=3" type="application/x-shockwave-flash" width="640" height="390"/>
+   <media:thumbnail url="https://i1.ytimg.com/vi/87eWquU1jPg/hqdefault.jpg" width="480" height="360"/>
+   <media:description></media:description>
+   <media:community>
+    <media:starRating count="3063" average="5.00" min="1" max="5"/>
+    <media:statistics views="247940"/>
+   </media:community>
+  </media:group>
+ </entry>
+ <entry>
+  <id>yt:video:24S_jeAcmng</id>
+  <yt:videoId>24S_jeAcmng</yt:videoId>
+  <yt:channelId>UC23_r1bpkTWaBltbXsQxysA</yt:channelId>
+  <title>The Joe Budden Podcast Episode 985 | Nothing With A Nation</title>
+  <link rel="alternate" href="https://www.youtube.com/watch?v=24S_jeAcmng"/>
+  <author>
+   <name>Joe Budden TV</name>
+   <uri>https://www.youtube.com/channel/UC23_r1bpkTWaBltbXsQxysA</uri>
+  </author>
+  <published>2026-11-29T13:00:39+00:00</published>
+  <updated>2026-11-30T17:35:44+00:00</updated>
+  <media:group>
+   <media:title>The Joe Budden Podcast Episode 985 | Nothing With A Nation</media:title>
+   <media:content url="https://www.youtube.com/v/24S_jeAcmng?version=3" type="application/x-shockwave-flash" width="640" height="390"/>
+   <media:thumbnail url="https://i3.ytimg.com/vi/24S_jeAcmng/hqdefault.jpg" width="480" height="360"/>
+   <media:description></media:description>
+   <media:community>
+    <media:starRating count="3460" average="5.00" min="1" max="5"/>
+    <media:statistics views="249880"/>
+   </media:community>
+  </media:group>
+ </entry>
+ <entry>
+  <id>yt:video:IKXLi4EuTzE</id>
+  <yt:videoId>IKXLi4EuTzE</yt:videoId>
+  <yt:channelId>UC23_r1bpkTWaBltbXsQxysA</yt:channelId>
+  <title>The Joe Budden Podcast Episode 983 | The Stuffing Drive</title>
+  <link rel="alternate" href="https://www.youtube.com/watch?v=IKXLi4EuTzE"/>
+  <author>
+   <name>Joe Budden TV</name>
+   <uri>https://www.youtube.com/channel/UC23_r1bpkTWaBltbXsQxysA</uri>
+  </author>
+  <published>2026-11-22T13:00:18+00:00</published>
+  <updated>2026-11-24T15:29:23+00:00</updated>
+  <media:group>
+   <media:title>The Joe Budden Podcast Episode 983 | The Stuffing Drive</media:title>
+   <media:content url="https://www.youtube.com/v/IKXLi4EuTzE?version=3" type="application/x-shockwave-flash" width="640" height="390"/>
+   <media:thumbnail url="https://i2.ytimg.com/vi/IKXLi4EuTzE/hqdefault.jpg" width="480" height="360"/>
+   <media:description></media:description>
+   <media:community>
+    <media:starRating count="3952" average="5.00" min="1" max="5"/>
+    <media:statistics views="304898"/>
+   </media:community>
+  </media:group>
+ </entry>
+ <entry>
+  <id>yt:video:Vn2sCA-_miM</id>
+  <yt:videoId>Vn2sCA-_miM</yt:videoId>
+  <yt:channelId>UC23_r1bpkTWaBltbXsQxysA</yt:channelId>
+  <title>The Joe Budden Podcast Episode 982 | It’s All Personal</title>
+  <link rel="alternate" href="https://www.youtube.com/watch?v=Vn2sCA-_miM"/>
+  <author>
+   <name>Joe Budden TV</name>
+   <uri>https://www.youtube.com/channel/UC23_r1bpkTWaBltbXsQxysA</uri>
+  </author>
+  <published>2026-11-19T13:00:34+00:00</published>
+  <updated>2026-11-20T15:24:26+00:00</updated>
+  <media:group>
+   <media:title>The Joe Budden Podcast Episode 982 | It’s All Personal</media:title>
+   <media:content url="https://www.youtube.com/v/Vn2sCA-_miM?version=3" type="application/x-shockwave-flash" width="640" height="390"/>
+   <media:thumbnail url="https://i3.ytimg.com/vi/Vn2sCA-_miM/hqdefault.jpg" width="480" height="360"/>
+   <media:description></media:description>
+   <media:community>
+    <media:starRating count="3720" average="5.00" min="1" max="5"/>
+    <media:statistics views="315048"/>
+   </media:community>
+  </media:group>
+ </entry>
+</feed>

@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 /// The search filters "Videos", "Channels" and "Playlists".
 const VIDEOS: &str = "EgIQAQ==";
 const CHANNELS: &str = "EgIQAg==";
-const PLAYLISTS: &str = "EgIQAw==";
+pub(crate) const PLAYLISTS: &str = "EgIQAw==";
 
 const SUGGESTIONS: &str = "https://suggestqueries-clients6.youtube.com/complete/search?client=youtube&xhr=t&hl=en&q=";
 
@@ -128,7 +128,7 @@ fn playlists(page: &Value) -> Result<Page<PlaylistCard>, String> {
 
 /// A playlist, or one of the other kinds of list YouTube files under the
 /// playlist filter, such as a course.
-fn playlist_card(lockup: &Value) -> Option<PlaylistCard> {
+pub(crate) fn playlist_card(lockup: &Value) -> Option<PlaylistCard> {
     if lockup["contentType"] == "LOCKUP_CONTENT_TYPE_VIDEO" {
         return None;
     }

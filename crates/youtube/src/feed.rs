@@ -11,7 +11,7 @@ use crate::client::http_status;
 use crate::parse::{CHANGED, unix_date};
 use crate::{VideoCard, YouTube, is_channel_id, is_video_id, thumbnail};
 
-const FEEDS: &str = "https://www.youtube.com/feeds/videos.xml";
+pub(crate) const FEEDS: &str = "https://www.youtube.com/feeds/videos.xml";
 
 /// Where a channel's newest videos were read from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,7 +153,7 @@ fn failure(error: String) -> FeedError {
 /// A channel's list of streams can hold one that another channel broadcast.
 /// Every card still carries the channel whose feed this is: the feed is shown
 /// to someone who follows that channel, not the other one.
-fn parse_feed(xml: &str, channel: &str) -> Result<Vec<VideoCard>, String> {
+pub(crate) fn parse_feed(xml: &str, channel: &str) -> Result<Vec<VideoCard>, String> {
     if !xml.contains("<feed") {
         return Err("YouTube sent an unreadable answer".into());
     }
@@ -192,7 +192,7 @@ fn entry_card(entry: &str, channel: &str, name: &str) -> Option<VideoCard> {
 }
 
 /// The text between `<tag>` and `</tag>`, the first time the tag appears.
-fn element<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+pub(crate) fn element<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     let (_, rest) = xml.split_once(&format!("<{tag}>"))?;
     Some(rest.split_once(&format!("</{tag}>"))?.0)
 }

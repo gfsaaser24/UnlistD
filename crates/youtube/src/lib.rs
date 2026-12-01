@@ -26,6 +26,7 @@ mod client;
 mod feed;
 pub mod parse;
 mod playlist;
+mod podcast;
 mod search;
 mod session;
 pub mod takeout;
@@ -52,6 +53,7 @@ pub mod browser_sign_in {
 pub use channel::ChannelPage;
 pub use feed::{ChannelFeed, FeedError, FeedSource};
 pub use playlist::PlaylistPage;
+pub use podcast::{PODCAST_SEARCH_PAGES, PodcastFeed};
 pub use search::SearchPage;
 pub use watch::{Comment, CommentSection, Watch};
 
@@ -265,6 +267,35 @@ pub struct RemotePlaylist {
     pub channel_name: String,
     pub thumbnail: String,
     pub videos: Vec<VideoCard>,
+    /// What the page says when its owner marked the playlist as a podcast;
+    /// `None` for an ordinary playlist.
+    #[serde(default)]
+    pub podcast: Option<PodcastInfo>,
+}
+
+/// A podcast found through search. On YouTube a podcast is a playlist its
+/// owner marked as one, so `id` is a playlist id.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PodcastCard {
+    pub id: String,
+    pub title: String,
+    /// Empty when the result does not link the channel.
+    pub channel_id: String,
+    pub channel_name: String,
+    /// Usually square, where a video's thumbnail is 16:9.
+    pub cover: String,
+    /// 0 when the result does not say.
+    pub episode_count: i64,
+}
+
+/// What a podcast's own page says beyond what a playlist's says.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PodcastInfo {
+    /// Usually square; empty when the page has none.
+    pub cover: String,
+    pub description: String,
+    /// 0 when the page does not say.
+    pub episode_count: i64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
