@@ -265,6 +265,75 @@ impl DetailCache {
     }
 }
 
+/// The tabs of the Settings page, in the order they are shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsTab {
+    Playback,
+    Interface,
+    Account,
+    Library,
+    Ai,
+}
+
+impl SettingsTab {
+    const ALL: [SettingsTab; 5] = [Self::Playback, Self::Interface, Self::Account, Self::Library, Self::Ai];
+
+    /// The name `RUSTTUBE_START=settings:<id>` uses.
+    fn id(self) -> &'static str {
+        match self {
+            Self::Playback => "playback",
+            Self::Interface => "interface",
+            Self::Account => "account",
+            Self::Library => "library",
+            Self::Ai => "ai",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tab| tab.id() == id)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Playback => "Playback",
+            Self::Interface => "Interface",
+            Self::Account => "Account",
+            Self::Library => "Library",
+            Self::Ai => "AI summaries",
+        }
+    }
+
+    /// Whether the tab holds settings that wait for "Save settings". The
+    /// Account tab acts at once, so it has no Save action.
+    fn shows_save(self) -> bool {
+        self != Self::Account
+    }
+}
+
+/// What sent the user to Settings, for the tab the page opens on. The sidebar
+/// is not one of these: it opens the tab last on show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsLink {
+    /// The sync chip in the top bar.
+    Sync,
+    /// The Update pill in the top bar.
+    Update,
+    /// The watch page's AI summary line and its errors.
+    AiSummaries,
+    /// The way back from the sign-in page.
+    Account,
+}
+
+impl SettingsLink {
+    fn tab(self) -> SettingsTab {
+        match self {
+            Self::Sync | Self::Update => SettingsTab::Library,
+            Self::AiSummaries => SettingsTab::Ai,
+            Self::Account => SettingsTab::Account,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct SettingsDraft {
     playback: String,
@@ -1012,6 +1081,8 @@ pub struct App {
     skins: Vec<t::SkinInfo>,
 
     settings: SettingsDraft,
+    /// The Settings tab on show. Kept while the app runs, not across restarts.
+    settings_tab: SettingsTab,
     sync_status: SyncStatus,
     sync_busy: bool,
     /// A Library card action is running, its file dialog included.
@@ -1346,6 +1417,7 @@ impl App {
             subs: Vec::new(),
             skins: Vec::new(),
             settings: SettingsDraft::default(),
+            settings_tab: SettingsTab::Playback,
             sync_status: SyncStatus::default(),
             sync_busy: false,
             library_busy: false,
@@ -1484,9 +1556,14 @@ impl App {
             }
         }
         // Debug aid for captures: open a page other than the first one.
-        if let Some(route) = std::env::var("RUSTTUBE_START").ok().and_then(|value| start_route(&value)) {
-            app.route = route;
-            app.ensure_loaded();
+        if let Ok(value) = std::env::var("RUSTTUBE_START") {
+            if let Some(route) = start_route(&value) {
+                app.route = route;
+                if let Some(tab) = start_settings_tab(&value) {
+                    app.settings_tab = tab;
+                }
+                app.ensure_loaded();
+            }
         }
         // Warm the public YouTube visitor context alongside the first screen,
         // so the first play request does not pay for it.
@@ -2113,6 +2190,12 @@ impl App {
         }
         self.route = route;
         self.ensure_loaded();
+    }
+
+    /// Opens Settings on the tab that answers what sent the user there.
+    fn open_settings(&mut self, link: SettingsLink) {
+        self.settings_tab = link.tab();
+        self.navigate(Route::Settings);
     }
 
     fn back(&mut self) {
@@ -3164,7 +3247,7 @@ impl App {
             color,
         );
         if response.clicked() {
-            self.navigate(Route::Settings);
+            self.open_settings(SettingsLink::Sync);
         }
         let hint = if !self.sync_status.last_error.is_empty() {
             self.sync_status.last_error.clone()
@@ -4404,7 +4487,7 @@ impl App {
                         t::accent(),
                     );
                     if response.clicked() {
-                        self.navigate(Route::Settings);
+                        self.open_settings(SettingsLink::Update);
                     }
                     response.on_hover_text(format!("Update to RustTube {}", release.version));
                 }
@@ -6601,7 +6684,7 @@ impl App {
             ui.add_space(6.0);
             ui.label(RichText::new(err).size(11.5).color(t::DANGER));
             if t::quiet_button(ui, "Open AI settings").clicked() {
-                self.navigate(Route::Settings);
+                self.open_settings(SettingsLink::AiSummaries);
             }
         }
 
@@ -6686,7 +6769,7 @@ impl App {
     fn open_summary(&mut self, card: &VideoCard, force: bool) {
         if !self.settings.ai_enabled {
             self.toast("AI summaries are off. Turn them on in Settings.");
-            self.navigate(Route::Settings);
+            self.open_settings(SettingsLink::AiSummaries);
             return;
         }
         let key = {
@@ -6701,7 +6784,7 @@ impl App {
         };
         if key.trim().is_empty() {
             self.toast("Add an API key in Settings → AI summaries.");
-            self.navigate(Route::Settings);
+            self.open_settings(SettingsLink::AiSummaries);
             return;
         }
         if !force {
@@ -8342,892 +8425,951 @@ impl App {
         t::sub(ui, "Playback, watch history, AI summaries, cloud sync and local data");
         ui.add_space(14.0);
 
-        ui.allocate_ui_with_layout(
-            Vec2::new(ui.available_width().min(820.0), 0.0),
-            Layout::top_down(Align::Min),
-            |ui| {
-                // Playback
-                t::card_frame().show(ui, |ui| {
-                    ui.label(RichText::new("Playback").size(14.5).strong());
-                    ui.label(
-                        RichText::new(
-                            "Choose whether video is drawn inside RustTube or opened in a separate mpv window.",
-                        )
-                        .size(11.8)
-                        .color(t::dim_2()),
-                    );
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(
-                            &mut self.settings.playback,
-                            "embedded".to_string(),
-                            "Inside RustTube",
-                        );
-                        ui.selectable_value(
-                            &mut self.settings.playback,
-                            "mpv".to_string(),
-                            "Separate MPV window",
-                        );
-                    });
-                    if self.settings.playback == "embedded" {
-                        ui.add_space(8.0);
-                        ui.checkbox(
-                            &mut self.settings.wide_player,
-                            "Full-width player (hide Up next)",
-                        );
-                        ui.label(
-                            RichText::new(
-                                "Stretch the built-in player across the page and hide the Up next rail.",
-                            )
-                            .size(11.0)
-                            .color(t::dim_2()),
-                        );
-                    }
-                    ui.add_space(10.0);
-                    ui.label(RichText::new("Default playback speed").size(12.0).color(t::dim()));
-                    let mut speed = self.settings.playback_speed;
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut speed, 0.25..=4.0)
-                                .suffix("×")
-                                .fixed_decimals(2),
-                        )
-                        .changed()
-                    {
-                        self.settings.playback_speed = speed;
-                    }
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Default quality").size(12.0).color(t::dim()),
-                        );
-                        let mut quality =
-                            Quality::from_setting(&self.settings.quality);
-                        egui::ComboBox::from_id_salt("settings-quality")
-                            .selected_text(quality.label())
-                            .width(130.0)
-                            .show_ui(ui, |ui| {
-                                for option in Quality::ALL {
-                                    ui.selectable_value(
-                                        &mut quality,
-                                        option,
-                                        option.label(),
-                                    );
-                                }
-                            });
-                        self.settings.quality = quality.setting().to_string();
-                    });
-                    ui.add_space(8.0);
-                    ui.checkbox(
-                        &mut self.settings.previews,
-                        "Enable thumbnail previews",
-                    );
-                    ui.label(
-                        RichText::new(
-                            "Hover a thumbnail to play a short muted preview after a moment.",
-                        )
-                        .size(11.0)
-                        .color(t::dim_2()),
-                    );
-                    ui.add_space(8.0);
-                    self.streamlink_setting(ui);
-                    ui.add_space(8.0);
-                    self.hardware_decoding_setting(ui);
-                    if self.settings.playback == "mpv" {
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("mpv executable").size(12.0).color(t::dim()));
-                        let width = ui.available_width();
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.settings.mpv_path)
-                                .hint_text("Automatic (recommended)")
-                                .desired_width(width),
-                        );
-                        ui.label(
-                            RichText::new(
-                                "Requires mpv. Leave blank to use a bundled mpv, a Homebrew install, or mpv on PATH. History and resume time still update while MPV plays.",
-                            )
-                            .size(11.0)
-                            .color(t::dim_2()),
-                        );
-                    }
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("Changes apply when you save settings.")
-                            .size(11.0)
-                            .color(t::dim_2()),
-                    );
-                });
+        let width = ui.available_width().min(SETTINGS_WIDTH);
+        ui.allocate_ui_with_layout(Vec2::new(width, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(width);
+            // Checkbox boxes, combo boxes, the slider's rail and text fields
+            // rest in the card's own colour, so on a card they vanished. On
+            // this page only, they take the line colour and fields the
+            // darker panel.
+            let visuals = ui.visuals_mut();
+            visuals.widgets.inactive.bg_fill = t::line();
+            visuals.widgets.inactive.weak_bg_fill = t::line();
+            visuals.extreme_bg_color = t::panel();
+            self.settings_tab_row(ui);
+            ui.add_space(16.0);
+            match self.settings_tab {
+                SettingsTab::Playback => {
+                    self.playback_card(ui);
+                    ui.add_space(SETTINGS_GAP);
+                    self.sponsorblock_card(ui);
+                }
+                SettingsTab::Interface => self.interface_card(ui),
+                // Like the Library card it acts at once, outside "Save
+                // settings", and nothing of it is a setting.
+                SettingsTab::Account => settings_card(ui, |ui| self.account_card(ui)),
+                SettingsTab::Library => {
+                    self.watch_history_card(ui);
+                    ui.add_space(SETTINGS_GAP);
+                    self.library_card(ui);
+                    ui.add_space(SETTINGS_GAP);
+                    self.sync_card(ui);
+                    ui.add_space(SETTINGS_GAP);
+                    self.local_data_card(ui);
+                }
+                SettingsTab::Ai => self.ai_card(ui),
+            }
+        });
+    }
 
-                ui.add_space(14.0);
-
-                // Interface
-                t::card_frame().show(ui, |ui| {
-                    ui.label(RichText::new("Interface").size(14.5).strong());
-                    ui.label(
-                        RichText::new("Small behaviours that change how the app feels.")
-                            .size(11.8)
-                            .color(t::dim_2()),
-                    );
-                    ui.add_space(10.0);
-                    ui.checkbox(
-                        &mut self.settings.gamepad_enabled,
-                        "Enable gamepad controls",
-                    );
-                    ui.label(
-                        RichText::new(
-                            "A, B, X and the D-pad drive playback while a video is open. Applied when you save.",
-                        )
-                        .size(11.0)
-                        .color(t::dim_2()),
-                    );
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("Color theme").size(12.0).color(t::dim()));
-                    let mut appearance = self.settings.appearance;
-                    egui::ComboBox::from_id_salt("appearance").selected_text(appearance.label()).show_ui(ui, |ui| {
-                        for choice in [t::Appearance::RustTube, t::Appearance::Oled, t::Appearance::YouTube] {
-                            ui.selectable_value(&mut appearance, choice, choice.label());
-                        }
-                    });
-                    if appearance != self.settings.appearance {
-                        if self.with_db(|conn| db::set_setting(conn, "appearance", appearance.key()).is_ok()) == Some(true) {
-                            self.settings.appearance = appearance;
-                            appearance.apply(ui.ctx());
-                        } else {
-                            self.toast("Could not save the color theme");
-                        }
+    /// The tabs, and on a tab with settings that wait for it, the Save action
+    /// and the line saying so, at the right end. When the row is too narrow
+    /// for that line it goes under the row, still at the right.
+    fn settings_tab_row(&mut self, ui: &mut Ui) {
+        const NOTE: &str = "Changes apply when you save settings.";
+        let note = || RichText::new(NOTE).size(11.0).color(t::dim_2());
+        let note_width =
+            ui.fonts(|fonts| fonts.layout_no_wrap(NOTE.to_string(), t::regular(11.0), t::dim_2()).size().x);
+        let mut note_below = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for tab in SettingsTab::ALL {
+                if settings_tab_chip(ui, self.settings_tab == tab, tab.label()).clicked() {
+                    self.settings_tab = tab;
+                }
+            }
+            if self.settings_tab.shows_save() {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    if t::accent_button(ui, "Save settings").clicked() {
+                        self.save_settings();
                     }
-                    ui.add_space(10.0);
-                    ui.label(RichText::new("Icon skin").size(12.0).color(t::dim()));
-                    let current_skin = if self.settings.icon_skin.is_empty() {
-                        "RustTube (built-in)".to_string()
-                    } else if self.settings.icon_skin == t::SF_SYMBOLS_ID {
-                        t::SF_SYMBOLS_NAME.to_string()
+                    if ui.available_width() >= note_width + 12.0 {
+                        ui.label(note());
                     } else {
-                        self.skins
-                            .iter()
-                            .find(|skin| skin.id == self.settings.icon_skin)
-                            .map(|skin| skin.name.clone())
-                            .unwrap_or_else(|| {
-                                format!("{} (missing)", self.settings.icon_skin)
-                            })
-                    };
-                    let mut chosen = self.settings.icon_skin.clone();
-                    egui::ComboBox::from_id_salt("icon_skin")
-                        .width(190.0)
-                        .selected_text(current_skin)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut chosen,
-                                String::new(),
-                                "RustTube (built-in)",
-                            );
-                            #[cfg(target_os = "macos")]
-                            ui.selectable_value(
-                                &mut chosen,
-                                t::SF_SYMBOLS_ID.to_string(),
-                                t::SF_SYMBOLS_NAME,
-                            );
-                            for skin in &self.skins {
-                                ui.selectable_value(
-                                    &mut chosen,
-                                    skin.id.clone(),
-                                    skin.name.as_str(),
-                                );
-                            }
-                        });
-                    if chosen != self.settings.icon_skin {
-                        self.settings.icon_skin = chosen;
-                        let skin_id = self.settings.icon_skin.clone();
-                        let _ = self.with_db(|conn| {
-                            db::set_setting(conn, "icon_skin", &skin_id)
-                        });
-                        self.apply_icon_skin(ui.ctx(), true);
+                        note_below = true;
                     }
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if t::quiet_button(ui, "Rescan skins").clicked() {
-                            self.skins = t::scan_skins(&skins_dir());
-                            self.apply_icon_skin(ui.ctx(), true);
-                        }
-                        let path = skins_dir().display().to_string();
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!("Folder: {path}"))
-                                    .size(10.5)
-                                    .color(t::dim_2()),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(path);
-                    });
-                    ui.label(
-                        RichText::new(
-                            "Optional. A folder skin, or the system SF Symbols on macOS; nothing leaves this machine.",
-                        )
-                        .size(11.0)
-                        .color(t::dim_2()),
-                    );
-                    ui.add_space(12.0);
-                    let mut hover = self.settings.sidebar_hover;
-                    if ui.checkbox(&mut hover, "Reveal the sidebar on hover").changed() {
-                        self.settings.sidebar_hover = hover;
-                        self.sidebar_hover = hover;
-                        if !hover {
-                            self.sidebar_reveal = if self.sidebar_visible { 1.0 } else { 0.0 };
-                        }
-                        let _ = self.with_db(|conn| {
-                            db::set_setting(conn, "sidebar_hover", if hover { "1" } else { "0" })
-                        });
-                    }
-                    ui.label(
-                        RichText::new(
-                            "Slides in when the pointer touches the left edge. The top-bar button then pins it open.",
-                        )
-                        .size(11.0)
-                        .color(t::dim_2()),
-                    );
-                    ui.add_space(8.0);
-                    let mut pinned = self.settings.top_bar_pinned;
-                    if ui
-                        .checkbox(&mut pinned, "Keep the top bar and window buttons pinned")
-                        .changed()
-                    {
-                        self.settings.top_bar_pinned = pinned;
-                        self.set_top_bar_pinned(pinned);
-                        let _ = self.with_db(|conn| {
-                            db::set_setting(conn, "top_bar_pinned", if pinned { "1" } else { "0" })
-                        });
-                    }
-                    ui.label(
-                        RichText::new(
-                            "Off, they hide until the pointer touches the top edge of the window.",
-                        )
-                        .size(11.0)
-                        .color(t::dim_2()),
-                    );
-                    ui.add_space(8.0);
-                    let mut zoom = self.settings.watch_zoom;
-                    if ui
-                        .checkbox(&mut zoom, "Expand the thumbnail into the player")
-                        .changed()
-                    {
-                        self.settings.watch_zoom = zoom;
-                        self.watch_zoom = zoom;
-                        if !zoom {
-                            self.opening = None;
-                            self.closing = None;
-                        }
-                        let _ = self.with_db(|conn| {
-                            db::set_setting(conn, "watch_zoom", if zoom { "1" } else { "0" })
-                        });
-                    }
-                    ui.label(
-                        RichText::new(
-                            "Opening a video grows the thumbnail you clicked into the player instead of cutting.",
-                        )
-                        .size(11.0)
-                        .color(t::dim_2()),
-                    );
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("Animation speed").size(12.0).color(t::dim()));
-                    ui.horizontal(|ui| {
-                        for (preset, label) in
-                            [("slow", "Slow"), ("normal", "Normal"), ("fast", "Fast")]
-                        {
-                            let selected = self.settings.anim_speed == preset;
-                            if ui.selectable_label(selected, label).clicked() && !selected {
-                                self.set_anim_speed(preset);
-                            }
-                        }
-                        if self.settings.anim_speed != "normal"
-                            && t::quiet_button(ui, "Reset").clicked()
-                        {
-                            self.set_anim_speed("normal");
-                        }
-                    });
-                    ui.label(
-                        RichText::new(
-                            "Controls the sidebar slide and the video open/close transitions. Normal is the default.",
-                        )
-                        .size(11.0)
-                        .color(t::dim_2()),
-                    );
                 });
+            }
+        });
+        if note_below {
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| ui.label(note()));
+        }
+    }
 
-                ui.add_space(14.0);
-
-                // Watch history
-                t::card_frame().show(ui, |ui| {
-                    // The other cards are stretched by their descriptions.
-                    ui.set_width(ui.available_width());
-                    ui.label(RichText::new("Watch history").size(14.5).strong());
-                    ui.add_space(10.0);
-                    ui.checkbox(
-                        &mut self.settings.history_enabled,
-                        "Record history and watch time",
-                    );
-                });
-
-                ui.add_space(14.0);
-
-                // SponsorBlock
-                t::card_frame().show(ui, |ui| {
-                    ui.label(RichText::new("SponsorBlock").size(14.5).strong());
-                    ui.label(
-                        RichText::new(
-                            "On unless you turn it off. RustTube asks SponsorBlock (sponsor.ajay.app) which parts of the current video are sponsor segments and jumps over them. The request carries the chosen categories and four characters of a hash of the video ID, not the ID itself — no account, history or watch position.",
-                        )
-                        .size(11.8)
-                        .color(t::dim_2()),
-                    );
-                    ui.add_space(10.0);
-                    ui.checkbox(
-                        &mut self.settings.sponsor_enabled,
-                        "Skip sponsor segments automatically",
-                    );
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new("Categories to skip")
-                            .size(12.0)
-                            .color(t::dim()),
-                    );
+    /// The Playback card.
+    fn playback_card(&mut self, ui: &mut Ui) {
+        settings_card(ui, |ui| {
+            ui.label(RichText::new("Playback").size(14.5).strong());
+            ui.label(
+                RichText::new(
+                    "Choose whether video is drawn inside RustTube or opened in a separate mpv window.",
+                )
+                .size(11.8)
+                .color(t::dim_2()),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.selectable_value(
+                    &mut self.settings.playback,
+                    "embedded".to_string(),
+                    "Inside RustTube",
+                );
+                ui.selectable_value(
+                    &mut self.settings.playback,
+                    "mpv".to_string(),
+                    "Separate MPV window",
+                );
+            });
+            if self.settings.playback == "embedded" {
+                ui.add_space(8.0);
+                ui.checkbox(
+                    &mut self.settings.wide_player,
+                    "Full-width player (hide Up next)",
+                );
+                ui.label(
+                    RichText::new(
+                        "Stretch the built-in player across the page and hide the Up next rail.",
+                    )
+                    .size(11.0)
+                    .color(t::dim_2()),
+                );
+            }
+            ui.add_space(10.0);
+            ui.label(RichText::new("Default playback speed").size(12.0).color(t::dim()));
+            let mut speed = self.settings.playback_speed;
+            // The rail rests in the line colour (see view_settings); the part
+            // up to the handle is filled with the accent.
+            let changed = ui
+                .scope(|ui| {
+                    ui.visuals_mut().selection.bg_fill = t::accent();
+                    ui.spacing_mut().slider_width = 260.0;
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.settings.sponsor_categories)
-                            .hint_text("sponsor,selfpromo,intro,outro")
-                            .desired_width(ui.available_width()),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "Comma separated. Common values: sponsor, selfpromo, intro, outro, interaction, filler. Only “skip” segments are used; mute and highlight segments are left alone.",
-                        )
-                        .size(11.0)
-                        .color(t::dim_2()),
-                    );
-                });
-
-                ui.add_space(14.0);
-
-                // AI summaries
-                t::card_frame().show(ui, |ui| {
-                    ui.label(RichText::new("AI summaries").size(14.5).strong());
-                    ui.label(
-                        RichText::new(
-                            "Off by default. When you press Summarize, RustTube sends the video's caption text, title and channel name to the endpoint below. Nothing is sent automatically, and summaries are cached locally.",
-                        )
-                        .size(11.8)
-                        .color(t::dim_2()),
-                    );
-                    ui.add_space(10.0);
-                    ui.checkbox(&mut self.settings.ai_enabled, "Enable AI summaries");
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("Endpoint").size(12.0).color(t::dim()));
-                    let width = ui.available_width();
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.settings.ai_endpoint)
-                            .hint_text("https://api.openai.com/v1")
-                            .desired_width(width),
-                    );
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new("Model").size(12.0).color(t::dim()));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.settings.ai_model)
-                                    .hint_text("gpt-4o-mini")
-                                    .desired_width(220.0),
-                            );
-                        });
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new("API key").size(12.0).color(t::dim()));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.settings.ai_key)
-                                    .password(true)
-                                    .hint_text(if self.settings.has_ai_key {
-                                        "Stored — leave blank to keep"
-                                    } else {
-                                        "sk-…"
-                                    })
-                                    .desired_width(280.0),
-                            );
-                        });
-                    });
-                    ui.label(
-                        RichText::new(
-                            "Stored locally in RustTube's database, never in the synced file. Any OpenAI-compatible API works, including a local server.",
-                        )
-                        .size(11.0)
-                        .color(t::dim_2()),
-                    );
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if t::quiet_button(ui, "Test connection").clicked() {
-                            self.test_ai_connection();
-                        }
-                        match &self.ai_test {
-                            Load::Idle => {
-                                ui.label(
-                                    RichText::new("Sends one short prompt using the key you entered or saved.")
-                                        .size(11.0)
-                                        .color(t::dim_2()),
-                                );
-                            }
-                            Load::Loading => {
-                                ui.spinner();
-                                ui.label(
-                                    RichText::new("Contacting the endpoint…")
-                                        .size(11.0)
-                                        .color(t::dim_2()),
-                                );
-                            }
-                            Load::Ready(reply) => {
-                                ui.label(
-                                    RichText::new(format!("Connected — replied “{reply}”"))
-                                        .size(11.0)
-                                        .color(t::dim()),
-                                );
-                            }
-                            Load::Failed(err) => {
-                                ui.label(
-                                    RichText::new(err).size(11.0).color(t::DANGER),
-                                );
-                            }
-                        }
-                    });
-                });
-
-                ui.add_space(14.0);
-
-                // Sync
-                t::card_frame().show(ui, |ui| {
-                    ui.label(RichText::new("Cross-device sync").size(14.5).strong());
-                    ui.label(
-                        RichText::new(
-                            "Subscriptions, history, watch time, saved videos, playlists and settings are written as one JSON snapshot into storage you control. No account, no server in the middle.",
-                        )
-                        .size(11.8)
-                        .color(t::dim_2()),
-                    );
-                    ui.add_space(12.0);
-
-                    ui.horizontal(|ui| {
-                        for (value, label) in [
-                            ("off", "Off"),
-                            ("cloud", "Cloud account"),
-                            ("folder", "Folder"),
-                            ("rclone", "rclone"),
-                            ("webdav", "WebDAV"),
-                        ] {
+                        egui::Slider::new(&mut speed, 0.25..=4.0)
+                            .suffix("×")
+                            .fixed_decimals(2)
+                            .trailing_fill(true),
+                    )
+                    .changed()
+                })
+                .inner;
+            if changed {
+                self.settings.playback_speed = speed;
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Default quality").size(12.0).color(t::dim()),
+                );
+                let mut quality =
+                    Quality::from_setting(&self.settings.quality);
+                egui::ComboBox::from_id_salt("settings-quality")
+                    .selected_text(quality.label())
+                    .width(130.0)
+                    .show_ui(ui, |ui| {
+                        for option in Quality::ALL {
                             ui.selectable_value(
-                                &mut self.settings.sync_mode,
-                                value.to_string(),
-                                label,
+                                &mut quality,
+                                option,
+                                option.label(),
                             );
                         }
                     });
-                    ui.add_space(10.0);
+                self.settings.quality = quality.setting().to_string();
+            });
+            ui.add_space(8.0);
+            ui.checkbox(
+                &mut self.settings.previews,
+                "Enable thumbnail previews",
+            );
+            ui.label(
+                RichText::new(
+                    "Hover a thumbnail to play a short muted preview after a moment.",
+                )
+                .size(11.0)
+                .color(t::dim_2()),
+            );
+            ui.add_space(8.0);
+            self.streamlink_setting(ui);
+            ui.add_space(8.0);
+            self.hardware_decoding_setting(ui);
+            if self.settings.playback == "mpv" {
+                ui.add_space(8.0);
+                ui.label(RichText::new("mpv executable").size(12.0).color(t::dim()));
+                let width = ui.available_width();
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.mpv_path)
+                        .hint_text("Automatic (recommended)")
+                        .desired_width(width),
+                );
+                ui.label(
+                    RichText::new(
+                        "Requires mpv. Leave blank to use a bundled mpv, a Homebrew install, or mpv on PATH. History and resume time still update while MPV plays.",
+                    )
+                    .size(11.0)
+                    .color(t::dim_2()),
+                );
+            }
+        });
+    }
 
-                    if self.settings.sync_mode == "cloud" {
-                        // List every client RustTube knows. The ones whose
-                        // desktop app is not signed in on this machine stay
-                        // visibly disabled, so they read as "not installed"
-                        // rather than as a build that lacks them.
-                        let clouds = sync::detect_clouds();
-                        ui.label(
-                            RichText::new(
-                                "RustTube writes into the folder a signed-in desktop client already syncs, so only installed clients can be picked here. Folder and WebDAV below work with anything else.",
-                            )
-                            .size(11.8)
+    /// The Interface card.
+    fn interface_card(&mut self, ui: &mut Ui) {
+        settings_card(ui, |ui| {
+            ui.label(RichText::new("Interface").size(14.5).strong());
+            ui.label(
+                RichText::new("Small behaviours that change how the app feels.")
+                    .size(11.8)
+                    .color(t::dim_2()),
+            );
+            ui.add_space(10.0);
+            ui.checkbox(
+                &mut self.settings.gamepad_enabled,
+                "Enable gamepad controls",
+            );
+            ui.label(
+                RichText::new(
+                    "A, B, X and the D-pad drive playback while a video is open. Applied when you save.",
+                )
+                .size(11.0)
+                .color(t::dim_2()),
+            );
+            ui.add_space(12.0);
+            ui.label(RichText::new("Color theme").size(12.0).color(t::dim()));
+            let mut appearance = self.settings.appearance;
+            egui::ComboBox::from_id_salt("appearance").selected_text(appearance.label()).show_ui(ui, |ui| {
+                for choice in [t::Appearance::RustTube, t::Appearance::Oled, t::Appearance::YouTube] {
+                    ui.selectable_value(&mut appearance, choice, choice.label());
+                }
+            });
+            if appearance != self.settings.appearance {
+                if self.with_db(|conn| db::set_setting(conn, "appearance", appearance.key()).is_ok()) == Some(true) {
+                    self.settings.appearance = appearance;
+                    appearance.apply(ui.ctx());
+                } else {
+                    self.toast("Could not save the color theme");
+                }
+            }
+            ui.add_space(10.0);
+            ui.label(RichText::new("Icon skin").size(12.0).color(t::dim()));
+            let current_skin = if self.settings.icon_skin.is_empty() {
+                "RustTube (built-in)".to_string()
+            } else if self.settings.icon_skin == t::SF_SYMBOLS_ID {
+                t::SF_SYMBOLS_NAME.to_string()
+            } else {
+                self.skins
+                    .iter()
+                    .find(|skin| skin.id == self.settings.icon_skin)
+                    .map(|skin| skin.name.clone())
+                    .unwrap_or_else(|| {
+                        format!("{} (missing)", self.settings.icon_skin)
+                    })
+            };
+            let mut chosen = self.settings.icon_skin.clone();
+            egui::ComboBox::from_id_salt("icon_skin")
+                .width(190.0)
+                .selected_text(current_skin)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut chosen,
+                        String::new(),
+                        "RustTube (built-in)",
+                    );
+                    #[cfg(target_os = "macos")]
+                    ui.selectable_value(
+                        &mut chosen,
+                        t::SF_SYMBOLS_ID.to_string(),
+                        t::SF_SYMBOLS_NAME,
+                    );
+                    for skin in &self.skins {
+                        ui.selectable_value(
+                            &mut chosen,
+                            skin.id.clone(),
+                            skin.name.as_str(),
+                        );
+                    }
+                });
+            if chosen != self.settings.icon_skin {
+                self.settings.icon_skin = chosen;
+                let skin_id = self.settings.icon_skin.clone();
+                let _ = self.with_db(|conn| {
+                    db::set_setting(conn, "icon_skin", &skin_id)
+                });
+                self.apply_icon_skin(ui.ctx(), true);
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if t::quiet_button(ui, "Rescan skins").clicked() {
+                    self.skins = t::scan_skins(&skins_dir());
+                    self.apply_icon_skin(ui.ctx(), true);
+                }
+                let path = skins_dir().display().to_string();
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("Folder: {path}"))
+                            .size(10.5)
                             .color(t::dim_2()),
-                        );
-                        ui.add_space(8.0);
-                        let mut chosen: Option<String> = None;
-                        ui.horizontal_wrapped(|ui| {
-                            for (key, label) in sync::supported_clouds() {
-                                let mount = clouds.iter().find(|cloud| cloud.key == key);
-                                let active = self.settings.sync_cloud == key;
-                                let button = ui.add_enabled(
-                                    mount.is_some(),
-                                    egui::Button::new(
-                                        RichText::new(label).size(11.5).color(if active {
-                                            t::text()
-                                        } else if mount.is_some() {
-                                            t::dim()
-                                        } else {
-                                            t::dim_2()
-                                        }),
-                                    )
-                                    .fill(if active { t::panel_2() } else { Color32::TRANSPARENT })
-                                    .stroke(Stroke::new(
-                                        1.0_f32,
-                                        if active { t::accent() } else { t::line() },
-                                    ))
-                                    .corner_radius(CornerRadius::same(t::RADIUS)),
-                                );
-                                let hint = match mount {
-                                    Some(cloud) => cloud.path.display().to_string(),
-                                    None => format!(
-                                        "Install {label} and sign in to its desktop app, then reopen this page."
-                                    ),
-                                };
-                                if button
-                                    .on_hover_text(hint)
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    chosen = Some(key.to_string());
-                                }
-                            }
-                        });
-                        if let Some(key) = chosen {
-                            self.settings.sync_cloud = key;
-                            self.settings.sync_auto = true;
-                            self.save_settings();
-                            self.sync_now();
-                        }
-                        if let Some(path) = sync::cloud_folder(&self.settings.sync_cloud) {
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(path.display().to_string())
-                                    .size(11.0)
-                                    .color(t::dim_2()),
-                            );
-                        }
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(path);
+            });
+            ui.label(
+                RichText::new(
+                    "Optional. A folder skin, or the system SF Symbols on macOS; nothing leaves this machine.",
+                )
+                .size(11.0)
+                .color(t::dim_2()),
+            );
+            ui.add_space(12.0);
+            let mut hover = self.settings.sidebar_hover;
+            if ui.checkbox(&mut hover, "Reveal the sidebar on hover").changed() {
+                self.settings.sidebar_hover = hover;
+                self.sidebar_hover = hover;
+                if !hover {
+                    self.sidebar_reveal = if self.sidebar_visible { 1.0 } else { 0.0 };
+                }
+                let _ = self.with_db(|conn| {
+                    db::set_setting(conn, "sidebar_hover", if hover { "1" } else { "0" })
+                });
+            }
+            ui.label(
+                RichText::new(
+                    "Slides in when the pointer touches the left edge. The top-bar button then pins it open.",
+                )
+                .size(11.0)
+                .color(t::dim_2()),
+            );
+            ui.add_space(8.0);
+            let mut pinned = self.settings.top_bar_pinned;
+            if ui
+                .checkbox(&mut pinned, "Keep the top bar and window buttons pinned")
+                .changed()
+            {
+                self.settings.top_bar_pinned = pinned;
+                self.set_top_bar_pinned(pinned);
+                let _ = self.with_db(|conn| {
+                    db::set_setting(conn, "top_bar_pinned", if pinned { "1" } else { "0" })
+                });
+            }
+            ui.label(
+                RichText::new(
+                    "Off, they hide until the pointer touches the top edge of the window.",
+                )
+                .size(11.0)
+                .color(t::dim_2()),
+            );
+            ui.add_space(8.0);
+            let mut zoom = self.settings.watch_zoom;
+            if ui
+                .checkbox(&mut zoom, "Expand the thumbnail into the player")
+                .changed()
+            {
+                self.settings.watch_zoom = zoom;
+                self.watch_zoom = zoom;
+                if !zoom {
+                    self.opening = None;
+                    self.closing = None;
+                }
+                let _ = self.with_db(|conn| {
+                    db::set_setting(conn, "watch_zoom", if zoom { "1" } else { "0" })
+                });
+            }
+            ui.label(
+                RichText::new(
+                    "Opening a video grows the thumbnail you clicked into the player instead of cutting.",
+                )
+                .size(11.0)
+                .color(t::dim_2()),
+            );
+            ui.add_space(12.0);
+            ui.label(RichText::new("Animation speed").size(12.0).color(t::dim()));
+            ui.horizontal(|ui| {
+                for (preset, label) in
+                    [("slow", "Slow"), ("normal", "Normal"), ("fast", "Fast")]
+                {
+                    let selected = self.settings.anim_speed == preset;
+                    if ui.selectable_label(selected, label).clicked() && !selected {
+                        self.set_anim_speed(preset);
                     }
+                }
+                if self.settings.anim_speed != "normal"
+                    && t::quiet_button(ui, "Reset").clicked()
+                {
+                    self.set_anim_speed("normal");
+                }
+            });
+            ui.label(
+                RichText::new(
+                    "Controls the sidebar slide and the video open/close transitions. Normal is the default.",
+                )
+                .size(11.0)
+                .color(t::dim_2()),
+            );
+        });
+    }
 
-                    if self.settings.sync_mode == "folder" {
-                        ui.label(
-                            RichText::new("Folder kept in sync by iCloud Drive, OneDrive, Dropbox…")
-                                .size(12.0)
-                                .color(t::dim()),
-                        );
-                        let width = ui.available_width();
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.settings.sync_folder)
-                                .hint_text("~/Library/Mobile Documents/com~apple~CloudDocs/RustTube")
-                                .desired_width(width),
-                        );
-                        let presets = sync::presets();
-                        if !presets.is_empty() {
-                            ui.horizontal_wrapped(|ui| {
-                                for preset in presets {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(preset.label).size(11.5).color(t::dim()),
-                                            )
-                                            .fill(Color32::TRANSPARENT)
-                                            .stroke(Stroke::new(1.0_f32, t::line()))
-                                            .corner_radius(CornerRadius::same(t::RADIUS)),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .clicked()
-                                    {
-                                        self.settings.sync_folder = preset.path;
-                                    }
-                                }
-                            });
-                        }
-                    }
+    /// The Watch history card.
+    fn watch_history_card(&mut self, ui: &mut Ui) {
+        settings_card(ui, |ui| {
+            ui.label(RichText::new("Watch history").size(14.5).strong());
+            ui.add_space(10.0);
+            ui.checkbox(
+                &mut self.settings.history_enabled,
+                "Record history and watch time",
+            );
+        });
+    }
 
-                    if self.settings.sync_mode == "webdav" {
-                        ui.label(RichText::new("WebDAV address").size(12.0).color(t::dim()));
-                        let width = ui.available_width();
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.settings.webdav_url)
-                                .hint_text("https://cloud.example.com/remote.php/dav/files/you/RustTube")
-                                .desired_width(width),
-                        );
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new("Username").size(12.0).color(t::dim()));
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.settings.webdav_user)
-                                        .desired_width(240.0),
-                                );
-                            });
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new("Password").size(12.0).color(t::dim()));
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.settings.webdav_pass)
-                                        .password(true)
-                                        .hint_text(if self.settings.has_password {
-                                            "Stored — leave blank to keep"
-                                        } else {
-                                            "App password"
-                                        })
-                                        .desired_width(240.0),
-                                );
-                            });
-                        });
+    /// The SponsorBlock card.
+    fn sponsorblock_card(&mut self, ui: &mut Ui) {
+        settings_card(ui, |ui| {
+            ui.label(RichText::new("SponsorBlock").size(14.5).strong());
+            ui.label(
+                RichText::new(
+                    "On unless you turn it off. RustTube asks SponsorBlock (sponsor.ajay.app) which parts of the current video are sponsor segments and jumps over them. The request carries the chosen categories and four characters of a hash of the video ID, not the ID itself — no account, history or watch position.",
+                )
+                .size(11.8)
+                .color(t::dim_2()),
+            );
+            ui.add_space(10.0);
+            ui.checkbox(
+                &mut self.settings.sponsor_enabled,
+                "Skip sponsor segments automatically",
+            );
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("Categories to skip")
+                    .size(12.0)
+                    .color(t::dim()),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.settings.sponsor_categories)
+                    .hint_text("sponsor,selfpromo,intro,outro")
+                    .desired_width(ui.available_width()),
+            );
+            ui.label(
+                RichText::new(
+                    "Comma separated. Common values: sponsor, selfpromo, intro, outro, interaction, filler. Only “skip” segments are used; mute and highlight segments are left alone.",
+                )
+                .size(11.0)
+                .color(t::dim_2()),
+            );
+        });
+    }
+
+    /// The AI summaries card.
+    fn ai_card(&mut self, ui: &mut Ui) {
+        settings_card(ui, |ui| {
+            ui.label(RichText::new("AI summaries").size(14.5).strong());
+            ui.label(
+                RichText::new(
+                    "Off by default. When you press Summarize, RustTube sends the video's caption text, title and channel name to the endpoint below. Nothing is sent automatically, and summaries are cached locally.",
+                )
+                .size(11.8)
+                .color(t::dim_2()),
+            );
+            ui.add_space(10.0);
+            ui.checkbox(&mut self.settings.ai_enabled, "Enable AI summaries");
+            ui.add_space(8.0);
+            ui.label(RichText::new("Endpoint").size(12.0).color(t::dim()));
+            let width = ui.available_width();
+            ui.add(
+                egui::TextEdit::singleline(&mut self.settings.ai_endpoint)
+                    .hint_text("https://api.openai.com/v1")
+                    .desired_width(width),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Model").size(12.0).color(t::dim()));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings.ai_model)
+                            .hint_text("gpt-4o-mini")
+                            .desired_width(220.0),
+                    );
+                });
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("API key").size(12.0).color(t::dim()));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings.ai_key)
+                            .password(true)
+                            .hint_text(if self.settings.has_ai_key {
+                                "Stored — leave blank to keep"
+                            } else {
+                                "sk-…"
+                            })
+                            .desired_width(280.0),
+                    );
+                });
+            });
+            ui.label(
+                RichText::new(
+                    "Stored locally in RustTube's database, never in the synced file. Any OpenAI-compatible API works, including a local server.",
+                )
+                .size(11.0)
+                .color(t::dim_2()),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if t::quiet_button(ui, "Test connection").clicked() {
+                    self.test_ai_connection();
+                }
+                match &self.ai_test {
+                    Load::Idle => {
                         ui.label(
-                            RichText::new("Stored locally in RustTube's database, never in the synced file.")
+                            RichText::new("Sends one short prompt using the key you entered or saved.")
                                 .size(11.0)
                                 .color(t::dim_2()),
                         );
                     }
-
-                    if self.settings.sync_mode == "rclone" {
-                        ui.label(RichText::new("rclone remote").size(12.0).color(t::dim()));
-                        if !self.settings.rclone_remotes.is_empty() {
-                            let remotes = self.settings.rclone_remotes.clone();
-                            let current = self.settings.sync_rclone.clone();
-                            let mut chosen: Option<String> = None;
-                            ui.horizontal_wrapped(|ui| {
-                                for name in remotes {
-                                    let path = format!("{name}:RustTube");
-                                    let active = current == path;
-                                    let button = ui.add(
-                                        egui::Button::new(
-                                            RichText::new(&name).size(11.5).color(if active {
-                                                t::text()
-                                            } else {
-                                                t::dim()
-                                            }),
-                                        )
-                                        .fill(if active { t::panel_2() } else { Color32::TRANSPARENT })
-                                        .stroke(Stroke::new(
-                                            1.0_f32,
-                                            if active { t::accent() } else { t::line() },
-                                        ))
-                                        .corner_radius(CornerRadius::same(t::RADIUS)),
-                                    );
-                                    if button
-                                        .on_hover_text(format!("Keep the snapshot in {path}"))
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .clicked()
-                                    {
-                                        chosen = Some(path);
-                                    }
-                                }
-                            });
-                            if let Some(path) = chosen {
-                                self.settings.sync_rclone = path;
-                                self.save_settings();
-                                self.sync_now();
-                            }
-                        }
-                        let width = ui.available_width();
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.settings.sync_rclone)
-                                .hint_text("mega:RustTube")
-                                .desired_width(width),
-                        );
+                    Load::Loading => {
+                        ui.spinner();
                         ui.label(
-                            RichText::new(
-                                "One-time setup per machine: run the wizard, choose a new remote, name it mega, pick MEGA, then enter your email, password and 2FA code. RustTube writes rusttube-sync.json into that remote.",
+                            RichText::new("Contacting the endpoint…")
+                                .size(11.0)
+                                .color(t::dim_2()),
+                        );
+                    }
+                    Load::Ready(reply) => {
+                        ui.label(
+                            RichText::new(format!("Connected — replied “{reply}”"))
+                                .size(11.0)
+                                .color(t::dim()),
+                        );
+                    }
+                    Load::Failed(err) => {
+                        ui.label(
+                            RichText::new(err).size(11.0).color(t::DANGER),
+                        );
+                    }
+                }
+            });
+        });
+    }
+
+    /// The Cross-device sync card.
+    fn sync_card(&mut self, ui: &mut Ui) {
+        settings_card(ui, |ui| {
+            ui.label(RichText::new("Cross-device sync").size(14.5).strong());
+            ui.label(
+                RichText::new(
+                    "Subscriptions, history, watch time, saved videos, playlists and settings are written as one JSON snapshot into storage you control. No account, no server in the middle.",
+                )
+                .size(11.8)
+                .color(t::dim_2()),
+            );
+            ui.add_space(12.0);
+
+            ui.horizontal(|ui| {
+                for (value, label) in [
+                    ("off", "Off"),
+                    ("cloud", "Cloud account"),
+                    ("folder", "Folder"),
+                    ("rclone", "rclone"),
+                    ("webdav", "WebDAV"),
+                ] {
+                    ui.selectable_value(
+                        &mut self.settings.sync_mode,
+                        value.to_string(),
+                        label,
+                    );
+                }
+            });
+            ui.add_space(10.0);
+
+            if self.settings.sync_mode == "cloud" {
+                // List every client RustTube knows. The ones whose
+                // desktop app is not signed in on this machine stay
+                // visibly disabled, so they read as "not installed"
+                // rather than as a build that lacks them.
+                let clouds = sync::detect_clouds();
+                ui.label(
+                    RichText::new(
+                        "RustTube writes into the folder a signed-in desktop client already syncs, so only installed clients can be picked here. Folder and WebDAV below work with anything else.",
+                    )
+                    .size(11.8)
+                    .color(t::dim_2()),
+                );
+                ui.add_space(8.0);
+                let mut chosen: Option<String> = None;
+                ui.horizontal_wrapped(|ui| {
+                    for (key, label) in sync::supported_clouds() {
+                        let mount = clouds.iter().find(|cloud| cloud.key == key);
+                        let active = self.settings.sync_cloud == key;
+                        let button = ui.add_enabled(
+                            mount.is_some(),
+                            egui::Button::new(
+                                RichText::new(label).size(11.5).color(if active {
+                                    t::text()
+                                } else if mount.is_some() {
+                                    t::dim()
+                                } else {
+                                    t::dim_2()
+                                }),
                             )
+                            .fill(if active { t::panel_2() } else { Color32::TRANSPARENT })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if active { t::accent() } else { t::line() },
+                            ))
+                            .corner_radius(CornerRadius::same(t::RADIUS)),
+                        );
+                        let hint = match mount {
+                            Some(cloud) => cloud.path.display().to_string(),
+                            None => format!(
+                                "Install {label} and sign in to its desktop app, then reopen this page."
+                            ),
+                        };
+                        if button
+                            .on_hover_text(hint)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            chosen = Some(key.to_string());
+                        }
+                    }
+                });
+                if let Some(key) = chosen {
+                    self.settings.sync_cloud = key;
+                    self.settings.sync_auto = true;
+                    self.save_settings();
+                    self.sync_now();
+                }
+                if let Some(path) = sync::cloud_folder(&self.settings.sync_cloud) {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(path.display().to_string())
                             .size(11.0)
                             .color(t::dim_2()),
-                        );
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            if t::quiet_button(ui, "Set up in Terminal").clicked() {
-                                self.open_rclone_setup();
-                            }
-                            if t::quiet_button(ui, "Refresh").clicked() {
-                                self.settings.rclone_ok = sync::rclone_works();
-                                self.settings.rclone_remotes = sync::rclone_remotes();
-                                if self.settings.sync_rclone.trim().is_empty()
-                                    && self.settings.rclone_remotes.len() == 1
-                                {
-                                    if let Some(name) = self.settings.rclone_remotes.first().cloned() {
-                                        self.settings.sync_rclone = format!("{name}:RustTube");
-                                    }
-                                }
-                            }
-                            let binary = sync::rclone_binary();
-                            ui.label(
-                                RichText::new(if self.settings.rclone_ok {
-                                    format!("rclone found at {}", binary.display())
-                                } else {
-                                    format!("rclone not found at {}", binary.display())
-                                })
-                                .size(11.0)
-                                .color(if self.settings.rclone_ok { t::dim_2() } else { t::DANGER }),
-                            );
-                        });
-                    }
+                    );
+                }
+            }
 
-                    ui.add_space(8.0);
-                    ui.checkbox(&mut self.settings.sync_auto, "Sync automatically");
-
-                    ui.add_space(6.0);
-                    let (state, color, tick) = self.sync_state();
-                    let detail = if !self.sync_status.last_error.is_empty() {
-                        self.sync_status.last_error.clone()
-                    } else if self.sync_status.last_at > 0 {
-                        format!(
-                            "Last synced {} · {}",
-                            t::format_relative(self.sync_status.last_at),
-                            self.sync_status.target
-                        )
-                    } else if self.sync_status.enabled {
-                        format!("Through {}", self.sync_status.target)
-                    } else if self.sync_status.mode.is_empty() || self.sync_status.mode == "off" {
-                        "Everything stays on this device.".to_string()
-                    } else {
-                        self.sync_status.target.clone()
-                    };
+            if self.settings.sync_mode == "folder" {
+                ui.label(
+                    RichText::new("Folder kept in sync by iCloud Drive, OneDrive, Dropbox…")
+                        .size(12.0)
+                        .color(t::dim()),
+                );
+                let width = ui.available_width();
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.sync_folder)
+                        .hint_text("~/Library/Mobile Documents/com~apple~CloudDocs/RustTube")
+                        .desired_width(width),
+                );
+                let presets = sync::presets();
+                if !presets.is_empty() {
                     ui.horizontal_wrapped(|ui| {
-                        Self::sync_state_icon(ui, tick, color);
-                        ui.label(RichText::new(state).size(11.5).strong().color(color));
-                        ui.label(RichText::new(detail).size(11.5).color(t::dim_2()));
-                    });
-
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if t::accent_button(ui, "Save settings").clicked() {
-                            self.save_settings();
+                        for preset in presets {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(preset.label).size(11.5).color(t::dim()),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::new(1.0_f32, t::line()))
+                                    .corner_radius(CornerRadius::same(t::RADIUS)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.settings.sync_folder = preset.path;
+                            }
                         }
-                        if t::quiet_button(ui, if self.sync_busy { "Syncing…" } else { "Sync now" })
-                            .clicked()
-                            && !self.sync_busy
+                    });
+                }
+            }
+
+            if self.settings.sync_mode == "webdav" {
+                ui.label(RichText::new("WebDAV address").size(12.0).color(t::dim()));
+                let width = ui.available_width();
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.webdav_url)
+                        .hint_text("https://cloud.example.com/remote.php/dav/files/you/RustTube")
+                        .desired_width(width),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Username").size(12.0).color(t::dim()));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.settings.webdav_user)
+                                .desired_width(240.0),
+                        );
+                    });
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Password").size(12.0).color(t::dim()));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.settings.webdav_pass)
+                                .password(true)
+                                .hint_text(if self.settings.has_password {
+                                    "Stored — leave blank to keep"
+                                } else {
+                                    "App password"
+                                })
+                                .desired_width(240.0),
+                        );
+                    });
+                });
+                ui.label(
+                    RichText::new("Stored locally in RustTube's database, never in the synced file.")
+                        .size(11.0)
+                        .color(t::dim_2()),
+                );
+            }
+
+            if self.settings.sync_mode == "rclone" {
+                ui.label(RichText::new("rclone remote").size(12.0).color(t::dim()));
+                if !self.settings.rclone_remotes.is_empty() {
+                    let remotes = self.settings.rclone_remotes.clone();
+                    let current = self.settings.sync_rclone.clone();
+                    let mut chosen: Option<String> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for name in remotes {
+                            let path = format!("{name}:RustTube");
+                            let active = current == path;
+                            let button = ui.add(
+                                egui::Button::new(
+                                    RichText::new(&name).size(11.5).color(if active {
+                                        t::text()
+                                    } else {
+                                        t::dim()
+                                    }),
+                                )
+                                .fill(if active { t::panel_2() } else { Color32::TRANSPARENT })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if active { t::accent() } else { t::line() },
+                                ))
+                                .corner_radius(CornerRadius::same(t::RADIUS)),
+                            );
+                            if button
+                                .on_hover_text(format!("Keep the snapshot in {path}"))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                chosen = Some(path);
+                            }
+                        }
+                    });
+                    if let Some(path) = chosen {
+                        self.settings.sync_rclone = path;
+                        self.save_settings();
+                        self.sync_now();
+                    }
+                }
+                let width = ui.available_width();
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.sync_rclone)
+                        .hint_text("mega:RustTube")
+                        .desired_width(width),
+                );
+                ui.label(
+                    RichText::new(
+                        "One-time setup per machine: run the wizard, choose a new remote, name it mega, pick MEGA, then enter your email, password and 2FA code. RustTube writes rusttube-sync.json into that remote.",
+                    )
+                    .size(11.0)
+                    .color(t::dim_2()),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if t::quiet_button(ui, "Set up in Terminal").clicked() {
+                        self.open_rclone_setup();
+                    }
+                    if t::quiet_button(ui, "Refresh").clicked() {
+                        self.settings.rclone_ok = sync::rclone_works();
+                        self.settings.rclone_remotes = sync::rclone_remotes();
+                        if self.settings.sync_rclone.trim().is_empty()
+                            && self.settings.rclone_remotes.len() == 1
                         {
-                            self.sync_now();
-                        }
-                    });
-                });
-
-                ui.add_space(14.0);
-
-                // Library. Its buttons act at once: nothing here waits for
-                // "Save settings".
-                t::card_frame().show(ui, |ui| {
-                    ui.label(RichText::new("Library").size(14.5).strong());
-                    ui.label(
-                        RichText::new(
-                            "Bring your subscriptions over from YouTube: export “YouTube and YouTube Music” at takeout.google.com, then choose the zip or its subscriptions.csv. A library file holds your subscriptions, history, saved videos and playlists, to keep as a backup or move to another install.",
-                        )
-                        .size(11.8)
-                        .color(t::dim_2()),
-                    );
-                    ui.add_space(10.0);
-                    ui.add_enabled_ui(!self.library_busy, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            for (label, job) in [
-                                ("Import from Google Takeout…", LibraryJob::Takeout),
-                                ("Export library…", LibraryJob::Export),
-                                ("Import library…", LibraryJob::Import),
-                            ] {
-                                if t::quiet_button(ui, label).clicked() {
-                                    self.start_library_job(job);
-                                }
+                            if let Some(name) = self.settings.rclone_remotes.first().cloned() {
+                                self.settings.sync_rclone = format!("{name}:RustTube");
                             }
-                        });
-                    });
-                    if let Some(note) = &self.library_note {
-                        let (line, color) = match note {
-                            Ok(line) => (line, t::text()),
-                            Err(line) => (line, t::DANGER),
-                        };
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(line).size(11.5).color(color));
+                        }
                     }
-                    ui.add_space(8.0);
+                    let binary = sync::rclone_binary();
                     ui.label(
-                        RichText::new(
-                            "Importing a library merges it with what is already here, and cannot bring back something deleted after the backup was made.",
-                        )
+                        RichText::new(if self.settings.rclone_ok {
+                            format!("rclone found at {}", binary.display())
+                        } else {
+                            format!("rclone not found at {}", binary.display())
+                        })
                         .size(11.0)
-                        .color(t::dim_2()),
+                        .color(if self.settings.rclone_ok { t::dim_2() } else { t::DANGER }),
                     );
                 });
+            }
 
-                ui.add_space(14.0);
+            ui.add_space(8.0);
+            ui.checkbox(&mut self.settings.sync_auto, "Sync automatically");
 
-                // Account. Like the Library card it acts at once, outside
-                // "Save settings", and nothing of it is a setting.
-                t::card_frame().show(ui, |ui| self.account_card(ui));
+            ui.add_space(6.0);
+            let (state, color, tick) = self.sync_state();
+            let detail = if !self.sync_status.last_error.is_empty() {
+                self.sync_status.last_error.clone()
+            } else if self.sync_status.last_at > 0 {
+                format!(
+                    "Last synced {} · {}",
+                    t::format_relative(self.sync_status.last_at),
+                    self.sync_status.target
+                )
+            } else if self.sync_status.enabled {
+                format!("Through {}", self.sync_status.target)
+            } else if self.sync_status.mode.is_empty() || self.sync_status.mode == "off" {
+                "Everything stays on this device.".to_string()
+            } else {
+                self.sync_status.target.clone()
+            };
+            ui.horizontal_wrapped(|ui| {
+                Self::sync_state_icon(ui, tick, color);
+                ui.label(RichText::new(state).size(11.5).strong().color(color));
+                ui.label(RichText::new(detail).size(11.5).color(t::dim_2()));
+            });
 
-                ui.add_space(14.0);
+            ui.add_space(10.0);
+            // "Save settings" for the choices above is in the tab row.
+            ui.horizontal(|ui| {
+                if t::quiet_button(ui, if self.sync_busy { "Syncing…" } else { "Sync now" })
+                    .clicked()
+                    && !self.sync_busy
+                {
+                    self.sync_now();
+                }
+            });
+        });
+    }
 
-                // Local data
-                t::card_frame().show(ui, |ui| {
-                    ui.label(RichText::new("Local data").size(14.5).strong());
-                    ui.add_space(6.0);
-                    for (label, value) in [
-                        ("Database", self.db_path.display().to_string()),
-                        ("Device ID", self.device.clone()),
-                        ("App version", update::current_version()),
+    /// The Library card. Its buttons act at once: nothing here waits for
+    /// "Save settings".
+    fn library_card(&mut self, ui: &mut Ui) {
+        settings_card(ui, |ui| {
+            ui.label(RichText::new("Library").size(14.5).strong());
+            ui.label(
+                RichText::new(
+                    "Bring your subscriptions over from YouTube: export “YouTube and YouTube Music” at takeout.google.com, then choose the zip or its subscriptions.csv. A library file holds your subscriptions, history, saved videos and playlists, to keep as a backup or move to another install.",
+                )
+                .size(11.8)
+                .color(t::dim_2()),
+            );
+            ui.add_space(10.0);
+            ui.add_enabled_ui(!self.library_busy, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (label, job) in [
+                        ("Import from Google Takeout…", LibraryJob::Takeout),
+                        ("Export library…", LibraryJob::Export),
+                        ("Import library…", LibraryJob::Import),
                     ] {
-                        ui.horizontal(|ui| {
-                            ui.add_sized(
-                                [110.0, 16.0],
-                                egui::Label::new(RichText::new(label).size(11.5).color(t::dim_2())),
-                            );
-                            ui.add(
-                                egui::Label::new(RichText::new(value).size(11.5).color(t::dim()))
-                                    .truncate(),
-                            );
-                        });
+                        if t::quiet_button(ui, label).clicked() {
+                            self.start_library_job(job);
+                        }
                     }
-                    ui.add_space(10.0);
-                    let (status, color) = match &self.update {
-                        UpdateState::Idle => ("Updates are checked once a day.".to_string(), t::dim_2()),
-                        UpdateState::Checking => ("Checking for updates…".to_string(), t::dim()),
-                        UpdateState::Current => (
-                            format!("RustTube {} is the latest version.", update::current_version()),
-                            t::dim(),
-                        ),
-                        UpdateState::Available(release) => (
-                            format!("RustTube {} is available.", release.version),
-                            t::text(),
-                        ),
-                        UpdateState::Installing => ("Installing the update…".to_string(), t::dim()),
-                        UpdateState::Downloading => ("Downloading the update…".to_string(), t::dim()),
-                        UpdateState::Ready => ("Installed. Restarting…".to_string(), t::dim()),
-                        UpdateState::Downloaded(path) => (
-                            format!("Saved to {}", path.display()),
-                            t::dim(),
-                        ),
-                        UpdateState::Failed { err, .. } => (err.clone(), t::DANGER),
-                    };
-                    ui.label(RichText::new(status).size(11.5).color(color));
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        let busy = matches!(
-                            self.update,
-                            UpdateState::Checking | UpdateState::Installing | UpdateState::Downloading
-                        );
-                        let check = t::quiet_button(
-                            ui,
-                            if matches!(self.update, UpdateState::Checking) {
-                                "Checking…"
-                            } else {
-                                "Check for updates"
-                            },
-                        );
-                        if check.clicked() && !busy {
-                            self.check_updates();
-                        }
-                        if self.update.installable().is_some() {
-                            let label = if update::can_self_install() {
-                                "Update & restart"
-                            } else {
-                                "Download update"
-                            };
-                            if t::accent_button(ui, label).clicked() {
-                                self.install_update();
-                            }
-                        }
-                    });
-                    ui.add_space(6.0);
-                    ui.checkbox(
-                        &mut self.settings.auto_update,
-                        "Check for updates automatically",
+                });
+            });
+            if let Some(note) = &self.library_note {
+                let (line, color) = match note {
+                    Ok(line) => (line, t::text()),
+                    Err(line) => (line, t::DANGER),
+                };
+                ui.add_space(6.0);
+                ui.label(RichText::new(line).size(11.5).color(color));
+            }
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(
+                    "Importing a library merges it with what is already here, and cannot bring back something deleted after the backup was made.",
+                )
+                .size(11.0)
+                .color(t::dim_2()),
+            );
+        });
+    }
+
+    /// The Local data card.
+    fn local_data_card(&mut self, ui: &mut Ui) {
+        settings_card(ui, |ui| {
+            ui.label(RichText::new("Local data").size(14.5).strong());
+            ui.add_space(6.0);
+            for (label, value) in [
+                ("Database", self.db_path.display().to_string()),
+                ("Device ID", self.device.clone()),
+                ("App version", update::current_version()),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [110.0, 16.0],
+                        egui::Label::new(RichText::new(label).size(11.5).color(t::dim_2())),
                     );
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(
-                            "Sync copies subscriptions, history, watch time, saved videos, playlists and UI/playback settings. Credentials and device-only state such as volume stay here.",
-                        )
-                        .size(11.0)
-                        .color(t::dim_2()),
+                    ui.add(
+                        egui::Label::new(RichText::new(value).size(11.5).color(t::dim()))
+                            .truncate(),
                     );
                 });
-            },
-        );
+            }
+            ui.add_space(10.0);
+            let (status, color) = match &self.update {
+                UpdateState::Idle => ("Updates are checked once a day.".to_string(), t::dim_2()),
+                UpdateState::Checking => ("Checking for updates…".to_string(), t::dim()),
+                UpdateState::Current => (
+                    format!("RustTube {} is the latest version.", update::current_version()),
+                    t::dim(),
+                ),
+                UpdateState::Available(release) => (
+                    format!("RustTube {} is available.", release.version),
+                    t::text(),
+                ),
+                UpdateState::Installing => ("Installing the update…".to_string(), t::dim()),
+                UpdateState::Downloading => ("Downloading the update…".to_string(), t::dim()),
+                UpdateState::Ready => ("Installed. Restarting…".to_string(), t::dim()),
+                UpdateState::Downloaded(path) => (
+                    format!("Saved to {}", path.display()),
+                    t::dim(),
+                ),
+                UpdateState::Failed { err, .. } => (err.clone(), t::DANGER),
+            };
+            ui.label(RichText::new(status).size(11.5).color(color));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let busy = matches!(
+                    self.update,
+                    UpdateState::Checking | UpdateState::Installing | UpdateState::Downloading
+                );
+                let check = t::quiet_button(
+                    ui,
+                    if matches!(self.update, UpdateState::Checking) {
+                        "Checking…"
+                    } else {
+                        "Check for updates"
+                    },
+                );
+                if check.clicked() && !busy {
+                    self.check_updates();
+                }
+                if self.update.installable().is_some() {
+                    let label = if update::can_self_install() {
+                        "Update & restart"
+                    } else {
+                        "Download update"
+                    };
+                    if t::accent_button(ui, label).clicked() {
+                        self.install_update();
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.checkbox(
+                &mut self.settings.auto_update,
+                "Check for updates automatically",
+            );
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(
+                    "Sync copies subscriptions, history, watch time, saved videos, playlists and UI/playback settings. Credentials and device-only state such as volume stay here.",
+                )
+                .size(11.0)
+                .color(t::dim_2()),
+            );
+        });
     }
 
     // ------------------------------------------------------------------ shared
@@ -10256,6 +10398,7 @@ impl App {
     fn leave_sign_in_page(&mut self) {
         if self.route == Route::SignIn {
             self.route = Route::Settings;
+            self.settings_tab = SettingsLink::Account.tab();
             self.ensure_loaded();
         }
     }
@@ -10689,8 +10832,50 @@ fn gated_button(ui: &mut Ui, label: &str, reason: Option<&str>) -> bool {
     }
 }
 
+/// The widest the Settings column grows, so its lines stay readable.
+const SETTINGS_WIDTH: f32 = 820.0;
+/// The space between two cards of a Settings tab.
+const SETTINGS_GAP: f32 = 12.0;
+
+/// A Settings card. Every card fills the column, so the cards of a tab share
+/// one width and their help lines wrap inside them.
+fn settings_card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    t::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        add(ui);
+    });
+}
+
+/// One tab of the Settings tab row: the playback menu's choice chip, a size
+/// up to sit under a page heading. It is a button, so Tab reaches it and
+/// Enter or Space picks it, like the app's other chips.
+fn settings_tab_chip(ui: &mut Ui, selected: bool, label: &str) -> egui::Response {
+    let text = RichText::new(label)
+        .font(if selected { t::semibold(13.0) } else { t::medium(13.0) })
+        .color(if selected { Color32::WHITE } else { t::dim() });
+    ui.add(
+        egui::Button::new(text)
+            .fill(if selected { t::accent() } else { Color32::from_white_alpha(8) })
+            .stroke(if selected { Stroke::NONE } else { Stroke::new(1.0_f32, Color32::from_white_alpha(16)) })
+            .corner_radius(CornerRadius::same(6))
+            .min_size(Vec2::new(0.0, 30.0)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The Settings tab `RUSTTUBE_START=settings:<tab>` names, such as
+/// `settings:ai`. Plain `settings` names none, and the page opens on its
+/// remembered tab.
+fn start_settings_tab(value: &str) -> Option<SettingsTab> {
+    match value.trim().split_once(':') {
+        Some(("settings", tab)) => SettingsTab::from_id(tab),
+        _ => None,
+    }
+}
+
 /// The page `RUSTTUBE_START` names: `channel:<id>`, `playlist:<id>`,
-/// `video:<id>`, or one of the pages that need no id. Anything else is ignored.
+/// `video:<id>`, `settings:<tab>`, or one of the pages that need no id.
+/// Anything else is ignored.
 fn start_route(value: &str) -> Option<Route> {
     let value = value.trim();
     match value.split_once(':') {
@@ -10699,6 +10884,7 @@ fn start_route(value: &str) -> Option<Route> {
             Some(Route::RemotePlaylist(id.to_string()))
         }
         Some(("video", id)) if rusttube_youtube::is_video_id(id) => Some(Route::Watch(id.to_string())),
+        Some(("settings", tab)) if SettingsTab::from_id(tab).is_some() => Some(Route::Settings),
         Some(_) => None,
         None => match value {
             "settings" => Some(Route::Settings),
@@ -11229,6 +11415,49 @@ mod tests {
         assert!(start_route(" settings ") == Some(Route::Settings));
         assert!(start_route("signin") == Some(Route::SignIn));
         assert!(start_route("signin:x").is_none());
+        for tab in ["playback", "interface", "account", "library", "ai"] {
+            assert!(start_route(&format!("settings:{tab}")) == Some(Route::Settings), "{tab}");
+        }
+    }
+
+    #[test]
+    fn the_start_route_opens_the_settings_tab_it_names() {
+        assert_eq!(start_settings_tab("settings:playback"), Some(SettingsTab::Playback));
+        assert_eq!(start_settings_tab("settings:interface"), Some(SettingsTab::Interface));
+        assert_eq!(start_settings_tab("settings:account"), Some(SettingsTab::Account));
+        assert_eq!(start_settings_tab("settings:library"), Some(SettingsTab::Library));
+        assert_eq!(start_settings_tab(" settings:ai "), Some(SettingsTab::Ai));
+        // Plain "settings" keeps the remembered tab.
+        assert_eq!(start_settings_tab("settings"), None);
+        for value in ["settings:extra", "settings:", "settings:AI", "video:ai", "history"] {
+            assert_eq!(start_settings_tab(value), None, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn every_settings_tab_id_round_trips() {
+        for tab in SettingsTab::ALL {
+            assert_eq!(SettingsTab::from_id(tab.id()), Some(tab));
+        }
+        assert_eq!(SettingsTab::from_id("extra"), None);
+        assert_eq!(SettingsTab::from_id(""), None);
+    }
+
+    #[test]
+    fn a_link_into_settings_opens_the_tab_it_is_about() {
+        assert_eq!(SettingsLink::AiSummaries.tab(), SettingsTab::Ai);
+        assert_eq!(SettingsLink::Account.tab(), SettingsTab::Account);
+        assert_eq!(SettingsLink::Sync.tab(), SettingsTab::Library);
+        assert_eq!(SettingsLink::Update.tab(), SettingsTab::Library);
+    }
+
+    #[test]
+    fn only_tabs_with_draft_settings_show_the_save_action() {
+        assert!(SettingsTab::Playback.shows_save());
+        assert!(SettingsTab::Interface.shows_save());
+        assert!(SettingsTab::Library.shows_save());
+        assert!(SettingsTab::Ai.shows_save());
+        assert!(!SettingsTab::Account.shows_save());
     }
 
     #[test]

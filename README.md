@@ -110,7 +110,7 @@ honestly — watch time only accrues while mpv reports playing. The video surfac
 itself is clickable, and its overlay has a slim seek bar with a hover timestamp,
 play/pause, 10-second skips, mute, fullscreen and a **Playback settings** menu
 for volume, quality and speed. The bookmark menu saves videos or adds them to a
-playlist. The wide-player toggle lives in Settings. Speed, mute and quality
+playlist. The wide-player toggle lives in Settings > Playback. Speed, mute and quality
 persist in the settings table. When YouTube's watch page cannot be read or has
 no description, RustTube asks the bundled yt-dlp for public metadata without
 interrupting playback.
@@ -310,7 +310,7 @@ macOS).
 
 Released builds update themselves. Once a day RustTube asks GitHub for the
 newest release and, when it is newer, shows an **Update** button in the top bar
-and in Settings > Local data.
+and in Settings > Library > Local data.
 
 - **macOS:** `Update & restart` replaces the whole `RustTube.app` bundle —
   Frameworks, libmpv and the bundled `yt-dlp` included — checks the download
@@ -326,7 +326,7 @@ and in Settings > Local data.
 On both platforms, your library and settings stay in the separate data folder
 listed below.
 
-Settings > Local data has **Check for updates automatically** (on by default)
+Settings > Library > Local data has **Check for updates automatically** (on by default)
 and a manual check. Publishing a release is just tagging: the workflow attaches
 both platform zips and the updater matches them by name. Set
 `RUSTTUBE_NO_UPDATE=1` to skip the check entirely.
@@ -340,7 +340,7 @@ both platform zips and the updater matches them by name. Set
 
 ### Cloud sync
 
-Settings → Cross-device sync writes **one** `rusttube-sync.json` snapshot into a
+Settings → Library → Cross-device sync writes **one** `rusttube-sync.json` snapshot into a
 cloud folder you already have, or any WebDAV collection. Your provider's own
 client moves the file; RustTube only merges it. There is no RustTube account and
 no server in between.
