@@ -21,8 +21,8 @@ use futures::StreamExt;
 use rusqlite::Connection;
 use rusttube_youtube::{
     ChannelCard, ChannelFeed, ChannelPage, ChannelSummary, Chapter, Comment, CommentSection, FeedError, FeedSource,
-    Page, PlaylistPage, RemotePlaylist, SearchPage, SearchResults, SessionState, VideoCard, VideoDetail, Watch,
-    YouTube,
+    Page, PlaylistPage, PodcastCard, PodcastFeed, RemotePlaylist, SearchPage, SearchResults, SessionState, VideoCard,
+    VideoDetail, Watch, YouTube,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -44,6 +44,11 @@ enum Route {
     Playlists,
     Playlist(String),
     RemotePlaylist(String),
+    /// The Podcasts page. Which of its tabs is shown is the page's own state.
+    Podcasts,
+    /// A podcast's page: the YouTube playlist page, with the podcast's cover
+    /// and a Follow button.
+    Podcast(String),
     Channel(String),
     Watch(String),
     History,
@@ -64,6 +69,7 @@ impl Route {
             Route::Saved => "saved",
             Route::Playlists | Route::Playlist(_) => "playlists",
             Route::RemotePlaylist(_) => "search",
+            Route::Podcasts | Route::Podcast(_) => "podcasts",
             Route::Channel(_) => "channel",
             Route::Watch(_) => "watch",
             Route::History => "history",
@@ -82,6 +88,7 @@ impl Route {
             Route::Channel(id) => format!("channel:{id}"),
             Route::Playlist(id) => format!("playlist:{id}"),
             Route::RemotePlaylist(id) => format!("remote-playlist:{id}"),
+            Route::Podcast(id) => format!("podcast:{id}"),
             Route::Watch(id) => format!("watch:{id}"),
             other => other.nav_key().to_string(),
         }
@@ -130,6 +137,14 @@ enum Msg {
     FeedBatch(Vec<(String, Result<ChannelFeed, String>)>),
     /// The feed refresh ended. True when YouTube turned it away.
     FeedDone(bool),
+    /// The answer to the podcast search with this number. More of the same
+    /// search comes as `PodcastSearchMore`.
+    PodcastSearch(u64, Result<Page<PodcastCard>, String>),
+    PodcastSearchMore(u64, Result<Page<PodcastCard>, String>),
+    /// What some of the podcasts of an episodes refresh answered.
+    PodcastBatch(Vec<(String, Result<PodcastFeed, String>)>),
+    /// The episodes refresh ended. True when YouTube turned it away.
+    PodcastDone(bool),
     Channel(String, Result<ChannelPage, String>),
     ChannelMore(String, Page<VideoCard>),
     /// A watch page that came back from YouTube, for a hover or for an open.
@@ -584,8 +599,69 @@ const FEED_RSS_CHANNELS: usize = 4;
 const FEED_TAB_CHANNELS: usize = 3;
 /// How long nothing is refreshed after YouTube turned a refresh away.
 const FEED_COOLDOWN_MS: i64 = 30 * 60_000;
-/// The setting that holds when that pause ends. It stays on this device.
+/// The setting that holds when that pause ends. It stays on this device, and
+/// the podcast episodes refresh keeps to it too, so that the two feeds
+/// together never ask YouTube more than one of them would.
 const FEED_COOLDOWN_KEY: &str = "feed_cooldown_until";
+/// How many episodes the New episodes tab of the Podcasts page shows.
+const PODCAST_FEED_LIMIT: i64 = 120;
+/// How many podcasts have their episodes asked for at once. Each is one RSS
+/// request, or a playlist page when the feed fails.
+const PODCAST_FETCHES: usize = 3;
+
+/// The tabs of the Podcasts page, in the order of the row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PodcastTab {
+    Episodes,
+    Following,
+    Search,
+}
+
+impl PodcastTab {
+    const ALL: [PodcastTab; 3] = [PodcastTab::Episodes, PodcastTab::Following, PodcastTab::Search];
+
+    fn label(self) -> &'static str {
+        match self {
+            PodcastTab::Episodes => "New episodes",
+            PodcastTab::Following => "Following",
+            PodcastTab::Search => "Search",
+        }
+    }
+}
+
+/// Which podcasts an episodes refresh asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PodcastRefresh {
+    /// Those not asked in the last half hour: opening the page.
+    Stale,
+    /// Those never asked: a new follow, or ones that arrived by sync.
+    Missing,
+    /// Every followed one: the Refresh button.
+    All,
+}
+
+/// The podcast search of the Podcasts page: its own field and results,
+/// never mixed with the app's search, kept while the app runs.
+#[derive(Default)]
+struct PodcastSearch {
+    input: String,
+    /// The query the results are for.
+    query: String,
+    results: Vec<PodcastCard>,
+    /// Where more results are; `None` at the end.
+    next: Option<String>,
+    /// The number of the search that is running; answers to an older one are
+    /// dropped.
+    request: u64,
+    /// The first page is on its way.
+    loading: bool,
+    /// More results are on their way.
+    more_loading: bool,
+    /// Why the search, or the last Load more, failed.
+    failed: Option<String>,
+    /// The field takes the keyboard on its next frame.
+    focus: bool,
+}
 
 /// Which channels a feed refresh asks. "Followed" means subscribed to or in
 /// one of the page's tabs.
@@ -1251,6 +1327,30 @@ pub struct App {
     channel_tabs: Option<(String, HashSet<String>)>,
     /// The name typed under "New tab…" in a channel's Add to tab menu.
     channel_tab_name: Option<TabNameField>,
+    /// The tab the Podcasts page shows. Kept while the app runs.
+    podcast_tab: PodcastTab,
+    /// The podcasts followed, newest follow first. Read at launch and when a
+    /// follow or the library changes.
+    podcasts: Vec<db::Podcast>,
+    /// The ids of `podcasts`, so a Follow button knows its state without a
+    /// query each frame.
+    podcast_ids: HashSet<String>,
+    /// The cached episodes of the followed podcasts, newest first. Never
+    /// loading or failed: it is read from the cache, not fetched.
+    podcast_feed: Load<Vec<VideoCard>>,
+    /// An episodes refresh is running. Only one runs at a time, and none
+    /// while the subscriptions feed refreshes.
+    podcast_refreshing: bool,
+    /// A podcast was followed while a refresh ran; it is asked when that ends.
+    podcast_again: bool,
+    /// How many podcasts the running refresh asks, and how many failed so far.
+    podcast_asked: usize,
+    podcast_failed: usize,
+    /// What the last episodes refresh left to say.
+    podcast_note: Option<String>,
+    podcast_search: PodcastSearch,
+    /// The podcast whose Unfollow was pressed once; a second press unfollows.
+    unfollow_armed: Option<String>,
     search: Load<SearchResults>,
     search_query: String,
     /// The token that loads more videos for this search; `None` at the end.
@@ -1430,6 +1530,11 @@ pub struct App {
     /// A playlist arrives a hundred videos at a time; true while the pages
     /// after the first are still on their way.
     remote_playlist_rest: bool,
+    /// A podcast's episodes come a page at a time when asked for, rather than
+    /// all at once: one can have a thousand. The token of the next page.
+    remote_playlist_next: Option<String>,
+    /// The next page of a podcast's episodes is on its way.
+    remote_playlist_more_loading: bool,
     summary: Load<String>,
     summary_for: String,
     summary_open: bool,
@@ -1647,6 +1752,17 @@ impl App {
             tab_editor: None,
             channel_tabs: None,
             channel_tab_name: None,
+            podcast_tab: PodcastTab::Episodes,
+            podcasts: Vec::new(),
+            podcast_ids: HashSet::new(),
+            podcast_feed: Load::Idle,
+            podcast_refreshing: false,
+            podcast_again: false,
+            podcast_asked: 0,
+            podcast_failed: 0,
+            podcast_note: None,
+            podcast_search: PodcastSearch::default(),
+            unfollow_armed: None,
             search: Load::Idle,
             search_query: String::new(),
             search_next: None,
@@ -1760,6 +1876,8 @@ impl App {
             remote_playlist_id: String::new(),
             remote_playlist_request: 0,
             remote_playlist_rest: false,
+            remote_playlist_next: None,
+            remote_playlist_more_loading: false,
             summary: Load::Idle,
             summary_for: String::new(),
             summary_open: false,
@@ -1799,6 +1917,7 @@ impl App {
         app.feed_tabs = app.with_db(db::list_feed_tabs).unwrap_or_default();
         let stored = app.with_db(|conn| db::get_setting(conn, FEED_TAB_KEY)).flatten();
         app.feed_tab = remembered_feed_tab(stored.as_deref(), &app.feed_tabs);
+        app.reload_podcasts();
         app.reload_downloads();
         app.load_settings_draft();
         app.settings.appearance.apply(&app.ctx);
@@ -1812,8 +1931,14 @@ impl App {
         // After the first page, so that a feed refresh it started goes first.
         app.backfill_avatars();
         app.check_updates_on_launch();
+        let start = std::env::var("RUSTTUBE_START").unwrap_or_default();
+        let podcast_start = start_podcast_tab(&start);
         if let Ok(query) = std::env::var("RUSTTUBE_SHOT_QUERY") {
-            if !query.trim().is_empty() {
+            // On the podcast search the query goes to that page's own field.
+            if podcast_start == Some(PodcastTab::Search) && !query.trim().is_empty() {
+                app.podcast_search.input = query;
+                app.start_podcast_search();
+            } else if !query.trim().is_empty() {
                 app.search_input = query.clone();
                 app.route = Route::Search(query.clone());
                 // Mimic a submitted search, so the dropdown does not cover the
@@ -1839,6 +1964,9 @@ impl App {
                     app.show_feed_tab(None);
                 }
                 app.notes_page.selected = start_notes_video(&value);
+                if let Some(tab) = podcast_start {
+                    app.podcast_tab = tab;
+                }
                 app.ensure_loaded();
             }
         }
@@ -2685,7 +2813,15 @@ impl App {
                     .with_db(db::list_playlists)
                     .unwrap_or_default()));
             }
-            Route::RemotePlaylist(id) => {
+            Route::Podcasts => {
+                if self.podcast_feed.is_idle() {
+                    self.read_podcast_feed();
+                }
+                if self.podcast_tab == PodcastTab::Episodes {
+                    self.refresh_podcasts(PodcastRefresh::Stale);
+                }
+            }
+            Route::RemotePlaylist(id) | Route::Podcast(id) => {
                 if self.remote_playlist.is_idle() || self.remote_playlist_id != id {
                     self.remote_playlist_id = id.clone();
                     self.remote_playlist = Load::Loading;
@@ -2771,13 +2907,17 @@ impl App {
     fn load_remote_playlist(&mut self, id: String) {
         self.remote_playlist_request += 1;
         self.remote_playlist_rest = false;
+        self.remote_playlist_next = None;
+        self.remote_playlist_more_loading = false;
         let request = self.remote_playlist_request;
         let youtube = self.youtube.clone();
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         self.rt.spawn(async move {
             let first = youtube.playlist(&id).await;
-            let mut next = first.as_ref().ok().and_then(|page| page.next.clone());
+            // A podcast's later episodes are asked for with Load more instead.
+            let podcast = first.as_ref().is_ok_and(|page| page.playlist.podcast.is_some());
+            let mut next = first.as_ref().ok().filter(|_| !podcast).and_then(|page| page.next.clone());
             let _ = tx.send(Msg::RemotePlaylist(request, first));
             ctx.request_repaint();
             while let Some(token) = next {
@@ -2822,9 +2962,15 @@ impl App {
     /// asked for a pause, and makes no request when no channel is due.
     fn refresh_feed(&mut self, which: FeedRefresh) {
         let now = db::now_ms();
-        if !may_refresh(self.feed_refreshing, self.feed_cooldown_until(), now) {
+        if !both_feeds_may_refresh(self.feed_refreshing, self.podcast_refreshing, self.feed_cooldown_until(), now) {
             if self.feed_refreshing {
                 self.feed_again |= which == FeedRefresh::Missing;
+            } else if self.podcast_refreshing {
+                // Asked when the podcasts' refresh ends.
+                self.feed_again |= which == FeedRefresh::Missing;
+                if matches!(which, FeedRefresh::All | FeedRefresh::Tab(_)) {
+                    self.toast("Podcasts are refreshing. Try again in a moment.");
+                }
             } else if matches!(which, FeedRefresh::All | FeedRefresh::Tab(_)) {
                 self.toast("YouTube asked for a pause. Try again later.");
             }
@@ -2919,16 +3065,166 @@ impl App {
 
     /// When the pause YouTube asked for ends, in milliseconds; 0 for never.
     fn feed_cooldown_until(&self) -> i64 {
-        self.with_db(|conn| db::get_setting(conn, FEED_COOLDOWN_KEY))
-            .flatten()
-            .and_then(|until| until.parse().ok())
-            .unwrap_or(0)
+        self.with_db(cooldown_until).unwrap_or(0)
     }
 
     /// YouTube turned a refresh away: nothing is refreshed for half an hour.
     fn start_feed_cooldown(&mut self) {
-        let until = db::now_ms() + FEED_COOLDOWN_MS;
-        let _ = self.with_db(|conn| db::set_setting(conn, FEED_COOLDOWN_KEY, &until.to_string()));
+        let _ = self.with_db(|conn| start_cooldown(conn, db::now_ms()));
+    }
+
+    // ---------------------------------------------------------------- podcasts
+
+    /// Reads the followed podcasts after a follow, an unfollow or a merge.
+    fn reload_podcasts(&mut self) {
+        self.podcasts = self.with_db(db::list_podcasts).unwrap_or_default();
+        self.podcast_ids = self.podcasts.iter().map(|podcast| podcast.playlist_id.clone()).collect();
+    }
+
+    /// Shows the cached episodes of the followed podcasts. Nothing is asked of
+    /// YouTube.
+    fn read_podcast_feed(&mut self) {
+        let rows = self.with_db(|conn| db::list_podcast_feed(conn, PODCAST_FEED_LIMIT)).unwrap_or_default();
+        self.podcast_feed = Load::Ready(rows.into_iter().map(episode_card).collect());
+    }
+
+    /// Asks YouTube for the newest episodes of the podcasts `which` names, in
+    /// the background, with the subscriptions feed's manners: one refresh at
+    /// a time, and none while that feed refreshes or during the pause YouTube
+    /// asked either of them for. A podcast that fails keeps its episodes.
+    fn refresh_podcasts(&mut self, which: PodcastRefresh) {
+        let now = db::now_ms();
+        if !both_feeds_may_refresh(self.feed_refreshing, self.podcast_refreshing, self.feed_cooldown_until(), now) {
+            if self.podcast_refreshing || self.feed_refreshing {
+                // Asked when the running refresh ends.
+                self.podcast_again |= which == PodcastRefresh::Missing;
+                if which == PodcastRefresh::All && !self.podcast_refreshing {
+                    self.toast("Subscriptions are refreshing. Try again in a moment.");
+                }
+            } else if which == PodcastRefresh::All {
+                self.toast("YouTube asked for a pause. Try again later.");
+            }
+            return;
+        }
+        let podcasts = self
+            .with_db(|conn| {
+                let _ = db::prune_podcast_episodes(conn);
+                match which {
+                    PodcastRefresh::Stale => db::stale_podcasts(conn, now),
+                    PodcastRefresh::Missing => db::unfetched_podcasts(conn),
+                    PodcastRefresh::All => db::followed_podcasts(conn),
+                }
+            })
+            .unwrap_or_default();
+        if podcasts.is_empty() {
+            return;
+        }
+        self.podcast_refreshing = true;
+        self.podcast_asked = podcasts.len();
+        self.podcast_failed = 0;
+        self.podcast_note = None;
+
+        let youtube = self.youtube.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let send = |message: Msg| {
+                let _ = tx.send(message);
+                ctx.request_repaint();
+            };
+            let mut blocked = false;
+            let mut batch = Vec::new();
+            let mut feeds = futures::stream::iter(podcasts.into_iter().map(|id| {
+                let youtube = youtube.clone();
+                async move {
+                    let answer = youtube.podcast_feed(&id).await;
+                    (id, answer)
+                }
+            }))
+            .buffer_unordered(PODCAST_FETCHES);
+            while let Some((id, answer)) = feeds.next().await {
+                match answer {
+                    Ok(feed) => batch.push((id, Ok(feed))),
+                    Err(FeedError::Failed(error)) => batch.push((id, Err(error))),
+                    // Asking for more podcasts would make the pause longer.
+                    Err(FeedError::Blocked) => {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if batch.len() >= FEED_BATCH {
+                    send(Msg::PodcastBatch(std::mem::take(&mut batch)));
+                }
+            }
+            if !batch.is_empty() {
+                send(Msg::PodcastBatch(batch));
+            }
+            send(Msg::PodcastDone(blocked));
+        });
+    }
+
+    /// Follows or unfollows a podcast. Nothing is written to YouTube, and the
+    /// channel's subscription is left as it is. A new follow has its
+    /// episodes fetched at once.
+    fn set_podcast_follow(&mut self, podcast: &db::Podcast, follow: bool) {
+        match self.with_db(|conn| db::set_podcast_follow(conn, podcast, follow)) {
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
+                self.toast(format!("Could not save the podcast: {error}"));
+                return;
+            }
+            None => return,
+        }
+        self.unfollow_armed = None;
+        self.reload_podcasts();
+        self.read_podcast_feed();
+        if follow {
+            self.refresh_podcasts(PodcastRefresh::Missing);
+        }
+    }
+
+    /// Runs the query in the podcast search field, replacing the results.
+    fn start_podcast_search(&mut self) {
+        let query = self.podcast_search.input.trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let search = &mut self.podcast_search;
+        search.request += 1;
+        search.query = query.clone();
+        search.results.clear();
+        search.next = None;
+        search.loading = true;
+        search.more_loading = false;
+        search.failed = None;
+        let request = search.request;
+        let youtube = self.youtube.clone();
+        self.spawn(async move { Msg::PodcastSearch(request, youtube.search_podcasts(&query).await) });
+    }
+
+    /// Asks for the results after the ones shown.
+    fn more_podcast_results(&mut self) {
+        let search = &mut self.podcast_search;
+        let Some(token) = search.next.clone().filter(|_| !search.more_loading && !search.loading) else {
+            return;
+        };
+        search.more_loading = true;
+        search.failed = None;
+        let request = search.request;
+        let youtube = self.youtube.clone();
+        self.spawn(async move { Msg::PodcastSearchMore(request, youtube.search_podcasts_more(&token).await) });
+    }
+
+    /// The next page of the open podcast's episodes.
+    fn more_podcast_episodes(&mut self) {
+        if self.remote_playlist_more_loading {
+            return;
+        }
+        let Some(token) = self.remote_playlist_next.clone() else { return };
+        self.remote_playlist_more_loading = true;
+        let request = self.remote_playlist_request;
+        let youtube = self.youtube.clone();
+        self.spawn(async move { Msg::RemotePlaylistMore(request, youtube.playlist_more(&token).await) });
     }
 
     /// The card of a row the database keeps (History, Saved, a local playlist),
@@ -2960,6 +3256,8 @@ impl App {
         for list in [
             self.search.ready().map(|results| &results.videos),
             self.feed.ready(),
+            self.podcast_feed.ready(),
+            self.remote_playlist.ready().map(|playlist| &playlist.videos),
         ] {
             if let Some(list) = list {
                 if let Some(card) = list.iter().find(|card| card.id == id) {
@@ -3298,6 +3596,9 @@ impl App {
         self.read_feed();
         self.refresh_feed(FeedRefresh::Missing);
         self.backfill_avatars();
+        self.reload_podcasts();
+        self.read_podcast_feed();
+        self.refresh_podcasts(PodcastRefresh::Missing);
         self.saved = Load::Idle;
         self.reload_saved_ids();
         self.playlists = Load::Idle;
@@ -4156,12 +4457,38 @@ impl App {
             }
             Msg::RemotePlaylist(request, result) => {
                 if request == self.remote_playlist_request {
-                    self.remote_playlist_rest = result.as_ref().is_ok_and(|page| page.next.is_some());
+                    let podcast = result.as_ref().is_ok_and(|page| page.playlist.podcast.is_some());
+                    if podcast {
+                        self.remote_playlist_next = result.as_ref().ok().and_then(|page| page.next.clone());
+                    } else {
+                        self.remote_playlist_rest = result.as_ref().is_ok_and(|page| page.next.is_some());
+                    }
                     self.remote_playlist = loaded(result.map(|page| page.playlist));
+                    if let Load::Ready(playlist) = &mut self.remote_playlist {
+                        newest_first_if_podcast(playlist);
+                    }
                 }
             }
             Msg::RemotePlaylistMore(request, result) => {
                 if request != self.remote_playlist_request {
+                    return;
+                }
+                let podcast = self.remote_playlist.ready().is_some_and(|playlist| playlist.podcast.is_some());
+                if podcast {
+                    self.remote_playlist_more_loading = false;
+                    match result {
+                        Ok(page) => {
+                            self.remote_playlist_next = page.next;
+                            if let Load::Ready(playlist) = &mut self.remote_playlist {
+                                let known: HashSet<String> =
+                                    playlist.videos.iter().map(|video| video.id.clone()).collect();
+                                playlist.videos.extend(page.items.into_iter().filter(|video| !known.contains(&video.id)));
+                                newest_first_if_podcast(playlist);
+                            }
+                        }
+                        // The token stays, so Load more can ask again.
+                        Err(error) => self.toast(format!("More episodes could not be loaded: {error}")),
+                    }
                     return;
                 }
                 match result {
@@ -4269,6 +4596,66 @@ impl App {
                     self.refresh_feed(FeedRefresh::Missing);
                 }
                 self.backfill_avatars();
+                // The episodes refresh waited for this one to end.
+                if std::mem::take(&mut self.podcast_again) {
+                    self.refresh_podcasts(PodcastRefresh::Missing);
+                } else if self.route == Route::Podcasts {
+                    self.refresh_podcasts(PodcastRefresh::Stale);
+                }
+            }
+            Msg::PodcastSearch(request, result) => {
+                let search = &mut self.podcast_search;
+                if request != search.request {
+                    return;
+                }
+                search.loading = false;
+                match result {
+                    Ok(page) => {
+                        search.results = page.items;
+                        search.next = page.next;
+                    }
+                    Err(error) => search.failed = Some(error),
+                }
+            }
+            Msg::PodcastSearchMore(request, result) => {
+                let search = &mut self.podcast_search;
+                if request != search.request {
+                    return;
+                }
+                search.more_loading = false;
+                match result {
+                    Ok(page) => {
+                        let known: HashSet<String> = search.results.iter().map(|card| card.id.clone()).collect();
+                        search.results.extend(page.items.into_iter().filter(|card| !known.contains(&card.id)));
+                        search.next = page.next;
+                    }
+                    // The token stays, so Load more asks again.
+                    Err(error) => search.failed = Some(error),
+                }
+            }
+            Msg::PodcastBatch(answers) => {
+                let now = db::now_ms();
+                for (id, answer) in &answers {
+                    self.podcast_failed += usize::from(answer.is_err());
+                    let _ = self.with_db(|conn| store_podcast_feed(conn, id, answer, now));
+                }
+                self.read_podcast_feed();
+            }
+            Msg::PodcastDone(blocked) => {
+                self.podcast_refreshing = false;
+                self.podcast_note = podcast_note(self.podcast_asked, self.podcast_failed, blocked);
+                if blocked {
+                    self.start_feed_cooldown();
+                }
+                if std::mem::take(&mut self.podcast_again) {
+                    self.refresh_podcasts(PodcastRefresh::Missing);
+                }
+                // The subscriptions refresh waited for this one to end.
+                if std::mem::take(&mut self.feed_again) {
+                    self.refresh_feed(FeedRefresh::Missing);
+                } else if self.route == Route::Subscriptions {
+                    self.refresh_feed(FeedRefresh::Stale);
+                }
             }
             Msg::ChannelMore(id, more) => {
                 self.channel_more_loading = false;
@@ -5672,6 +6059,7 @@ impl App {
                 let active = self.route.nav_key();
                 let items = [
                     ("subscriptions", "Subscriptions", Route::Subscriptions),
+                    ("podcasts", "Podcasts", Route::Podcasts),
                     ("saved", "Saved", Route::Saved),
                     ("playlists", "Playlists", Route::Playlists),
                     ("notes", "Notes", Route::Notes),
@@ -6058,6 +6446,461 @@ impl App {
                     .unwrap_or(Page { items: Vec::new(), next: None });
                 Msg::SearchMore(query, more)
             });
+        }
+    }
+
+    /// The Podcasts page: New episodes, Following and Search, in a tab row
+    /// like the Subscriptions page's. Nothing here touches subscriptions, and
+    /// nothing is written to YouTube.
+    fn view_podcasts(&mut self, ui: &mut Ui) {
+        t::h1(ui, "Podcasts");
+        t::sub(ui, "New episodes from the shows you follow, kept apart from your subscriptions");
+        ui.add_space(14.0);
+        let mut select = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
+            for tab in PodcastTab::ALL {
+                if settings_tab_chip(ui, self.podcast_tab == tab, tab.label()).clicked() {
+                    select = Some(tab);
+                }
+            }
+        });
+        if let Some(tab) = select {
+            self.select_podcast_tab(tab);
+        }
+        ui.add_space(14.0);
+        match self.podcast_tab {
+            PodcastTab::Episodes => self.podcast_episodes_tab(ui),
+            PodcastTab::Following => self.podcast_following_tab(ui),
+            PodcastTab::Search => self.podcast_search_tab(ui),
+        }
+    }
+
+    fn select_podcast_tab(&mut self, tab: PodcastTab) {
+        if self.podcast_tab == tab {
+            return;
+        }
+        self.podcast_tab = tab;
+        self.unfollow_armed = None;
+        match tab {
+            PodcastTab::Episodes => self.refresh_podcasts(PodcastRefresh::Stale),
+            PodcastTab::Search => self.podcast_search.focus = true,
+            PodcastTab::Following => {}
+        }
+    }
+
+    /// The newest episodes across the followed podcasts, as ordinary cards
+    /// with the podcast's name where the channel's would be.
+    fn podcast_episodes_tab(&mut self, ui: &mut Ui) {
+        if self.podcasts.is_empty() {
+            self.empty_block(
+                ui,
+                "Follow a podcast to see its new episodes here",
+                "Podcasts you follow stay apart from your subscriptions, and nothing is written to YouTube.",
+            );
+            ui.add_space(12.0);
+            if t::accent_button(ui, "Search podcasts").clicked() {
+                self.select_podcast_tab(PodcastTab::Search);
+            }
+            return;
+        }
+        let mut refresh = false;
+        ui.horizontal(|ui| {
+            if self.podcast_refreshing {
+                ui.spinner();
+                ui.label(RichText::new("Refreshing…").size(11.5).color(t::dim_2()));
+            } else {
+                refresh = t::quiet_button(ui, "Refresh").clicked();
+                if let Some(note) = &self.podcast_note {
+                    ui.label(RichText::new(note).size(11.5).color(t::dim_2()));
+                }
+            }
+        });
+        if refresh {
+            self.refresh_podcasts(PodcastRefresh::All);
+        }
+        ui.add_space(12.0);
+        // Drawn from where the cards are kept, not from a copy per frame.
+        let feed = std::mem::replace(&mut self.podcast_feed, Load::Idle);
+        let shown = feed.ready().is_some_and(|cards| !cards.is_empty());
+        if let Some(cards) = feed.ready() {
+            self.video_grid(ui, cards, Grid::Other);
+        }
+        // Drawing a card can read the feed afresh; that newer list wins.
+        if self.podcast_feed.is_idle() {
+            self.podcast_feed = feed;
+        }
+        if !shown && !self.podcast_refreshing {
+            ui.label(RichText::new("No episodes yet. Refresh to look for them.").color(t::dim()));
+        }
+    }
+
+    /// The followed podcasts, newest follow first, each with Unfollow, which
+    /// asks for a second click.
+    fn podcast_following_tab(&mut self, ui: &mut Ui) {
+        if self.podcasts.is_empty() {
+            self.empty_block(
+                ui,
+                "You don’t follow any podcasts yet",
+                "Find a show in Search and press Follow. Following a podcast does not subscribe to its channel.",
+            );
+            ui.add_space(12.0);
+            if t::accent_button(ui, "Search podcasts").clicked() {
+                self.select_podcast_tab(PodcastTab::Search);
+            }
+            return;
+        }
+        let mut open: Option<String> = None;
+        let mut channel: Option<String> = None;
+        let mut press: Option<String> = None;
+        for podcast in &self.podcasts {
+            let armed = self.unfollow_armed.as_deref() == Some(podcast.playlist_id.as_str());
+            let width = ui.available_width();
+            let (row, response) = ui.allocate_exact_size(Vec2::new(width, 76.0), Sense::click());
+            let hovering = ui.ctx().pointer_hover_pos().is_some_and(|pos| row.contains(pos));
+            if hovering {
+                ui.painter().rect_filled(row, CornerRadius::same(t::RADIUS), t::panel_2());
+            }
+            let cover = Rect::from_min_size(egui::pos2(row.left() + 8.0, row.top() + 8.0), Vec2::splat(60.0));
+            self.paint_cover(ui, cover, &podcast.playlist_id, &podcast.cover);
+            let button = Rect::from_min_max(
+                egui::pos2(row.right() - if armed { 172.0 } else { 96.0 }, row.center().y - 14.0),
+                egui::pos2(row.right() - 8.0, row.center().y + 14.0),
+            );
+            let text_left = cover.right() + 14.0;
+            let painter = ui.painter().with_clip_rect(Rect::from_min_max(
+                egui::pos2(text_left, row.top()),
+                egui::pos2(button.left() - 12.0, row.bottom()),
+            ));
+            let text_width = (button.left() - 12.0 - text_left).max(40.0);
+            let title = elided(&painter, &podcast.title, t::medium(14.0), t::text(), text_width, 1);
+            painter.galley(egui::pos2(text_left, row.center().y - 19.0), title, t::text());
+            let channel_galley = elided(&painter, &podcast.channel_name, t::regular(12.0), t::dim(), text_width, 1);
+            let channel_rect = Rect::from_min_size(
+                egui::pos2(text_left, row.center().y + 3.0),
+                channel_galley.size(),
+            );
+            painter.galley(channel_rect.min, channel_galley, t::dim());
+            let channel_link = !podcast.channel_id.is_empty()
+                && ui
+                    .interact(channel_rect, ui.id().with(("podcast-channel", &podcast.playlist_id)), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked();
+            let label = if armed { "Click again to unfollow" } else { "Unfollow" };
+            let unfollow = put_button(
+                ui,
+                button,
+                egui::Button::new(RichText::new(label).font(t::medium(11.0)).color(if armed {
+                    t::DANGER
+                } else {
+                    t::text()
+                }))
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::new(1.0_f32, if armed { t::DANGER } else { t::line() }))
+                .corner_radius(CornerRadius::same(t::RADIUS)),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if unfollow.clicked() {
+                press = Some(podcast.playlist_id.clone());
+            } else if channel_link {
+                channel = Some(podcast.channel_id.clone());
+            } else if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                open = Some(podcast.playlist_id.clone());
+            }
+            ui.add_space(4.0);
+        }
+        if let Some(id) = press {
+            if self.unfollow_armed.as_deref() == Some(id.as_str()) {
+                let podcast = db::Podcast { playlist_id: id, ..Default::default() };
+                self.set_podcast_follow(&podcast, false);
+            } else {
+                self.unfollow_armed = Some(id);
+            }
+        } else if let Some(id) = channel {
+            self.navigate(Route::Channel(id));
+        } else if let Some(id) = open {
+            self.navigate(Route::Podcast(id));
+        }
+    }
+
+    /// The podcast search: its own field, results as tiles with Follow, and
+    /// Load more at the end.
+    fn podcast_search_tab(&mut self, ui: &mut Ui) {
+        let mut submit = false;
+        ui.horizontal(|ui| {
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut self.podcast_search.input)
+                    .hint_text(RichText::new("Search podcasts").color(t::dim_2()))
+                    .desired_width(ui.available_width().min(420.0) - 90.0)
+                    .margin(Vec2::new(10.0, 7.0)),
+            );
+            if std::mem::take(&mut self.podcast_search.focus) {
+                response.request_focus();
+            }
+            submit = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if t::accent_button(ui, "Search").clicked() {
+                submit = true;
+            }
+        });
+        if submit {
+            self.start_podcast_search();
+        }
+        ui.add_space(16.0);
+
+        let search = &self.podcast_search;
+        if search.loading {
+            ui.spinner();
+            return;
+        }
+        if search.query.is_empty() {
+            ui.label(
+                RichText::new("Find shows by name or topic. Only podcasts are listed, not other playlists.")
+                    .size(12.5)
+                    .color(t::dim()),
+            );
+            return;
+        }
+        if search.results.is_empty() {
+            match search.failed.clone() {
+                Some(error) => {
+                    ui.label(RichText::new("Something went wrong").size(16.0).strong());
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(error).size(12.5).color(t::dim()));
+                    ui.add_space(10.0);
+                    if t::quiet_button(ui, "Try again").clicked() {
+                        self.podcast_search.input = self.podcast_search.query.clone();
+                        self.start_podcast_search();
+                    }
+                }
+                None => {
+                    let query = search.query.clone();
+                    let further = search.next.is_some();
+                    ui.label(RichText::new(format!("No podcasts found for \"{query}\".")).color(t::dim()));
+                    // The first pages held only ordinary playlists.
+                    if further {
+                        ui.add_space(8.0);
+                        if t::quiet_button(ui, "Look further").clicked() {
+                            self.more_podcast_results();
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        let (open, channel, toggle) = self.podcast_tiles(ui);
+        if let Some(card) = toggle {
+            let follow = !self.podcast_ids.contains(&card.id);
+            let podcast = db::Podcast {
+                playlist_id: card.id,
+                title: card.title,
+                channel_id: card.channel_id,
+                channel_name: card.channel_name,
+                cover: card.cover,
+                ..Default::default()
+            };
+            self.set_podcast_follow(&podcast, follow);
+        } else if let Some(id) = channel {
+            self.navigate(Route::Channel(id));
+            return;
+        } else if let Some(id) = open {
+            self.navigate(Route::Podcast(id));
+            return;
+        }
+
+        ui.add_space(16.0);
+        let search = &self.podcast_search;
+        if search.more_loading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Loading more…").size(11.5).color(t::dim_2()));
+            });
+        } else if search.next.is_some() {
+            if let Some(error) = &search.failed {
+                ui.label(RichText::new(format!("More results could not be loaded: {error}")).size(11.5).color(t::dim_2()));
+                ui.add_space(6.0);
+            }
+            if t::quiet_button(ui, "Load more").clicked() {
+                self.more_podcast_results();
+            }
+        }
+    }
+
+    /// The search results as tiles: a square cover, the title, the channel
+    /// and the episode count, and Follow. Returns the podcast to open, the
+    /// channel to open, and the podcast whose Follow was pressed.
+    fn podcast_tiles(&self, ui: &mut Ui) -> (Option<String>, Option<String>, Option<PodcastCard>) {
+        let mut open = None;
+        let mut channel = None;
+        let mut toggle = None;
+        let gap = 18.0;
+        let available = ui.available_width();
+        let columns = (((available + gap) / (180.0 + gap)).floor() as usize).clamp(1, 8);
+        let width = ((available - gap * (columns - 1) as f32) / columns as f32).min(240.0);
+        for row in self.podcast_search.results.chunks(columns) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for card in row {
+                    let (tile, response) = ui.allocate_exact_size(Vec2::new(width, width + 118.0), Sense::click());
+                    let cover = Rect::from_min_size(tile.min, Vec2::splat(width));
+                    self.paint_cover(ui, cover, &card.id, &card.cover);
+                    let painter = ui.painter().with_clip_rect(tile);
+                    // Two lines of title at most, whatever its length; the
+                    // lines under it follow it up.
+                    let title = elided(&painter, &card.title, t::medium(13.5), t::text(), width, 2);
+                    let mut y = cover.bottom() + 8.0;
+                    let title_height = title.size().y;
+                    painter.galley(egui::pos2(tile.left(), y), title, t::text());
+                    y += title_height + 3.0;
+                    let channel_name = if card.channel_name.is_empty() { "Podcast" } else { card.channel_name.as_str() };
+                    let galley = elided(&painter, channel_name, t::regular(12.0), t::dim(), width, 1);
+                    let byline_rect = Rect::from_min_size(egui::pos2(tile.left(), y), galley.size());
+                    painter.galley(byline_rect.min, galley, t::dim());
+                    y += byline_rect.height() + 1.0;
+                    if card.episode_count > 0 {
+                        let count = elided(&painter, &episode_count_text(card.episode_count), t::regular(11.5), t::dim_2(), width, 1);
+                        painter.galley(egui::pos2(tile.left(), y), count, t::dim_2());
+                    }
+                    let channel_link = !card.channel_id.is_empty()
+                        && ui
+                            .interact(byline_rect.intersect(tile), ui.id().with(("podcast-by", &card.id)), Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked();
+                    let followed = self.podcast_ids.contains(&card.id);
+                    let button_rect = Rect::from_min_size(
+                        egui::pos2(tile.left(), tile.bottom() - 28.0),
+                        Vec2::new(if followed { 92.0 } else { 74.0 }, 28.0),
+                    );
+                    let (label, fill, stroke, text) = if followed {
+                        ("Following", Color32::TRANSPARENT, t::line(), t::text())
+                    } else {
+                        ("Follow", t::accent(), Color32::TRANSPARENT, t::ON_ACCENT)
+                    };
+                    let button = put_button(
+                        ui,
+                        button_rect,
+                        egui::Button::new(RichText::new(label).font(t::medium(11.0)).color(text))
+                            .fill(fill)
+                            .stroke(Stroke::new(1.0_f32, stroke))
+                            .corner_radius(CornerRadius::same(t::RADIUS)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if button.clicked() {
+                        toggle = Some(card.clone());
+                    } else if channel_link {
+                        channel = Some(card.channel_id.clone());
+                    } else if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        open = Some(card.id.clone());
+                    }
+                }
+            });
+            ui.add_space(14.0);
+        }
+        (open, channel, toggle)
+    }
+
+    /// The heading of a podcast's page: the cover, the title, the channel,
+    /// the counts, Follow, and the description.
+    fn podcast_header(&mut self, ui: &mut Ui, playlist: &RemotePlaylist, watched: usize) {
+        let Some(info) = &playlist.podcast else { return };
+        let mut back = false;
+        let mut channel = false;
+        let mut toggle = false;
+        let followed = self.podcast_ids.contains(&playlist.id);
+        ui.horizontal(|ui| {
+            back = t::quiet_button(ui, "Back").clicked();
+        });
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            let (cover, _) = ui.allocate_exact_size(Vec2::splat(148.0), Sense::hover());
+            let image = if info.cover.is_empty() { &playlist.thumbnail } else { &info.cover };
+            self.paint_cover(ui, cover, &playlist.id, image);
+            ui.add_space(18.0);
+            ui.vertical(|ui| {
+                ui.add_space(4.0);
+                ui.label(RichText::new("PODCAST").size(10.5).color(t::dim_2()).strong());
+                ui.add(egui::Label::new(RichText::new(&playlist.title).font(t::semibold(24.0))).wrap());
+                if !playlist.channel_name.is_empty() {
+                    let link = ui
+                        .add(
+                            egui::Label::new(RichText::new(&playlist.channel_name).size(13.0).color(t::dim()))
+                                .sense(Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    channel = link.clicked() && !playlist.channel_id.is_empty();
+                }
+                let episodes = if info.episode_count > 0 { info.episode_count } else { playlist.videos.len() as i64 };
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {watched} watched · newest first · from YouTube",
+                        episode_count_text(episodes)
+                    ))
+                    .size(11.5)
+                    .color(t::dim_2()),
+                );
+                ui.add_space(8.0);
+                let (label, fill, stroke, text) = if followed {
+                    ("Following", Color32::TRANSPARENT, t::line(), t::text())
+                } else {
+                    ("Follow", t::accent(), Color32::TRANSPARENT, t::ON_ACCENT)
+                };
+                toggle = ui
+                    .add(
+                        egui::Button::new(RichText::new(label).font(t::medium(12.0)).color(text))
+                            .fill(fill)
+                            .stroke(Stroke::new(1.0_f32, stroke))
+                            .corner_radius(CornerRadius::same(t::RADIUS))
+                            .min_size(Vec2::new(96.0, 30.0)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked();
+            });
+        });
+        if !info.description.is_empty() {
+            ui.add_space(12.0);
+            let width = ui.available_width().min(760.0);
+            ui.allocate_ui(Vec2::new(width, 0.0), |ui| {
+                ui.label(RichText::new(short_description(&info.description)).size(12.5).color(t::dim()));
+            });
+        }
+        if back {
+            self.back();
+        } else if channel {
+            self.navigate(Route::Channel(playlist.channel_id.clone()));
+        } else if toggle {
+            let podcast = db::Podcast {
+                playlist_id: playlist.id.clone(),
+                title: playlist.title.clone(),
+                channel_id: playlist.channel_id.clone(),
+                channel_name: playlist.channel_name.clone(),
+                cover: info.cover.clone(),
+                ..Default::default()
+            };
+            self.set_podcast_follow(&podcast, !followed);
+        }
+    }
+
+    /// A podcast's cover, square, cut from the middle when the picture is
+    /// not square so that it is never stretched.
+    fn paint_cover(&self, ui: &Ui, rect: Rect, id: &str, url: &str) {
+        let texture = if url.is_empty() { None } else { self.thumbs.get(&self.ctx, &format!("cover-{id}"), url.to_string()) };
+        match texture {
+            Some(texture) => {
+                let [width, height] = texture.size();
+                egui::Image::from_texture(egui::load::SizedTexture::from_handle(&texture))
+                    .uv(cover_uv(width as f32, height as f32, rect.aspect_ratio()))
+                    .corner_radius(CornerRadius::same(t::RADIUS))
+                    .paint_at(ui, rect);
+            }
+            None => {
+                ui.painter().rect_filled(rect, CornerRadius::same(t::RADIUS), t::panel_2());
+                t::paint_icon(
+                    ui.painter(),
+                    Rect::from_center_size(rect.center(), Vec2::splat((rect.width() * 0.3).min(32.0))),
+                    &t::Icon::Play,
+                    t::dim_2(),
+                );
+            }
         }
     }
 
@@ -9679,33 +10522,40 @@ impl App {
                     .count()
             })
             .unwrap_or(0);
-        ui.horizontal(|ui| {
-            if t::quiet_button(ui, "Back").clicked() {
-                self.back();
-            }
-            ui.vertical(|ui| {
-                t::h1(
-                    ui,
-                    &loaded_playlist
-                        .as_ref()
-                        .map(|playlist| playlist.title.clone())
-                        .unwrap_or_else(|| "Playlist".to_string()),
-                );
-                if let Some(playlist) = &loaded_playlist {
-                    t::sub(
-                        ui,
-                        &format!(
-                            "{} · {} videos · {} watched · from YouTube",
-                            playlist.channel_name,
-                            playlist.videos.len(),
-                            watched_count
-                        ),
-                    );
-                } else {
-                    t::sub(ui, "Loading playlist…");
+        // A podcast is this page with its own heading: the cover, the
+        // channel, the description and Follow.
+        let podcast_route = matches!(self.route, Route::Podcast(_));
+        if let Some(playlist) = loaded_playlist.as_ref().filter(|playlist| playlist.podcast.is_some()) {
+            self.podcast_header(ui, playlist, watched_count);
+        } else {
+            ui.horizontal(|ui| {
+                if t::quiet_button(ui, "Back").clicked() {
+                    self.back();
                 }
+                ui.vertical(|ui| {
+                    t::h1(
+                        ui,
+                        &loaded_playlist
+                            .as_ref()
+                            .map(|playlist| playlist.title.clone())
+                            .unwrap_or_else(|| if podcast_route { "Podcast" } else { "Playlist" }.to_string()),
+                    );
+                    if let Some(playlist) = &loaded_playlist {
+                        t::sub(
+                            ui,
+                            &format!(
+                                "{} · {} videos · {} watched · from YouTube",
+                                playlist.channel_name,
+                                playlist.videos.len(),
+                                watched_count
+                            ),
+                        );
+                    } else {
+                        t::sub(ui, if podcast_route { "Loading podcast…" } else { "Loading playlist…" });
+                    }
+                });
             });
-        });
+        }
         ui.add_space(12.0);
 
         let playlist = match &self.remote_playlist {
@@ -9722,15 +10572,24 @@ impl App {
                 }
                 return;
             }
-            Load::Ready(playlist) => playlist.clone(),
+            // The copy made at the top of the page, rather than a second one.
+            Load::Ready(_) => match loaded_playlist {
+                Some(playlist) => playlist,
+                None => return,
+            },
         };
+        let podcast = playlist.podcast.is_some();
 
         if playlist.videos.is_empty() {
-            self.empty_block(
-                ui,
-                "This playlist is empty",
-                "YouTube lists no videos for it.",
-            );
+            if podcast {
+                self.empty_block(ui, "This podcast has no episodes yet", "YouTube lists none for it.");
+            } else {
+                self.empty_block(
+                    ui,
+                    "This playlist is empty",
+                    "YouTube lists no videos for it.",
+                );
+            }
             return;
         }
 
@@ -9794,6 +10653,18 @@ impl App {
                 queued = Some(video.clone());
             }
             ui.separator();
+        }
+        // A podcast's further episodes, a page at a time.
+        if podcast && self.remote_playlist_next.is_some() {
+            ui.add_space(10.0);
+            if self.remote_playlist_more_loading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Loading more episodes…").size(11.5).color(t::dim_2()));
+                });
+            } else if t::quiet_button(ui, "Load more episodes").clicked() {
+                self.more_podcast_episodes();
+            }
         }
         if let Some(video) = queued {
             self.queue.push(video);
@@ -12191,7 +13062,8 @@ impl eframe::App for App {
                             Route::Saved => self.view_saved(ui),
                             Route::Playlists => self.view_playlists(ui),
                             Route::Playlist(id) => self.view_playlist(ui, id),
-                            Route::RemotePlaylist(id) => self.view_remote_playlist(ui, id),
+                            Route::RemotePlaylist(id) | Route::Podcast(id) => self.view_remote_playlist(ui, id),
+                            Route::Podcasts => self.view_podcasts(ui),
                             Route::Channel(id) => self.view_channel(ui, id),
                             Route::Watch(id) => self.view_watch(ui, id),
                             Route::History => self.view_history(ui),
@@ -13126,17 +13998,32 @@ fn start_settings_tab(value: &str) -> Option<SettingsTab> {
     }
 }
 
+/// The tab of the Podcasts page `RUSTTUBE_START` names: `podcasts` is New
+/// episodes, `podcasts:following` and `podcasts:search` the others.
+fn start_podcast_tab(value: &str) -> Option<PodcastTab> {
+    match value.trim() {
+        "podcasts" => Some(PodcastTab::Episodes),
+        "podcasts:following" => Some(PodcastTab::Following),
+        "podcasts:search" => Some(PodcastTab::Search),
+        _ => None,
+    }
+}
+
 /// The page `RUSTTUBE_START` names: `channel:<id>`, `playlist:<id>`,
-/// `video:<id>`, `settings:<tab>`, `feed:<tab name or place>`, or one of the
-/// pages that need no id.
+/// `podcast:<id>`, `video:<id>`, `settings:<tab>`, `feed:<tab name or place>`,
+/// `podcasts[:<tab>]`, or one of the pages that need no id.
 /// Anything else is ignored.
 fn start_route(value: &str) -> Option<Route> {
     let value = value.trim();
+    if start_podcast_tab(value).is_some() {
+        return Some(Route::Podcasts);
+    }
     match value.split_once(':') {
         Some(("channel", id)) if rusttube_youtube::is_channel_id(id) => Some(Route::Channel(id.to_string())),
         Some(("playlist", id)) if rusttube_youtube::is_playlist_id(id) => {
             Some(Route::RemotePlaylist(id.to_string()))
         }
+        Some(("podcast", id)) if rusttube_youtube::is_playlist_id(id) => Some(Route::Podcast(id.to_string())),
         Some(("video", id)) if rusttube_youtube::is_video_id(id) => Some(Route::Watch(id.to_string())),
         Some(("settings", tab)) if SettingsTab::from_id(tab).is_some() => Some(Route::Settings),
         Some(("notes", id)) if rusttube_youtube::is_video_id(id) => Some(Route::Notes),
@@ -13161,6 +14048,172 @@ fn start_route(value: &str) -> Option<Route> {
 /// pause YouTube asked for is over. Times are in milliseconds.
 fn may_refresh(running: bool, cooldown_until: i64, now: i64) -> bool {
     !running && now >= cooldown_until
+}
+
+/// Whether the subscriptions feed or the podcast episodes may start a
+/// refresh. They ask the same YouTube, so neither starts while either runs,
+/// and both keep to the one pause YouTube asked for.
+fn both_feeds_may_refresh(feed_running: bool, podcasts_running: bool, cooldown_until: i64, now: i64) -> bool {
+    may_refresh(feed_running || podcasts_running, cooldown_until, now)
+}
+
+/// When the pause YouTube asked for ends, in milliseconds; 0 for never. One
+/// setting for both feeds.
+fn cooldown_until(conn: &Connection) -> i64 {
+    db::get_setting(conn, FEED_COOLDOWN_KEY).and_then(|until| until.parse().ok()).unwrap_or(0)
+}
+
+/// Starts the half-hour pause after YouTube turned a refresh away, whichever
+/// feed it was.
+fn start_cooldown(conn: &Connection, now: i64) -> rusqlite::Result<()> {
+    db::set_setting(conn, FEED_COOLDOWN_KEY, &(now + FEED_COOLDOWN_MS).to_string())
+}
+
+/// What a finished episodes refresh has to say, in the words the
+/// subscriptions feed uses.
+fn podcast_note(asked: usize, failed: usize, blocked: bool) -> Option<String> {
+    if blocked {
+        Some("YouTube asked for a pause. Podcasts refresh again in 30 minutes.".into())
+    } else if failed == 0 {
+        None
+    } else if failed == asked {
+        Some("Could not refresh the podcasts".into())
+    } else if failed == 1 {
+        Some("Could not refresh 1 podcast".into())
+    } else {
+        Some(format!("Could not refresh {failed} podcasts"))
+    }
+}
+
+/// Writes what one podcast answered into the episode cache. A failure only
+/// stamps the podcast: the episodes cached for it earlier stay.
+fn store_podcast_feed(
+    conn: &Connection,
+    playlist_id: &str,
+    answer: &Result<PodcastFeed, String>,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let result = match answer {
+        Ok(feed) => {
+            let rows: Vec<db::PodcastEpisode> = feed
+                .episodes
+                .iter()
+                .enumerate()
+                .map(|(position, card)| db::PodcastEpisode {
+                    playlist_id: playlist_id.to_string(),
+                    video_id: card.id.clone(),
+                    title: card.title.clone(),
+                    channel_id: card.channel_id.clone(),
+                    channel_name: card.channel_name.clone(),
+                    podcast_title: String::new(),
+                    published: card.published_unix,
+                    published_exact: feed.exact,
+                    views: card.views,
+                    duration: card.duration,
+                    position: position as i64,
+                })
+                .collect();
+            db::upsert_podcast_episodes(conn, &rows, now)?;
+            if rows.is_empty() { "empty" } else { "ok" }
+        }
+        Err(error) => error,
+    };
+    db::stamp_podcast(conn, playlist_id, result, now)
+}
+
+/// The card of a cached episode. The podcast's name stands where the
+/// channel's would; the channel id stays, so the name still opens the
+/// channel. Its age is written now, from the stored time.
+fn episode_card(episode: db::PodcastEpisode) -> VideoCard {
+    VideoCard {
+        thumbnail: rusttube_youtube::thumbnail(&episode.video_id),
+        published: if episode.published > 0 {
+            t::format_relative(episode.published * 1000)
+        } else {
+            String::new()
+        },
+        id: episode.video_id,
+        title: episode.title,
+        channel_id: episode.channel_id,
+        channel_name: if episode.podcast_title.is_empty() { episode.channel_name } else { episode.podcast_title },
+        channel_avatar: String::new(),
+        duration: episode.duration,
+        views: episode.views,
+        published_unix: episode.published,
+        live: false,
+    }
+}
+
+/// A podcast's episodes newest first, by the ages its page gave them. The
+/// sort is stable, so episodes of the same age keep the playlist's order,
+/// and those without an age go last. An ordinary playlist keeps its order.
+fn newest_first_if_podcast(playlist: &mut RemotePlaylist) {
+    if playlist.podcast.is_some() {
+        playlist.videos.sort_by_key(|video| (video.published_unix == 0, std::cmp::Reverse(video.published_unix)));
+    }
+}
+
+/// The part of a picture, as texture coordinates, that fills a frame of
+/// `aspect` (width over height) without stretching it: the middle of it.
+fn cover_uv(width: f32, height: f32, aspect: f32) -> Rect {
+    let full = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    if width <= 0.0 || height <= 0.0 || aspect <= 0.0 {
+        return full;
+    }
+    let picture = width / height;
+    if picture > aspect {
+        let keep = aspect / picture;
+        Rect::from_min_max(egui::pos2((1.0 - keep) / 2.0, 0.0), egui::pos2((1.0 + keep) / 2.0, 1.0))
+    } else {
+        let keep = picture / aspect;
+        Rect::from_min_max(egui::pos2(0.0, (1.0 - keep) / 2.0), egui::pos2(1.0, (1.0 + keep) / 2.0))
+    }
+}
+
+/// "459 episodes", "1 episode", or "Podcast" when the count is unknown.
+fn episode_count_text(count: i64) -> String {
+    match count {
+        0 => "Podcast".to_string(),
+        1 => "1 episode".to_string(),
+        count => format!("{} episodes", t::format_compact(count as u64)),
+    }
+}
+
+/// A podcast's description as its page shows it: the first paragraphs, up
+/// to about 400 characters, ending on a whole word.
+fn short_description(text: &str) -> String {
+    const LIMIT: usize = 400;
+    let text = text.trim();
+    if text.chars().count() <= LIMIT {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(LIMIT).collect();
+    let end = cut.rfind(char::is_whitespace).unwrap_or(cut.len());
+    format!("{}…", cut[..end].trim_end())
+}
+
+/// A button at `rect` that leaves the layout as it was. `Ui::put` moves the
+/// cursor to just after the widget, which in a hand-placed row or tile puts
+/// the next row on top of this one.
+fn put_button(ui: &mut Ui, rect: Rect, button: egui::Button) -> egui::Response {
+    ui.new_child(egui::UiBuilder::new().max_rect(rect)).put(rect, button)
+}
+
+/// A text laid out to `width`, at most `rows` lines, ending in "…" when it
+/// does not fit.
+fn elided(
+    painter: &egui::Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    width: f32,
+    rows: usize,
+) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_string(), font, color, width);
+    job.wrap.max_rows = rows;
+    job.wrap.break_anywhere = rows == 1;
+    job.wrap.overflow_character = Some('…');
+    painter.layout_job(job)
 }
 
 /// What a finished feed refresh has to say, if anything.
@@ -13744,6 +14797,12 @@ mod tests {
         assert!(start_route(&format!("channel:{channel}")) == Some(Route::Channel(channel.into())));
         assert!(start_route(&format!("playlist:{playlist}")) == Some(Route::RemotePlaylist(playlist.into())));
         assert!(start_route(&format!("video:{video}")) == Some(Route::Watch(video.into())));
+        assert!(start_route(&format!("podcast:{playlist}")) == Some(Route::Podcast(playlist.into())));
+        assert!(start_route("podcast:not/an/id").is_none());
+        assert!(start_route("podcasts") == Some(Route::Podcasts));
+        assert!(start_route("podcasts:following") == Some(Route::Podcasts));
+        assert!(start_route(" podcasts:search ") == Some(Route::Podcasts));
+        assert!(start_route("podcasts:elsewhere").is_none());
         assert!(start_route("settings") == Some(Route::Settings));
         assert!(start_route("history") == Some(Route::History));
         assert!(start_route("downloads") == Some(Route::Downloads));
@@ -13759,6 +14818,18 @@ mod tests {
         for tab in ["playback", "interface", "account", "library", "ai"] {
             assert!(start_route(&format!("settings:{tab}")) == Some(Route::Settings), "{tab}");
         }
+    }
+
+    #[test]
+    fn the_start_route_opens_the_podcast_tab_it_names() {
+        assert_eq!(start_podcast_tab("podcasts"), Some(PodcastTab::Episodes));
+        assert_eq!(start_podcast_tab("podcasts:following"), Some(PodcastTab::Following));
+        assert_eq!(start_podcast_tab(" podcasts:search "), Some(PodcastTab::Search));
+        for value in ["podcasts:", "podcasts:new", "podcast:PLx", "feed", ""] {
+            assert_eq!(start_podcast_tab(value), None, "{value:?}");
+        }
+        // Each tab of the row is one a start route can name.
+        assert_eq!(PodcastTab::ALL.map(PodcastTab::label), ["New episodes", "Following", "Search"]);
     }
 
     #[test]
@@ -14116,6 +15187,128 @@ mod tests {
     fn stamp(conn: &Connection, channel: &str) -> String {
         conn.query_row("SELECT result FROM feed_channels WHERE channel_id = ?1", [channel], |row| row.get(0))
             .expect("a stamp")
+    }
+
+    fn followed(conn: &Connection, id: &str, title: &str) {
+        let podcast = db::Podcast { playlist_id: id.into(), title: title.into(), ..Default::default() };
+        db::set_podcast_follow(conn, &podcast, true).expect("follow");
+    }
+
+    fn episodes(videos: Vec<VideoCard>, exact: bool) -> Result<PodcastFeed, String> {
+        Ok(PodcastFeed { episodes: videos, exact })
+    }
+
+    fn podcast_stamp(conn: &Connection, id: &str) -> String {
+        conn.query_row("SELECT result FROM podcast_fetches WHERE playlist_id = ?1", [id], |row| row.get(0))
+            .expect("a stamp")
+    }
+
+    #[test]
+    fn a_podcast_refresh_caches_episodes_newest_first_with_the_podcasts_name() {
+        let conn = feed_db();
+        followed(&conn, "PLa", "Alpha Show");
+        followed(&conn, "PLb", "Beta Show");
+        store_podcast_feed(&conn, "PLa", &episodes(vec![uploaded("a1", 300), uploaded("a2", 100)], true), NOW)
+            .expect("stored");
+        store_podcast_feed(&conn, "PLb", &episodes(vec![uploaded("b1", 200)], false), NOW).expect("stored");
+        let cards: Vec<VideoCard> =
+            db::list_podcast_feed(&conn, PODCAST_FEED_LIMIT).into_iter().map(episode_card).collect();
+        let ids: Vec<&str> = cards.iter().map(|card| card.id.as_str()).collect();
+        assert_eq!(ids, ["a1", "b1", "a2"]);
+        // The podcast's name where the channel's would be, the channel kept.
+        assert_eq!(cards[0].channel_name, "Alpha Show");
+        assert_eq!(cards[1].channel_name, "Beta Show");
+        assert_eq!(cards[0].channel_id, "UC1");
+        assert_eq!(cards[0].thumbnail, "https://i.ytimg.com/vi/a1/mqdefault.jpg");
+        assert_eq!(podcast_stamp(&conn, "PLa"), "ok");
+        // Following a podcast left the subscriptions as they were.
+        assert_eq!(db::list_subscriptions(&conn).len(), 1);
+    }
+
+    #[test]
+    fn a_failed_podcast_refresh_keeps_its_cached_episodes() {
+        let conn = feed_db();
+        followed(&conn, "PLa", "Alpha Show");
+        store_podcast_feed(&conn, "PLa", &episodes(vec![uploaded("a1", 300)], true), NOW).expect("stored");
+        store_podcast_feed(&conn, "PLa", &Err("HTTP 500".into()), NOW + MINUTE).expect("stamped");
+        let ids: Vec<String> =
+            db::list_podcast_feed(&conn, PODCAST_FEED_LIMIT).into_iter().map(|episode| episode.video_id).collect();
+        assert_eq!(ids, ["a1"]);
+        assert_eq!(podcast_stamp(&conn, "PLa"), "HTTP 500");
+        // It was still asked, so it waits half an hour like the others.
+        assert!(db::stale_podcasts(&conn, NOW + MINUTE).is_empty());
+        assert_eq!(db::stale_podcasts(&conn, NOW + 32 * MINUTE), ["PLa"]);
+        // An answer with nothing in it is stamped as such and keeps them too.
+        store_podcast_feed(&conn, "PLa", &episodes(Vec::new(), true), NOW + 40 * MINUTE).expect("stamped");
+        assert_eq!(podcast_stamp(&conn, "PLa"), "empty");
+        assert_eq!(db::list_podcast_feed(&conn, PODCAST_FEED_LIMIT).len(), 1);
+    }
+
+    #[test]
+    fn the_two_feeds_share_one_pause_and_never_refresh_together() {
+        let conn = feed_db();
+        assert!(both_feeds_may_refresh(false, false, cooldown_until(&conn), NOW));
+        // Either one running holds back the other.
+        assert!(!both_feeds_may_refresh(true, false, cooldown_until(&conn), NOW));
+        assert!(!both_feeds_may_refresh(false, true, cooldown_until(&conn), NOW));
+        // A pause asked of either is the pause of both, for half an hour.
+        start_cooldown(&conn, NOW).expect("stored");
+        assert_eq!(cooldown_until(&conn), NOW + FEED_COOLDOWN_MS);
+        assert!(!both_feeds_may_refresh(false, false, cooldown_until(&conn), NOW + 29 * MINUTE));
+        assert!(both_feeds_may_refresh(false, false, cooldown_until(&conn), NOW + 30 * MINUTE));
+        // The pause stays on this device.
+        assert!(!db::SYNCED_SETTINGS.contains(&FEED_COOLDOWN_KEY));
+    }
+
+    #[test]
+    fn a_podcast_refresh_note_reads_like_the_feeds() {
+        assert_eq!(podcast_note(5, 0, false), None);
+        assert_eq!(podcast_note(5, 1, false).as_deref(), Some("Could not refresh 1 podcast"));
+        assert_eq!(podcast_note(5, 3, false).as_deref(), Some("Could not refresh 3 podcasts"));
+        assert_eq!(podcast_note(2, 2, false).as_deref(), Some("Could not refresh the podcasts"));
+        assert!(podcast_note(5, 0, true).is_some_and(|note| note.contains("pause")));
+    }
+
+    #[test]
+    fn a_podcasts_episodes_are_newest_first_by_age_and_a_playlist_keeps_its_order() {
+        let mut playlist = RemotePlaylist {
+            videos: vec![uploaded("old", 100), uploaded("none", 0), uploaded("new", 300), uploaded("mid", 200)],
+            ..Default::default()
+        };
+        newest_first_if_podcast(&mut playlist);
+        let ids = |playlist: &RemotePlaylist| playlist.videos.iter().map(|video| video.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&playlist), ["old", "none", "new", "mid"]);
+        playlist.podcast = Some(Default::default());
+        newest_first_if_podcast(&mut playlist);
+        assert_eq!(ids(&playlist), ["new", "mid", "old", "none"]);
+    }
+
+    #[test]
+    fn a_cover_is_cut_from_the_middle_and_never_stretched() {
+        let full = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        // A square cover in a square frame is whole.
+        assert_eq!(cover_uv(240.0, 240.0, 1.0), full);
+        // A 16:9 thumbnail in a square frame keeps its middle 9/16.
+        let wide = cover_uv(1280.0, 720.0, 1.0);
+        assert!((wide.width() - 0.5625).abs() < 1e-6 && (wide.center().x - 0.5).abs() < 1e-6);
+        assert_eq!((wide.top(), wide.bottom()), (0.0, 1.0));
+        // A tall picture keeps its middle rows.
+        let tall = cover_uv(100.0, 200.0, 1.0);
+        assert!((tall.height() - 0.5).abs() < 1e-6 && (tall.center().y - 0.5).abs() < 1e-6);
+        // A picture of no size is drawn whole rather than divided by zero.
+        assert_eq!(cover_uv(0.0, 0.0, 1.0), full);
+    }
+
+    #[test]
+    fn a_podcasts_counts_and_description_read_well() {
+        assert_eq!(episode_count_text(459), "459 episodes");
+        assert_eq!(episode_count_text(1), "1 episode");
+        assert_eq!(episode_count_text(0), "Podcast");
+        assert_eq!(episode_count_text(1_200), "1.2K episodes");
+        assert_eq!(short_description("  Short.  "), "Short.");
+        let long = "word ".repeat(200);
+        let short = short_description(&long);
+        assert!(short.ends_with("word…") && short.chars().count() <= 401);
     }
 
     /// A refresh keeps eight feed requests in flight, two per channel, and
