@@ -147,6 +147,8 @@ enum Msg {
     PodcastDone(bool),
     Channel(String, Result<ChannelPage, String>),
     ChannelMore(String, Page<VideoCard>),
+    /// The podcasts of this channel's Podcasts tab.
+    ChannelPodcasts(String, Result<Vec<PodcastCard>, String>),
     /// A watch page that came back from YouTube, for a hover or for an open.
     /// It is kept for the next open, and shown when an open is waiting for it.
     DetailFetched(String, Result<Box<Watch>, String>),
@@ -628,6 +630,26 @@ impl PodcastTab {
             PodcastTab::Episodes => "New episodes",
             PodcastTab::Following => "Following",
             PodcastTab::Search => "Search",
+        }
+    }
+}
+
+/// The tabs of a channel's page. A channel without podcasts has no tab row
+/// and shows its videos.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ChannelTab {
+    #[default]
+    Videos,
+    Podcasts,
+}
+
+impl ChannelTab {
+    const ALL: [ChannelTab; 2] = [ChannelTab::Videos, ChannelTab::Podcasts];
+
+    fn label(self) -> &'static str {
+        match self {
+            ChannelTab::Videos => "Videos",
+            ChannelTab::Podcasts => "Podcasts",
         }
     }
 }
@@ -1515,6 +1537,12 @@ pub struct App {
     fullscreen_restore: Option<Vec2>,
     last_pointer_move: Instant,
     channel_more_loading: bool,
+    /// The tab the open channel's page shows. A newly opened channel starts
+    /// on its videos.
+    channel_tab: ChannelTab,
+    /// The open channel's podcasts, asked for when its Podcasts tab is first
+    /// shown.
+    channel_podcasts: Load<Vec<PodcastCard>>,
     search_input: String,
     toast: Option<(String, Instant)>,
     clear_armed: bool,
@@ -1856,6 +1884,8 @@ impl App {
             fullscreen_restore: None,
             last_pointer_move: Instant::now(),
             channel_more_loading: false,
+            channel_tab: ChannelTab::Videos,
+            channel_podcasts: Load::Idle,
             search_input: String::new(),
             toast: None,
             clear_armed: false,
@@ -1990,6 +2020,10 @@ impl App {
                     app.podcast_tab = tab;
                 }
                 app.ensure_loaded();
+                // After the load, which starts a channel on its videos.
+                if value.trim().starts_with("channel-podcasts:") {
+                    app.channel_tab = ChannelTab::Podcasts;
+                }
             }
         }
         // Warm the public YouTube visitor context alongside the first screen,
@@ -2891,6 +2925,8 @@ impl App {
                     self.channel_next = None;
                     self.channel_more_loading = false;
                     self.channel_videos.clear();
+                    self.channel_tab = ChannelTab::Videos;
+                    self.channel_podcasts = Load::Idle;
                     self.channel = Load::Loading;
                     let youtube = self.youtube.clone();
                     self.spawn(async move {
@@ -4725,6 +4761,11 @@ impl App {
                             self.channel_videos.push(card);
                         }
                     }
+                }
+            }
+            Msg::ChannelPodcasts(id, result) => {
+                if self.channel_id == id {
+                    self.channel_podcasts = loaded(result);
                 }
             }
             Msg::Channel(id, result) => {
@@ -6728,18 +6769,9 @@ impl App {
             return;
         }
 
-        let (open, toggle) = self.podcast_tiles(ui);
+        let (open, toggle) = self.podcast_tiles(ui, &self.podcast_search.results);
         if let Some(card) = toggle {
-            let follow = !self.podcast_ids.contains(&card.id);
-            let podcast = db::Podcast {
-                playlist_id: card.id,
-                title: card.title,
-                channel_id: card.channel_id,
-                channel_name: card.channel_name,
-                cover: card.cover,
-                ..Default::default()
-            };
-            self.set_podcast_follow(&podcast, follow);
+            self.toggle_podcast_follow(card);
         } else if let Some(id) = open {
             self.navigate(Route::Podcast(id));
             return;
@@ -6763,18 +6795,33 @@ impl App {
         }
     }
 
-    /// The search results as tiles: a square cover, the title, the channel
-    /// and the episode count, and Follow. Returns the podcast to open and the
-    /// podcast whose Follow was pressed. A tile opens the podcast's own page
-    /// wherever it is clicked, as a row of Following does.
-    fn podcast_tiles(&self, ui: &mut Ui) -> (Option<String>, Option<PodcastCard>) {
+    /// Follows the podcast of a tile, or unfollows it when it is followed.
+    fn toggle_podcast_follow(&mut self, card: PodcastCard) {
+        let follow = !self.podcast_ids.contains(&card.id);
+        let podcast = db::Podcast {
+            playlist_id: card.id,
+            title: card.title,
+            channel_id: card.channel_id,
+            channel_name: card.channel_name,
+            cover: card.cover,
+            ..Default::default()
+        };
+        self.set_podcast_follow(&podcast, follow);
+    }
+
+    /// Podcasts as tiles, for the podcast search and a channel's Podcasts
+    /// tab: a square cover, the title, the channel and the episode count,
+    /// and Follow. Returns the podcast to open and the podcast whose Follow
+    /// was pressed. A tile opens the podcast's own page wherever it is
+    /// clicked, as a row of Following does.
+    fn podcast_tiles(&self, ui: &mut Ui, cards: &[PodcastCard]) -> (Option<String>, Option<PodcastCard>) {
         let mut open = None;
         let mut toggle = None;
         let gap = 18.0;
         let available = ui.available_width();
         let columns = (((available + gap) / (180.0 + gap)).floor() as usize).clamp(1, 8);
         let width = ((available - gap * (columns - 1) as f32) / columns as f32).min(240.0);
-        for row in self.podcast_search.results.chunks(columns) {
+        for row in cards.chunks(columns) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for card in row {
@@ -6896,7 +6943,7 @@ impl App {
         if back {
             self.back();
         } else if channel {
-            self.navigate(Route::Channel(playlist.channel_id.clone()));
+            self.open_channel_podcasts(playlist.channel_id.clone());
         } else if toggle {
             let podcast = db::Podcast {
                 playlist_id: playlist.id.clone(),
@@ -6907,6 +6954,56 @@ impl App {
                 ..Default::default()
             };
             self.set_podcast_follow(&podcast, !followed);
+        }
+    }
+
+    /// Opens a channel on its Podcasts tab. Where a podcast's page leads, so
+    /// that going from a podcast to its channel shows the channel's podcasts
+    /// and not everything it uploads.
+    fn open_channel_podcasts(&mut self, id: String) {
+        self.navigate(Route::Channel(id));
+        self.channel_tab = ChannelTab::Podcasts;
+    }
+
+    /// The Podcasts tab of a channel's page: the podcasts YouTube lists on
+    /// the channel's own Podcasts tab, as the tiles of the podcast search.
+    /// They are asked for when the tab is first shown.
+    fn channel_podcasts_tab(&mut self, ui: &mut Ui, channel_id: &str) {
+        if self.channel_podcasts.is_idle() {
+            self.channel_podcasts = Load::Loading;
+            let youtube = self.youtube.clone();
+            let id = channel_id.to_string();
+            self.spawn(async move {
+                let found = youtube.channel_podcasts(&id).await;
+                Msg::ChannelPodcasts(id, found)
+            });
+        }
+        // Taken out for the frame so that the tiles can be drawn by `self`.
+        let podcasts = std::mem::replace(&mut self.channel_podcasts, Load::Idle);
+        let mut picked = (None, None);
+        let mut retry = false;
+        match &podcasts {
+            Load::Idle | Load::Loading => {
+                ui.spinner();
+            }
+            Load::Failed(error) => {
+                ui.label(RichText::new(error).size(12.5).color(t::dim()));
+                ui.add_space(8.0);
+                retry = t::quiet_button(ui, "Try again").clicked();
+            }
+            Load::Ready(cards) if cards.is_empty() => {
+                ui.label(RichText::new("This channel lists no podcasts.").color(t::dim()));
+            }
+            Load::Ready(cards) => picked = self.podcast_tiles(ui, cards),
+        }
+        // Left idle after Try again, which asks once more on the next frame.
+        if !retry {
+            self.channel_podcasts = podcasts;
+        }
+        match picked {
+            (_, Some(card)) => self.toggle_podcast_follow(card),
+            (Some(id), None) => self.navigate(Route::Podcast(id)),
+            (None, None) => {}
         }
     }
 
@@ -7728,7 +7825,25 @@ impl App {
             ui.label(RichText::new(&channel.description).size(12.5).color(t::dim()));
         }
 
+        // YouTube gives a channel a Podcasts tab only when it has podcasts,
+        // and so does this page.
+        let tab = if channel.has_podcasts { self.channel_tab } else { ChannelTab::Videos };
+        if channel.has_podcasts {
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for option in ChannelTab::ALL {
+                    if settings_tab_chip(ui, tab == option, option.label()).clicked() {
+                        self.channel_tab = option;
+                    }
+                }
+            });
+        }
         ui.add_space(18.0);
+        if tab == ChannelTab::Podcasts {
+            self.channel_podcasts_tab(ui, &id);
+            return;
+        }
         let videos = if self.channel_videos.is_empty() {
             channel.videos.clone()
         } else {
@@ -14199,7 +14314,8 @@ fn start_podcast_tab(value: &str) -> Option<PodcastTab> {
     }
 }
 
-/// The page `RUSTTUBE_START` names: `channel:<id>`, `playlist:<id>`,
+/// The page `RUSTTUBE_START` names: `channel:<id>`, `channel-podcasts:<id>`
+/// (the channel's Podcasts tab), `playlist:<id>`,
 /// `podcast:<id>`, `video:<id>`, `settings:<tab>`, `feed:<tab name or place>`,
 /// `feed-edit`, `podcasts[:<tab>]`, or one of the pages that need no id.
 /// Anything else is ignored.
@@ -14209,7 +14325,9 @@ fn start_route(value: &str) -> Option<Route> {
         return Some(Route::Podcasts);
     }
     match value.split_once(':') {
-        Some(("channel", id)) if rusttube_youtube::is_channel_id(id) => Some(Route::Channel(id.to_string())),
+        Some(("channel" | "channel-podcasts", id)) if rusttube_youtube::is_channel_id(id) => {
+            Some(Route::Channel(id.to_string()))
+        }
         Some(("playlist", id)) if rusttube_youtube::is_playlist_id(id) => {
             Some(Route::RemotePlaylist(id.to_string()))
         }
@@ -14986,6 +15104,8 @@ mod tests {
         let playlist = "PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI";
         let video = "dQw4w9WgXcQ";
         assert!(start_route(&format!("channel:{channel}")) == Some(Route::Channel(channel.into())));
+        assert!(start_route(&format!("channel-podcasts:{channel}")) == Some(Route::Channel(channel.into())));
+        assert!(start_route("channel-podcasts:nope").is_none());
         assert!(start_route(&format!("playlist:{playlist}")) == Some(Route::RemotePlaylist(playlist.into())));
         assert!(start_route(&format!("video:{video}")) == Some(Route::Watch(video.into())));
         assert!(start_route(&format!("podcast:{playlist}")) == Some(Route::Podcast(playlist.into())));
