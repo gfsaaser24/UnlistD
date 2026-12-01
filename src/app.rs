@@ -7,6 +7,7 @@
 
 use crate::db::{self, DownloadState, HistoryEntry, StatsOverview, Subscription};
 use crate::downloads;
+use crate::signin;
 use crate::stream::{self, Resolved, Streams};
 use crate::sync::{self, SyncReport, SyncSettings};
 use crate::theme as t;
@@ -18,7 +19,8 @@ use futures::StreamExt;
 use rusqlite::Connection;
 use rusttube_youtube::{
     ChannelCard, ChannelFeed, ChannelPage, ChannelSummary, Chapter, Comment, CommentSection, FeedError, FeedSource,
-    Page, PlaylistPage, RemotePlaylist, SearchPage, SearchResults, VideoCard, VideoDetail, Watch, YouTube,
+    Page, PlaylistPage, RemotePlaylist, SearchPage, SearchResults, SessionState, VideoCard, VideoDetail, Watch,
+    YouTube,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -46,6 +48,8 @@ enum Route {
     Downloads,
     Stats,
     Settings,
+    /// Google's sign-in page, in a web view over the content area.
+    SignIn,
 }
 
 impl Route {
@@ -61,7 +65,7 @@ impl Route {
             Route::History => "history",
             Route::Downloads => "downloads",
             Route::Stats => "stats",
-            Route::Settings => "settings",
+            Route::Settings | Route::SignIn => "settings",
         }
     }
 
@@ -139,6 +143,10 @@ enum Msg {
     /// An action of the Library card ended. `None` when its file dialog was
     /// closed without a file; otherwise the line to show, or why it failed.
     Library(LibraryJob, Option<Result<String, String>>),
+    /// What `YouTube::sign_in` answered for the cookies of the sign-in view.
+    SignedIn(Result<(), String>),
+    /// The sign-in view's profile folder was deleted, or why it was not.
+    SignInProfileRemoved(Result<(), String>),
     /// What the worker of the download with this row id reports.
     Download(i64, downloads::Event),
     /// The folder chosen for downloads, or `None` when the dialog was closed
@@ -1123,6 +1131,36 @@ pub struct App {
     recommended_pending: bool,
     gamepad: Option<gilrs::Gilrs>,
     ai_test: Load<String>,
+    /// Whose YouTube the app shows: what the session folder held at launch,
+    /// as signing in and out changed it since.
+    account: SessionState,
+    /// `%LOCALAPPDATA%\RustTube\session`, or why sign-in is refused.
+    session_folder: Result<PathBuf, String>,
+    /// What the last Account card action did, or why it failed.
+    account_note: Option<Result<String, String>>,
+    /// The sign-in page while it is open.
+    sign_in: Option<SignInFlow>,
+    /// Where the sign-in view goes, in points: the content area below the
+    /// sign-in page's bar, as the last frame laid it out.
+    sign_in_rect: Option<Rect>,
+    /// The view's profile folder is being deleted. No view opens until it is
+    /// gone, so a new view never shares it with the one before.
+    sign_in_profile_removing: bool,
+}
+
+/// The sign-in page while it is open: its view, and how far the sign-in got.
+struct SignInFlow {
+    /// `None` until the page has had a frame to say where the view goes.
+    view: Option<signin::View>,
+    opened: Instant,
+    last_read: Instant,
+    /// When a sign-in first showed in the view, with the cookies then. They
+    /// are read once more a little later, and these are the fallback.
+    found: Option<(Instant, String)>,
+    /// `sign_in` was called and has not answered yet.
+    finishing: bool,
+    first_page_logged: bool,
+    bounds: [i32; 4],
 }
 
 impl App {
@@ -1386,7 +1424,14 @@ impl App {
             recommended_pending: false,
             gamepad,
             ai_test: Load::Idle,
+            account: SessionState::Private,
+            session_folder: Err(String::new()),
+            account_note: None,
+            sign_in: None,
+            sign_in_rect: None,
+            sign_in_profile_removing: false,
         };
+        app.load_session();
 
         app.refresh_subs();
         app.reload_downloads();
@@ -2016,6 +2061,10 @@ impl App {
     }
 
     fn remember(stack: &mut Vec<Route>, route: Route) {
+        // Going back to the sign-in page would open a new sign-in.
+        if route == Route::SignIn {
+            return;
+        }
         stack.push(route);
         if stack.len() > 40 {
             stack.remove(0);
@@ -4022,6 +4071,23 @@ impl App {
                     });
                     self.download_folder = folder;
                     self.reload_downloads();
+                }
+            }
+            Msg::SignedIn(result) => {
+                self.account = self.youtube.session_state();
+                let stop = if result.is_ok() { "signed in" } else { "YouTube did not take the sign-in" };
+                self.account_note = Some(result.map(|()| "Signed in to YouTube.".to_string()));
+                self.close_sign_in(stop);
+                self.leave_sign_in_page();
+            }
+            Msg::SignInProfileRemoved(result) => {
+                self.sign_in_profile_removing = false;
+                match result {
+                    Ok(()) => sign_in_timing("closed, profile removed"),
+                    Err(why) => {
+                        sign_in_timing("closed, profile NOT removed");
+                        self.account_note = Some(Err(why));
+                    }
                 }
             }
             Msg::Library(job, outcome) => {
@@ -8983,6 +9049,12 @@ impl App {
 
                 ui.add_space(14.0);
 
+                // Account. Like the Library card it acts at once, outside
+                // "Save settings", and nothing of it is a setting.
+                t::card_frame().show(ui, |ui| self.account_card(ui));
+
+                ui.add_space(14.0);
+
                 // Local data
                 t::card_frame().show(ui, |ui| {
                     ui.label(RichText::new("Local data").size(14.5).strong());
@@ -9784,8 +9856,274 @@ enum Which {
     Stats,
 }
 
+/// Signing in, from the Account card to the sign-in page and back.
+impl App {
+    /// At launch: the session an earlier launch stored, read without asking
+    /// YouTube anything, and a view profile a crash left behind removed.
+    fn load_session(&mut self) {
+        self.session_folder = if cfg!(windows) {
+            signin::session_folder(std::env::var_os("LOCALAPPDATA").as_deref())
+        } else {
+            Err("Signing in to YouTube is not available on this platform yet.".to_string())
+        };
+        let Ok(folder) = &self.session_folder else { return };
+        if let Err(why) = signin::remove_view_profile(folder, &signin::view_profile(folder)) {
+            self.account_note = Some(Err(why));
+        }
+        self.account = self.youtube.load_session(folder);
+    }
+
+    fn account_card(&mut self, ui: &mut Ui) {
+        let card = signin::account_card(self.account, cfg!(windows));
+        ui.label(RichText::new("Account").size(14.5).strong());
+        ui.label(RichText::new(card.mode).size(12.5).color(t::text()));
+        ui.add_space(6.0);
+        for line in &card.lines {
+            ui.label(RichText::new(*line).size(11.8).color(t::dim_2()));
+            ui.add_space(2.0);
+        }
+        ui.add_space(8.0);
+        let (mut open, mut sign_out) = (false, false);
+        ui.horizontal_wrapped(|ui| {
+            if let Some(label) = card.sign_in {
+                ui.add_enabled_ui(!self.sign_in_profile_removing, |ui| open = t::accent_button(ui, label).clicked());
+            }
+            if card.sign_out {
+                sign_out = t::quiet_button(ui, "Sign out").clicked();
+            }
+        });
+        if let Some(note) = &self.account_note {
+            let (line, color) = match note {
+                Ok(line) => (line, t::text()),
+                Err(line) => (line, t::DANGER),
+            };
+            ui.add_space(6.0);
+            ui.label(RichText::new(line).size(11.5).color(color));
+        }
+        if open {
+            match &self.session_folder {
+                Ok(_) => {
+                    self.account_note = None;
+                    self.navigate(Route::SignIn);
+                }
+                Err(why) => self.account_note = Some(Err(why.clone())),
+            }
+        }
+        if sign_out {
+            self.account_note = Some(
+                self.youtube.sign_out().map(|()| "Signed out. The session was deleted from this computer.".to_string()),
+            );
+            self.account = self.youtube.session_state();
+        }
+    }
+
+    /// The sign-in page: a thin bar, and below it the place of the view.
+    fn view_sign_in(&mut self, ui: &mut Ui) {
+        let finishing = self.sign_in.as_ref().is_some_and(|flow| flow.finishing);
+        let mut cancel = false;
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Sign in to YouTube").size(14.5).strong());
+                let line = if finishing {
+                    "Finishing sign-in…"
+                } else {
+                    "RustTube reads the YouTube cookies from this view once you are signed in."
+                };
+                ui.label(RichText::new(line).size(11.8).color(t::dim_2()));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(20.0);
+                cancel = t::quiet_button(ui, "Cancel").clicked();
+            });
+        });
+        ui.add_space(10.0);
+        let mut area = ui.available_rect_before_wrap();
+        area.max.x -= 20.0;
+        ui.painter().rect_filled(area, 0.0, t::bg());
+        ui.painter().text(
+            area.center(),
+            Align2::CENTER_CENTER,
+            "Opening Google's sign-in page…",
+            t::regular(13.0),
+            t::dim_2(),
+        );
+        self.sign_in_rect = Some(area);
+        if cancel {
+            self.close_sign_in("cancelled");
+            self.leave_sign_in_page();
+        }
+    }
+
+    /// Every frame: opens the view when the sign-in page shows, keeps it over
+    /// its place, reads its cookies, and closes it when the page is left.
+    fn drive_sign_in(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if self.route != Route::SignIn {
+            if self.sign_in.is_some() {
+                self.close_sign_in("left the sign-in page");
+            }
+            return;
+        }
+        let folder = match &self.session_folder {
+            Ok(folder) => folder.clone(),
+            Err(why) => {
+                self.account_note = Some(Err(why.clone()));
+                self.leave_sign_in_page();
+                return;
+            }
+        };
+        // Repaint now and then, so the cookies are read without input.
+        ctx.request_repaint_after(Duration::from_millis(250));
+        let Some(area) = self.sign_in_rect else { return };
+        if self.sign_in_profile_removing {
+            return;
+        }
+        let scale = ctx.pixels_per_point();
+        let bounds = [
+            (area.left() * scale).round() as i32,
+            (area.top() * scale).round() as i32,
+            (area.width() * scale).round() as i32,
+            (area.height() * scale).round() as i32,
+        ];
+        let flow = self.sign_in.get_or_insert_with(|| SignInFlow {
+            view: None,
+            opened: Instant::now(),
+            last_read: Instant::now(),
+            found: None,
+            finishing: false,
+            first_page_logged: false,
+            bounds,
+        });
+        let Some(view) = &flow.view else {
+            match signin::View::open(frame, bounds, &signin::view_profile(&folder)) {
+                Ok(view) => {
+                    sign_in_timing("opened");
+                    flow.view = Some(view);
+                    flow.opened = Instant::now();
+                    flow.last_read = Instant::now();
+                    flow.bounds = bounds;
+                }
+                Err(why) => {
+                    self.account_note = Some(Err(format!(
+                        "The sign-in page could not open: {why}. It needs the Microsoft Edge WebView2 Runtime, \
+                         which comes with Windows 10 and 11 and with Edge."
+                    )));
+                    self.close_sign_in("the view did not start");
+                    self.leave_sign_in_page();
+                }
+            }
+            return;
+        };
+        if flow.bounds != bounds {
+            view.set_bounds(bounds);
+            flow.bounds = bounds;
+        }
+        if let Some(page) = view.take_loaded() {
+            if !flow.first_page_logged {
+                flow.first_page_logged = true;
+                sign_in_timing(&format!(
+                    "first page loaded after {:.2}s: {}",
+                    flow.opened.elapsed().as_secs_f64(),
+                    signin::page_label(&page)
+                ));
+            }
+        }
+        if flow.finishing {
+            return;
+        }
+        if flow.found.is_none() && flow.opened.elapsed() >= signin::LIMIT {
+            let waited = flow.opened.elapsed().as_secs();
+            self.account_note =
+                Some(Err("No sign-in arrived within 10 minutes, so the sign-in page was closed.".to_string()));
+            self.close_sign_in(&format!("no login after {waited} s"));
+            self.leave_sign_in_page();
+            return;
+        }
+        // The cookies of a sign-in, once they have had time to settle.
+        let mut ready = None;
+        match &flow.found {
+            Some((seen, first)) if seen.elapsed() >= signin::SETTLE => {
+                let again = view.cookies().map(|cookies| signin::cookies_txt(&cookies));
+                ready = Some(match again {
+                    Ok(again) if rusttube_youtube::browser_sign_in::is_sign_in(&again) => again,
+                    _ => first.clone(),
+                });
+            }
+            Some(_) => {}
+            None if flow.last_read.elapsed() >= signin::POLL => {
+                flow.last_read = Instant::now();
+                if let Ok(cookies) = view.cookies() {
+                    let text = signin::cookies_txt(&cookies);
+                    if rusttube_youtube::browser_sign_in::is_sign_in(&text) {
+                        sign_in_timing("a sign-in is in the view; reading the cookies again in 3 s");
+                        flow.found = Some((Instant::now(), text));
+                    }
+                }
+            }
+            None => {}
+        }
+        if let Some(cookies) = ready {
+            flow.found = None;
+            flow.finishing = true;
+            let youtube = self.youtube.clone();
+            self.spawn(async move { Msg::SignedIn(youtube.sign_in(&cookies, &folder).await) });
+        }
+    }
+
+    /// Closes the view and deletes its profile folder off the UI thread.
+    fn close_sign_in(&mut self, stop: &str) {
+        let Some(flow) = self.sign_in.take() else { return };
+        sign_in_timing(stop);
+        if let Some(view) = flow.view {
+            view.release_focus();
+            drop(view);
+        }
+        self.sign_in_rect = None;
+        self.ctx.request_repaint();
+        let Ok(folder) = self.session_folder.clone() else { return };
+        self.sign_in_profile_removing = true;
+        self.spawn(async move {
+            let profile = signin::view_profile(&folder);
+            let removed =
+                tokio::task::spawn_blocking(move || signin::remove_view_profile_patiently(&folder, &profile)).await;
+            Msg::SignInProfileRemoved(
+                removed.unwrap_or_else(|_| Err("Could not delete the sign-in view's profile folder.".to_string())),
+            )
+        });
+    }
+
+    /// At exit there is no next frame to hear back from a task, so the
+    /// profile folder is deleted here, waiting for WebView2 to let go of it.
+    fn close_sign_in_now(&mut self) {
+        let Some(flow) = self.sign_in.take() else { return };
+        sign_in_timing("closed with the app");
+        drop(flow.view);
+        if let Ok(folder) = &self.session_folder {
+            match signin::remove_view_profile_patiently(folder, &signin::view_profile(folder)) {
+                Ok(()) => sign_in_timing("closed, profile removed"),
+                Err(_) => sign_in_timing("closed, profile NOT removed"),
+            }
+        }
+    }
+
+    /// Back to Settings without the sign-in page in the history.
+    fn leave_sign_in_page(&mut self) {
+        if self.route == Route::SignIn {
+            self.route = Route::Settings;
+            self.ensure_loaded();
+        }
+    }
+}
+
+/// A `RUSTTUBE_TIMING` line about the sign-in view. It never names a cookie,
+/// and a page only by host and path.
+fn sign_in_timing(line: &str) {
+    if stream::timing_enabled() {
+        eprintln!("[rusttube timing] sign-in view: {line}");
+    }
+}
+
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, window: &mut eframe::Frame) {
         while let Ok(message) = self.rx.try_recv() {
             self.handle(message);
         }
@@ -9862,6 +10200,12 @@ impl eframe::App for App {
                     self.fullscreen_view(ui);
                     return;
                 }
+                // The web view is a window of its own over this area, so the
+                // page does not scroll.
+                if self.route == Route::SignIn {
+                    self.view_sign_in(ui);
+                    return;
+                }
                 let default_scroll = ui.style().spacing.scroll;
                 // Put only the page scrollbar on the window edge. The inner
                 // margin keeps the page clear of it; nested scroll areas get
@@ -9919,6 +10263,7 @@ impl eframe::App for App {
                             Route::Downloads => self.view_downloads(ui),
                             Route::Stats => self.view_stats(ui),
                             Route::Settings => self.view_settings(ui),
+                            Route::SignIn => {}
                         }
                     });
                 if self.closing.is_some() {
@@ -9949,9 +10294,11 @@ impl eframe::App for App {
         self.sync_hover_preview();
         self.suggestions_layer(ctx);
         self.toast_layer(ctx);
+        self.drive_sign_in(ctx, window);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.close_sign_in_now();
         self.flush_watch();
         self.stop_downloads();
         self.player.quit();
@@ -10177,6 +10524,7 @@ fn start_route(value: &str) -> Option<Route> {
             "saved" => Some(Route::Saved),
             "playlists" => Some(Route::Playlists),
             "stats" => Some(Route::Stats),
+            "signin" => Some(Route::SignIn),
             _ => None,
         },
     }
@@ -10673,6 +11021,8 @@ mod tests {
         assert!(start_route("playlists") == Some(Route::Playlists));
         assert!(start_route("stats") == Some(Route::Stats));
         assert!(start_route(" settings ") == Some(Route::Settings));
+        assert!(start_route("signin") == Some(Route::SignIn));
+        assert!(start_route("signin:x").is_none());
     }
 
     #[test]

@@ -5,6 +5,7 @@ mod db;
 mod downloads;
 mod embed;
 mod player;
+mod signin;
 mod sponsor;
 mod stream;
 mod summary;

@@ -58,6 +58,14 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
 ] }
 raw-window-handle = "0.6"
+# The sign-in page of the Account card: an Edge WebView2 inside the app's own
+# window, with its own profile folder. Windows only.
+wry = { version = "0.58", default-features = false }
+# The view's cookies are read through WebView2's own cookie manager, the one
+# wry wraps: wry's cookie type drops the leading dot of a domain, and with it
+# whether `www.youtube.com` gets the cookie. The versions wry 0.58 uses.
+webview2-com = "0.39"
+windows-core = "0.62"
 
 [build-dependencies]
 pkg-config = "0.3"

@@ -91,6 +91,14 @@ switch ($Action) {
         $out = Join-Path $repo "target\$target\$profileDir"
         # The exe looks for these beside itself.
         Copy-Item (Join-Path $Deps "libmpv\libmpv-2.dll"), (Join-Path $Deps "yt-dlp\yt-dlp.exe") $out -Force
+        # A GNU build links WebView2's loader as a DLL (MSVC links it in), and
+        # the exe does not start without it. The webview2-com-sys crate ships
+        # it and its build script puts a copy under target.
+        $loader = Get-ChildItem (Join-Path $out "build") -Recurse -Filter "WebView2Loader.dll" |
+            Where-Object { $_.Directory.Name -eq "x64" -and $_.FullName -like "*webview2-com-sys*" } |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if (-not $loader) { throw "No x64 WebView2Loader.dll under $out\build. Did the build run?" }
+        Copy-Item $loader.FullName $out -Force
         if ($Sandbox) {
             # Not "$sandbox": PowerShell names ignore case, and that is the switch.
             $profileRoot = Join-Path $Deps "launch-sandbox"
