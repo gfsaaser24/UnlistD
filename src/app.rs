@@ -1971,12 +1971,16 @@ impl App {
                     app.settings_tab = tab;
                 }
                 // `feed:<tab>` opens that tab for this launch only; plain
-                // `feed` opens "All". Neither is remembered.
+                // `feed` opens "All", and `feed-edit` opens it with the list
+                // of what it shows. None of them is remembered.
                 if let Some(spec) = start_feed_tab(&value) {
                     let tab = find_feed_tab(&app.feed_tabs, spec).map(|tab| tab.tab_id.clone());
                     app.show_feed_tab(tab);
-                } else if value.trim() == "feed" {
+                } else if matches!(value.trim(), "feed" | "feed-edit") {
                     app.show_feed_tab(None);
+                    if value.trim() == "feed-edit" {
+                        app.open_all_editor();
+                    }
                 }
                 app.notes_page.selected = start_notes_video(&value);
                 if let Some(tab) = podcast_start {
@@ -14155,7 +14159,7 @@ fn start_podcast_tab(value: &str) -> Option<PodcastTab> {
 
 /// The page `RUSTTUBE_START` names: `channel:<id>`, `playlist:<id>`,
 /// `podcast:<id>`, `video:<id>`, `settings:<tab>`, `feed:<tab name or place>`,
-/// `podcasts[:<tab>]`, or one of the pages that need no id.
+/// `feed-edit`, `podcasts[:<tab>]`, or one of the pages that need no id.
 /// Anything else is ignored.
 fn start_route(value: &str) -> Option<Route> {
     let value = value.trim();
@@ -14175,7 +14179,7 @@ fn start_route(value: &str) -> Option<Route> {
         Some(_) => None,
         None => match value {
             "settings" => Some(Route::Settings),
-            "feed" => Some(Route::Subscriptions),
+            "feed" | "feed-edit" => Some(Route::Subscriptions),
             "history" => Some(Route::History),
             "downloads" => Some(Route::Downloads),
             "notes" => Some(Route::Notes),
@@ -14860,6 +14864,7 @@ mod tests {
     #[test]
     fn the_start_route_opens_the_subscriptions_page_on_the_tab_it_names() {
         assert!(start_route("feed") == Some(Route::Subscriptions));
+        assert!(start_route("feed-edit") == Some(Route::Subscriptions));
         assert!(start_route("feed:Tech") == Some(Route::Subscriptions));
         assert!(start_route(" feed:2 ") == Some(Route::Subscriptions));
         assert!(start_route("feed:").is_none());
