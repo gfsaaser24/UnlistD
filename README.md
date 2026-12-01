@@ -59,7 +59,9 @@ when the pointer touches the left edge (the top-bar button then pins it open),
 and opening a video can grow the clicked thumbnail into the player instead of
 cutting to the new page. Animation speed (Slow / Normal / Fast) scales both the
 sidebar slide and the video open/close transitions; Normal is the default and
-Reset returns to it. Channel pages load their next page as you approach the end
+Reset returns to it. The top bar and the window buttons hide until the pointer
+touches the top edge of the window; "Keep the top bar and window buttons pinned"
+in the same card keeps them shown. Channel pages load their next page as you approach the end
 of the grid, so there is no button to press.
 
 ## Playback

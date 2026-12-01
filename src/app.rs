@@ -293,6 +293,7 @@ struct SettingsDraft {
     rclone_remotes: Vec<String>,
     auto_update: bool,
     sidebar_hover: bool,
+    top_bar_pinned: bool,
     watch_zoom: bool,
     anim_speed: String,
     icon_skin: String,
@@ -953,6 +954,9 @@ pub struct App {
     topbar_from: f32,
     topbar_to: f32,
     topbar_started: Instant,
+    /// Setting: keep the top bar and the window buttons shown instead of
+    /// hiding them until the pointer comes near.
+    top_bar_pinned: bool,
     /// Whether the search field had the keyboard last frame; the bar must not
     /// slide away from someone who is typing in it.
     search_focused: bool,
@@ -1226,6 +1230,9 @@ impl App {
         let sidebar_hover = db::get_setting(&conn, "sidebar_hover")
             .map(|v| v == "1")
             .unwrap_or(false);
+        let top_bar_pinned = db::get_setting(&conn, "top_bar_pinned")
+            .map(|v| v == "1")
+            .unwrap_or(false);
         let anim_speed = anim_preset(&db::get_setting(&conn, "anim_speed").unwrap_or_default())
             .to_string();
         let watch_zoom = db::get_setting(&conn, "watch_zoom")
@@ -1379,10 +1386,11 @@ impl App {
                 .unwrap_or(Duration::from_secs(4)),
             shot_requested: false,
             search_rect: None,
-            topbar_reveal: 0.0,
-            topbar_from: 0.0,
-            topbar_to: 0.0,
+            topbar_reveal: if top_bar_pinned { 1.0 } else { 0.0 },
+            topbar_from: if top_bar_pinned { 1.0 } else { 0.0 },
+            topbar_to: if top_bar_pinned { 1.0 } else { 0.0 },
             topbar_started: Instant::now(),
+            top_bar_pinned,
             search_focused: false,
             #[cfg(target_os = "macos")]
             traffic_lights: Some(false),
@@ -2621,6 +2629,9 @@ impl App {
                 sidebar_hover: db::get_setting(conn, "sidebar_hover")
                     .map(|value| value == "1")
                     .unwrap_or(false),
+                top_bar_pinned: db::get_setting(conn, "top_bar_pinned")
+                    .map(|value| value == "1")
+                    .unwrap_or(false),
                 watch_zoom: db::get_setting(conn, "watch_zoom")
                     .map(|value| value != "0")
                     .unwrap_or(true),
@@ -2675,6 +2686,7 @@ impl App {
         self.wide_player = draft.wide_player;
         self.preview_enabled = draft.previews;
         self.sidebar_hover = draft.sidebar_hover;
+        self.set_top_bar_pinned(draft.top_bar_pinned);
         self.watch_zoom = draft.watch_zoom;
         self.anim_speed = draft.anim_speed.clone();
         if !self.sidebar_hover {
@@ -2722,6 +2734,11 @@ impl App {
                 conn,
                 "sidebar_hover",
                 if draft.sidebar_hover { "1" } else { "0" },
+            );
+            let _ = db::set_setting(
+                conn,
+                "top_bar_pinned",
+                if draft.top_bar_pinned { "1" } else { "0" },
             );
             let _ = db::set_setting(
                 conn,
@@ -4486,26 +4503,27 @@ impl App {
             });
     }
 
-    /// The top bar is chrome, not content: the whole thing stays away until
-    /// the pointer comes near the top of the window.
+    /// Pinning shows the bar at once, as turning sidebar hover off snaps the
+    /// sidebar; unpinning lets it slide away on its own once the pointer leaves.
+    fn set_top_bar_pinned(&mut self, pinned: bool) {
+        self.top_bar_pinned = pinned;
+        if pinned {
+            self.topbar_reveal = 1.0;
+            self.topbar_from = 1.0;
+            self.topbar_to = 1.0;
+        }
+    }
+
+    /// The top bar is chrome, not content: unless pinned, the whole thing
+    /// stays away until the pointer comes near the top of the window.
     fn animate_top_bar(&mut self, ctx: &egui::Context) {
-        // Once open, the bar keeps itself open while the pointer is anywhere
-        // over it; closed, only the top edge of the window reopens it.
-        let band = if self.topbar_reveal > 0.01 {
-            t::TOP_BAR_HEIGHT + CHROME_HOT_MARGIN
-        } else {
-            TOP_BAR_EDGE
-        };
-        let near = ctx
-            .pointer_hover_pos()
-            .is_some_and(|pos| pos.y <= ctx.screen_rect().top() + band);
-        // A field being typed in, or a channel dropdown under it, must not
-        // disappear while it is in use.
-        let target = if near || self.search_focused || self.suggest_visible {
-            1.0
-        } else {
-            0.0
-        };
+        let target = top_bar_target(
+            self.top_bar_pinned,
+            self.topbar_reveal,
+            ctx.pointer_hover_pos(),
+            ctx.screen_rect(),
+            self.search_focused || self.suggest_visible,
+        );
         if target != self.topbar_to {
             self.topbar_from = self.topbar_reveal;
             self.topbar_to = target;
@@ -4523,10 +4541,10 @@ impl App {
 
     /// Minimize, maximize/restore and close for the undecorated Windows window.
     /// They appear only over the top-right corner, so they stay out of the way
-    /// exactly like the macOS traffic lights.
+    /// exactly like the macOS traffic lights, unless the top bar is pinned.
     fn caption_buttons(&self, ui: &mut Ui, ctx: &egui::Context) {
         let bar = ui.max_rect();
-        let near = ctx.pointer_hover_pos().is_some_and(|pos| {
+        let near = self.top_bar_pinned || ctx.pointer_hover_pos().is_some_and(|pos| {
             let screen = ctx.screen_rect();
             pos.x >= screen.right() - t::WINDOW_BUTTONS_WIDTH - CAPTION_HOT_PAD
                 && pos.y <= screen.top() + t::TOP_BAR_HEIGHT + CHROME_HOT_MARGIN
@@ -4751,7 +4769,7 @@ impl App {
             self.traffic_lights = None;
             return;
         }
-        let visible = ctx.pointer_hover_pos().is_some_and(|pos| {
+        let visible = self.top_bar_pinned || ctx.pointer_hover_pos().is_some_and(|pos| {
             let screen = ctx.screen_rect();
             pos.x <= screen.left() + TRAFFIC_HOT_WIDTH
                 && pos.y <= screen.top() + t::TOP_BAR_HEIGHT + CHROME_HOT_MARGIN
@@ -7438,9 +7456,12 @@ impl App {
     /// Re-read the preferences that sync across devices after a merge, so a
     /// change made on another machine takes effect without a restart.
     fn reload_synced_settings(&mut self) {
-        let Some((hover, wide, previews, zoom, anim, visible)) = self.with_db(|conn| {
+        let Some((hover, top_pinned, wide, previews, zoom, anim, visible)) = self.with_db(|conn| {
             (
                 db::get_setting(conn, "sidebar_hover")
+                    .map(|v| v == "1")
+                    .unwrap_or(false),
+                db::get_setting(conn, "top_bar_pinned")
                     .map(|v| v == "1")
                     .unwrap_or(false),
                 db::get_setting(conn, "wide_player")
@@ -7462,6 +7483,7 @@ impl App {
             return;
         };
         self.sidebar_hover = hover;
+        self.set_top_bar_pinned(top_pinned);
         self.wide_player = wide;
         self.preview_enabled = previews;
         self.watch_zoom = zoom;
@@ -8514,6 +8536,25 @@ impl App {
                     ui.label(
                         RichText::new(
                             "Slides in when the pointer touches the left edge. The top-bar button then pins it open.",
+                        )
+                        .size(11.0)
+                        .color(t::dim_2()),
+                    );
+                    ui.add_space(8.0);
+                    let mut pinned = self.settings.top_bar_pinned;
+                    if ui
+                        .checkbox(&mut pinned, "Keep the top bar and window buttons pinned")
+                        .changed()
+                    {
+                        self.settings.top_bar_pinned = pinned;
+                        self.set_top_bar_pinned(pinned);
+                        let _ = self.with_db(|conn| {
+                            db::set_setting(conn, "top_bar_pinned", if pinned { "1" } else { "0" })
+                        });
+                    }
+                    ui.label(
+                        RichText::new(
+                            "Off, they hide until the pointer touches the top edge of the window.",
                         )
                         .size(11.0)
                         .color(t::dim_2()),
@@ -10409,6 +10450,33 @@ fn sidebar_target(
     0.0
 }
 
+/// Where the top bar should be heading: 1.0 shown, 0.0 hidden. `in_use` is
+/// the search field having the keyboard or its dropdown being open, which must
+/// not disappear under someone using them.
+fn top_bar_target(
+    pinned: bool,
+    reveal: f32,
+    pointer: Option<egui::Pos2>,
+    screen: Rect,
+    in_use: bool,
+) -> f32 {
+    if pinned || in_use {
+        return 1.0;
+    }
+    // Once open, the bar keeps itself open while the pointer is anywhere over
+    // it; closed, only the top edge of the window reopens it.
+    let band = if reveal > 0.01 {
+        t::TOP_BAR_HEIGHT + CHROME_HOT_MARGIN
+    } else {
+        TOP_BAR_EDGE
+    };
+    if pointer.is_some_and(|pos| pos.y <= screen.top() + band) {
+        1.0
+    } else {
+        0.0
+    }
+}
+
 /// One comment: who wrote it, when, how many liked it, and what it says.
 fn comment_row(ui: &mut Ui, comment: &Comment) {
     ui.horizontal_wrapped(|ui| {
@@ -10903,6 +10971,29 @@ mod tests {
         assert_eq!(sidebar_target(false, true, 0.1, Some(panel), screen), 1.0);
         // Closed: hovering the content area does nothing.
         assert_eq!(sidebar_target(false, true, 0.0, Some(panel), screen), 0.0);
+    }
+
+    #[test]
+    fn top_bar_target_is_pinned_or_follows_the_pointer() {
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1200.0, 800.0));
+        let page = Some(egui::pos2(600.0, 400.0));
+        // Pinned is always shown, wherever the pointer is or is not.
+        assert_eq!(top_bar_target(true, 0.0, None, screen, false), 1.0);
+        assert_eq!(top_bar_target(true, 1.0, page, screen, false), 1.0);
+        // Hidden: the top 16 points reopen it, anything lower does not.
+        assert_eq!(top_bar_target(false, 0.0, Some(egui::pos2(600.0, 4.0)), screen, false), 1.0);
+        assert_eq!(top_bar_target(false, 0.0, Some(egui::pos2(600.0, 16.0)), screen, false), 1.0);
+        assert_eq!(top_bar_target(false, 0.0, Some(egui::pos2(600.0, 40.0)), screen, false), 0.0);
+        // Shown: the whole 56-point bar plus 14 points of slack keep it open.
+        assert_eq!(top_bar_target(false, 1.0, Some(egui::pos2(600.0, 40.0)), screen, false), 1.0);
+        assert_eq!(top_bar_target(false, 0.3, Some(egui::pos2(600.0, 70.0)), screen, false), 1.0);
+        assert_eq!(top_bar_target(false, 1.0, Some(egui::pos2(600.0, 71.0)), screen, false), 0.0);
+        // Over the page, or out of the window, it hides.
+        assert_eq!(top_bar_target(false, 1.0, page, screen, false), 0.0);
+        assert_eq!(top_bar_target(false, 1.0, None, screen, false), 0.0);
+        // Typing in the search field or an open dropdown keeps it shown.
+        assert_eq!(top_bar_target(false, 1.0, page, screen, true), 1.0);
+        assert_eq!(top_bar_target(false, 0.0, None, screen, true), 1.0);
         // No pointer (window unfocused) settles hidden.
         assert_eq!(sidebar_target(false, true, 0.8, None, screen), 0.0);
     }
