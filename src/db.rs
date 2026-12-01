@@ -204,6 +204,42 @@ pub struct PlaylistItem {
     pub deleted: bool,
 }
 
+/// A tab of the Subscriptions page that the user made: a name, and the
+/// channels in it (`FeedTabChannel`). Synced like a playlist.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct FeedTab {
+    pub tab_id: String,
+    #[serde(default)]
+    pub name: String,
+    /// Where the tab sits in the row, lowest first.
+    #[serde(default)]
+    pub position: i64,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub deleted: bool,
+}
+
+/// A channel in a tab. The name and avatar are kept because the channel
+/// need not be a subscription, so nothing else here may know them.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct FeedTabChannel {
+    pub tab_id: String,
+    pub channel_id: String,
+    #[serde(default)]
+    pub channel_name: String,
+    #[serde(default)]
+    pub channel_avatar: String,
+    #[serde(default)]
+    pub added_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub deleted: bool,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct SyncedSetting {
     pub key: String,
@@ -236,6 +272,13 @@ pub struct SyncPayload {
     pub searches: Vec<SearchEntry>,
     #[serde(default)]
     pub settings: Vec<SyncedSetting>,
+    /// The Subscriptions page's own tabs. A file from a build before them has
+    /// neither field and reads as no tabs; a build before them ignores both,
+    /// so the format stays 2.
+    #[serde(default)]
+    pub feed_tabs: Vec<FeedTab>,
+    #[serde(default)]
+    pub feed_tab_channels: Vec<FeedTabChannel>,
 }
 
 #[derive(Serialize, Default, Debug)]
@@ -249,6 +292,8 @@ pub struct MergeReport {
     pub playlist_items: usize,
     pub searches: usize,
     pub settings: usize,
+    pub feed_tabs: usize,
+    pub feed_tab_channels: usize,
 }
 
 /// What importing a list of channels did.
@@ -547,6 +592,31 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
             result     TEXT NOT NULL DEFAULT ''
         );
 
+        -- The Subscriptions page's own tabs and the channels in each. Synced
+        -- like playlists: a removed row stays as a tombstone (deleted = 1). A
+        -- channel in a tab need not be a subscription.
+        CREATE TABLE IF NOT EXISTS feed_tabs (
+            tab_id     TEXT PRIMARY KEY,
+            name       TEXT NOT NULL DEFAULT '',
+            position   INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0,
+            deleted    INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS feed_tab_channels (
+            tab_id         TEXT NOT NULL,
+            channel_id     TEXT NOT NULL,
+            channel_name   TEXT NOT NULL DEFAULT '',
+            channel_avatar TEXT NOT NULL DEFAULT '',
+            added_at       INTEGER NOT NULL DEFAULT 0,
+            updated_at     INTEGER NOT NULL DEFAULT 0,
+            deleted        INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (tab_id, channel_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS feed_tab_channels_channel ON feed_tab_channels(channel_id);
+
         -- Videos saved to disk, one row per video, and how each download
         -- went. Stays on this device. An id names the entry's temp folder on
         -- disk, so a removed row's id is never given to a later one.
@@ -779,20 +849,49 @@ pub fn upsert_feed_videos(
     tx.commit()
 }
 
-/// The newest cached videos of the channels subscribed to right now. Joining
-/// on live subscriptions hides a channel the moment it is unsubscribed,
-/// whether that happened here or arrived through sync.
+/// The channels whose feed is kept: every live subscription and every channel
+/// in a live tab. A channel can be in a tab without being subscribed to.
+const FOLLOWED_CHANNELS: &str = "SELECT channel_id FROM subscriptions WHERE deleted = 0
+     UNION
+     SELECT c.channel_id FROM feed_tab_channels c
+     JOIN feed_tabs t ON t.tab_id = c.tab_id AND t.deleted = 0
+     WHERE c.deleted = 0";
+
+/// The newest cached videos of the channels subscribed to right now: the
+/// "All" tab. Joining on live subscriptions hides a channel the moment it is
+/// unsubscribed, whether that happened here or arrived through sync, and
+/// leaves out a channel that is only in a tab.
 pub fn list_feed(conn: &Connection, limit: i64) -> Vec<FeedVideo> {
-    let mut stmt = match conn.prepare(
+    read_feed_rows(
+        conn,
         "SELECT v.video_id, v.channel_id, v.title, v.channel_name, v.published, v.published_exact, v.views, v.duration, v.live
          FROM feed_videos v
          JOIN subscriptions s ON s.channel_id = v.channel_id AND s.deleted = 0
          ORDER BY v.published DESC, v.video_id ASC LIMIT ?1",
-    ) {
+        params![limit],
+    )
+}
+
+/// The newest cached videos of one tab's channels. The tab is filtered in the
+/// query, before the limit, so a quiet tab still shows its own newest videos
+/// however busy the other channels are.
+pub fn list_tab_feed(conn: &Connection, tab_id: &str, limit: i64) -> Vec<FeedVideo> {
+    read_feed_rows(
+        conn,
+        "SELECT v.video_id, v.channel_id, v.title, v.channel_name, v.published, v.published_exact, v.views, v.duration, v.live
+         FROM feed_videos v
+         JOIN feed_tab_channels c ON c.channel_id = v.channel_id AND c.tab_id = ?1 AND c.deleted = 0
+         ORDER BY v.published DESC, v.video_id ASC LIMIT ?2",
+        params![tab_id, limit],
+    )
+}
+
+fn read_feed_rows(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Vec<FeedVideo> {
+    let mut stmt = match conn.prepare(sql) {
         Ok(stmt) => stmt,
         Err(_) => return Vec::new(),
     };
-    let rows = stmt.query_map(params![limit], |row| {
+    let rows = stmt.query_map(args, |row| {
         Ok(FeedVideo {
             video_id: row.get(0)?,
             channel_id: row.get(1)?,
@@ -811,30 +910,58 @@ pub fn list_feed(conn: &Connection, limit: i64) -> Vec<FeedVideo> {
     }
 }
 
-/// Subscribed channels whose feed is due: never asked for, or last asked for
+/// Every channel whose feed is kept: subscribed, or in a tab. What the
+/// Refresh button of "All" asks for.
+pub fn followed_feed_channels(conn: &Connection) -> Vec<String> {
+    read_ids(conn, &format!("{FOLLOWED_CHANNELS} ORDER BY channel_id"), [])
+}
+
+/// Followed channels whose feed is due: never asked for, or last asked for
 /// more than half an hour before `now`. A channel that failed or had nothing
 /// to show was still asked, so it waits like the others.
 pub fn stale_feed_channels(conn: &Connection, now: i64) -> Vec<String> {
     feed_channels_fetched_before(conn, now - FEED_FRESH_MS)
 }
 
-/// Subscribed channels whose feed was never asked for.
+/// Followed channels whose feed was never asked for.
 pub fn unfetched_feed_channels(conn: &Connection) -> Vec<String> {
     feed_channels_fetched_before(conn, i64::MIN)
 }
 
+/// The channels of one tab whose feed was never asked for. Selecting a tab
+/// that has any starts a refresh of the never-asked channels, and nothing
+/// else is asked again.
+pub fn unfetched_tab_channels(conn: &Connection, tab_id: &str) -> Vec<String> {
+    read_ids(
+        conn,
+        "SELECT c.channel_id FROM feed_tab_channels c
+         LEFT JOIN feed_channels f ON f.channel_id = c.channel_id
+         WHERE c.tab_id = ?1 AND c.deleted = 0 AND f.channel_id IS NULL
+         ORDER BY c.channel_id",
+        params![tab_id],
+    )
+}
+
 /// Never-asked channels first, then the one asked longest ago.
 fn feed_channels_fetched_before(conn: &Connection, before: i64) -> Vec<String> {
-    let mut stmt = match conn.prepare(
-        "SELECT s.channel_id FROM subscriptions s
-         LEFT JOIN feed_channels c ON c.channel_id = s.channel_id
-         WHERE s.deleted = 0 AND (c.channel_id IS NULL OR c.fetched_at < ?1)
-         ORDER BY c.fetched_at IS NOT NULL, c.fetched_at ASC, s.channel_id ASC",
-    ) {
+    read_ids(
+        conn,
+        &format!(
+            "SELECT s.channel_id FROM ({FOLLOWED_CHANNELS}) s
+             LEFT JOIN feed_channels c ON c.channel_id = s.channel_id
+             WHERE c.channel_id IS NULL OR c.fetched_at < ?1
+             ORDER BY c.fetched_at IS NOT NULL, c.fetched_at ASC, s.channel_id ASC"
+        ),
+        params![before],
+    )
+}
+
+fn read_ids(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Vec<String> {
+    let mut stmt = match conn.prepare(sql) {
         Ok(stmt) => stmt,
         Err(_) => return Vec::new(),
     };
-    let rows = stmt.query_map(params![before], |row| row.get(0));
+    let rows = stmt.query_map(args, |row| row.get(0));
     match rows {
         Ok(iter) => iter.filter_map(Result::ok).collect(),
         Err(_) => Vec::new(),
@@ -859,14 +986,227 @@ pub fn stamp_feed_channel(
     Ok(())
 }
 
-/// Forget the cached feed of every channel that is no longer subscribed to.
-/// Its stamp goes too, so subscribing again fetches it at once.
+/// Forget the cached feed of every channel that is neither subscribed to nor
+/// in a tab. Its stamp goes too, so following it again fetches it at once.
 pub fn prune_feed(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
-        "DELETE FROM feed_videos WHERE channel_id NOT IN
-            (SELECT channel_id FROM subscriptions WHERE deleted = 0);
-         DELETE FROM feed_channels WHERE channel_id NOT IN
-            (SELECT channel_id FROM subscriptions WHERE deleted = 0);",
+    conn.execute_batch(&format!(
+        "DELETE FROM feed_videos WHERE channel_id NOT IN ({FOLLOWED_CHANNELS});
+         DELETE FROM feed_channels WHERE channel_id NOT IN ({FOLLOWED_CHANNELS});"
+    ))
+}
+
+// ------------------------------------------------------------------- feed tabs
+
+/// The longest name a tab may have, in characters: a name is a chip in a row.
+pub const FEED_TAB_NAME_MAX: usize = 40;
+
+/// The tabs that are not deleted, in the order of the row.
+pub fn list_feed_tabs(conn: &Connection) -> Vec<FeedTab> {
+    let mut stmt = match conn.prepare(
+        "SELECT tab_id, name, position, created_at, updated_at, deleted
+         FROM feed_tabs WHERE deleted = 0
+         ORDER BY position ASC, created_at ASC, tab_id ASC",
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return Vec::new(),
+    };
+    let rows = stmt.query_map([], |row| {
+        Ok(FeedTab {
+            tab_id: row.get(0)?,
+            name: row.get(1)?,
+            position: row.get(2)?,
+            created_at: row.get(3)?,
+            updated_at: row.get(4)?,
+            deleted: row.get::<_, i64>(5)? != 0,
+        })
+    });
+    match rows {
+        Ok(iter) => iter.filter_map(Result::ok).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The name a tab would get, trimmed, or the one line that says why it may
+/// not have it: empty, too long, or the name of another tab (letter case
+/// aside). `except` is the tab being renamed, which may keep its own name.
+pub fn check_feed_tab_name(conn: &Connection, name: &str, except: Option<&str>) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Give the tab a name".into());
+    }
+    if name.chars().count() > FEED_TAB_NAME_MAX {
+        return Err(format!("Keep the name to {FEED_TAB_NAME_MAX} characters"));
+    }
+    // Compared here rather than in SQL: NOCASE only folds ASCII letters.
+    let folded = name.to_lowercase();
+    let taken = list_feed_tabs(conn)
+        .iter()
+        .any(|tab| Some(tab.tab_id.as_str()) != except && tab.name.trim().to_lowercase() == folded);
+    if taken {
+        return Err(format!("There is already a tab called {name}"));
+    }
+    Ok(name.to_string())
+}
+
+/// Make a tab at the end of the row. Returns it, or why it was refused.
+pub fn create_feed_tab(conn: &Connection, name: &str) -> Result<FeedTab, String> {
+    let name = check_feed_tab_name(conn, name, None)?;
+    let position = list_feed_tabs(conn).last().map_or(0, |tab| tab.position + 1);
+    let now = now_ms();
+    let tab = FeedTab {
+        tab_id: uuid::Uuid::new_v4().to_string(),
+        name,
+        position,
+        created_at: now,
+        updated_at: now,
+        deleted: false,
+    };
+    conn.execute(
+        "INSERT INTO feed_tabs(tab_id, name, position, created_at, updated_at, deleted)
+         VALUES(?1, ?2, ?3, ?4, ?4, 0)",
+        params![tab.tab_id, tab.name, tab.position, now],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(tab)
+}
+
+pub fn rename_feed_tab(conn: &Connection, tab_id: &str, name: &str) -> Result<(), String> {
+    let name = check_feed_tab_name(conn, name, Some(tab_id))?;
+    conn.execute(
+        "UPDATE feed_tabs SET name = ?2, updated_at = MAX(?3, updated_at + 1)
+         WHERE tab_id = ?1 AND deleted = 0",
+        params![tab_id, name, now_ms()],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Move a tab one place left (`step` -1) or right (+1). At an end it stays.
+/// The row is numbered afresh first, because two devices can each make a tab
+/// at the same position; only the rows whose position changes are stamped.
+pub fn move_feed_tab(conn: &Connection, tab_id: &str, step: i64) -> Result<(), String> {
+    let mut order: Vec<String> = list_feed_tabs(conn).into_iter().map(|tab| tab.tab_id).collect();
+    let Some(from) = order.iter().position(|id| id == tab_id) else {
+        return Err("That tab is gone".into());
+    };
+    let to = from as i64 + step;
+    if to < 0 || to >= order.len() as i64 {
+        return Ok(());
+    }
+    order.swap(from, to as usize);
+    let now = now_ms();
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    for (position, id) in order.iter().enumerate() {
+        tx.execute(
+            "UPDATE feed_tabs SET position = ?2, updated_at = MAX(?3, updated_at + 1)
+             WHERE tab_id = ?1 AND position <> ?2",
+            params![id, position as i64, now],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
+/// Delete a tab and, with it, its list of channels. Subscriptions are not
+/// touched: a tab only groups channels.
+pub fn delete_feed_tab(conn: &Connection, tab_id: &str) -> rusqlite::Result<()> {
+    let now = now_ms();
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE feed_tabs SET deleted = 1, updated_at = MAX(?2, updated_at + 1)
+         WHERE tab_id = ?1",
+        params![tab_id, now],
+    )?;
+    tx.execute(
+        "UPDATE feed_tab_channels SET deleted = 1, updated_at = MAX(?2, updated_at + 1)
+         WHERE tab_id = ?1 AND deleted = 0",
+        params![tab_id, now],
+    )?;
+    tx.commit()
+}
+
+/// Put a channel in a tab (`inside`) or take it out, which leaves a
+/// tombstone. Subscriptions are not touched.
+pub fn set_feed_tab_channel(
+    conn: &Connection,
+    tab_id: &str,
+    channel_id: &str,
+    channel_name: &str,
+    channel_avatar: &str,
+    inside: bool,
+) -> rusqlite::Result<()> {
+    let now = now_ms();
+    if inside {
+        conn.execute(
+            "INSERT INTO feed_tab_channels(tab_id, channel_id, channel_name, channel_avatar, added_at, updated_at, deleted)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?5, 0)
+             ON CONFLICT(tab_id, channel_id) DO UPDATE SET
+                channel_name   = CASE WHEN excluded.channel_name = '' THEN feed_tab_channels.channel_name
+                                      ELSE excluded.channel_name END,
+                channel_avatar = CASE WHEN excluded.channel_avatar = '' THEN feed_tab_channels.channel_avatar
+                                      ELSE excluded.channel_avatar END,
+                added_at       = CASE WHEN feed_tab_channels.deleted = 1 THEN excluded.added_at
+                                      ELSE feed_tab_channels.added_at END,
+                updated_at     = MAX(excluded.updated_at, feed_tab_channels.updated_at + 1),
+                deleted        = 0",
+            params![tab_id, channel_id, channel_name, channel_avatar, now],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE feed_tab_channels SET deleted = 1, updated_at = MAX(?3, updated_at + 1)
+             WHERE tab_id = ?1 AND channel_id = ?2",
+            params![tab_id, channel_id, now],
+        )?;
+    }
+    Ok(())
+}
+
+/// The channels in a tab, by name.
+pub fn list_feed_tab_channels(conn: &Connection, tab_id: &str) -> Vec<FeedTabChannel> {
+    let mut stmt = match conn.prepare(
+        "SELECT tab_id, channel_id, channel_name, channel_avatar, added_at, updated_at, deleted
+         FROM feed_tab_channels WHERE tab_id = ?1 AND deleted = 0
+         ORDER BY channel_name COLLATE NOCASE ASC, channel_id ASC",
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return Vec::new(),
+    };
+    let rows = stmt.query_map(params![tab_id], |row| {
+        Ok(FeedTabChannel {
+            tab_id: row.get(0)?,
+            channel_id: row.get(1)?,
+            channel_name: row.get(2)?,
+            channel_avatar: row.get(3)?,
+            added_at: row.get(4)?,
+            updated_at: row.get(5)?,
+            deleted: row.get::<_, i64>(6)? != 0,
+        })
+    });
+    match rows {
+        Ok(iter) => iter.filter_map(Result::ok).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The live tabs a channel is in.
+pub fn feed_tabs_of_channel(conn: &Connection, channel_id: &str) -> Vec<String> {
+    read_ids(
+        conn,
+        "SELECT c.tab_id FROM feed_tab_channels c
+         JOIN feed_tabs t ON t.tab_id = c.tab_id AND t.deleted = 0
+         WHERE c.channel_id = ?1 AND c.deleted = 0
+         ORDER BY t.position, t.created_at",
+        params![channel_id],
+    )
+}
+
+/// Fill in the avatar of a channel in tabs that was put there without one.
+/// Rows that have one keep it.
+pub fn set_feed_tab_channel_avatar(conn: &Connection, channel_id: &str, avatar: &str) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE feed_tab_channels SET channel_avatar = ?2, updated_at = MAX(?3, updated_at + 1)
+         WHERE channel_id = ?1 AND channel_avatar = '' AND deleted = 0",
+        params![channel_id, avatar, now_ms()],
     )
 }
 
@@ -2153,6 +2493,47 @@ pub fn export_payload(conn: &Connection, generated_by: &str) -> SyncPayload {
         Err(_) => Vec::new(),
     };
 
+    let feed_tabs = match conn
+        .prepare("SELECT tab_id, name, position, created_at, updated_at, deleted FROM feed_tabs")
+        .and_then(|mut stmt| {
+            let rows = stmt.query_map([], |row| {
+                Ok(FeedTab {
+                    tab_id: row.get(0)?,
+                    name: row.get(1)?,
+                    position: row.get(2)?,
+                    created_at: row.get(3)?,
+                    updated_at: row.get(4)?,
+                    deleted: row.get::<_, i64>(5)? != 0,
+                })
+            })?;
+            Ok(rows.flatten().collect::<Vec<_>>())
+        }) {
+        Ok(list) => list,
+        Err(_) => Vec::new(),
+    };
+
+    let feed_tab_channels = match conn
+        .prepare(
+            "SELECT tab_id, channel_id, channel_name, channel_avatar, added_at, updated_at, deleted FROM feed_tab_channels",
+        )
+        .and_then(|mut stmt| {
+            let rows = stmt.query_map([], |row| {
+                Ok(FeedTabChannel {
+                    tab_id: row.get(0)?,
+                    channel_id: row.get(1)?,
+                    channel_name: row.get(2)?,
+                    channel_avatar: row.get(3)?,
+                    added_at: row.get(4)?,
+                    updated_at: row.get(5)?,
+                    deleted: row.get::<_, i64>(6)? != 0,
+                })
+            })?;
+            Ok(rows.flatten().collect::<Vec<_>>())
+        }) {
+        Ok(list) => list,
+        Err(_) => Vec::new(),
+    };
+
     let mut settings = Vec::new();
     for key in SYNCED_SETTINGS {
         let updated_at: i64 = conn
@@ -2188,6 +2569,8 @@ pub fn export_payload(conn: &Connection, generated_by: &str) -> SyncPayload {
         playlist_items,
         searches,
         settings,
+        feed_tabs,
+        feed_tab_channels,
     }
 }
 
@@ -2388,6 +2771,57 @@ pub fn merge_payload(conn: &mut Connection, payload: &SyncPayload) -> Result<Mer
         report.searches += changed;
     }
 
+    for tab in &payload.feed_tabs {
+        let changed = tx
+            .execute(
+                "INSERT INTO feed_tabs(tab_id, name, position, created_at, updated_at, deleted)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(tab_id) DO UPDATE SET
+                    name       = excluded.name,
+                    position   = excluded.position,
+                    created_at = excluded.created_at,
+                    updated_at = excluded.updated_at,
+                    deleted    = excluded.deleted
+                 WHERE excluded.updated_at > feed_tabs.updated_at",
+                params![
+                    tab.tab_id,
+                    tab.name,
+                    tab.position,
+                    tab.created_at,
+                    tab.updated_at,
+                    tab.deleted as i64
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        report.feed_tabs += changed;
+    }
+
+    for item in &payload.feed_tab_channels {
+        let changed = tx
+            .execute(
+                "INSERT INTO feed_tab_channels(tab_id, channel_id, channel_name, channel_avatar, added_at, updated_at, deleted)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(tab_id, channel_id) DO UPDATE SET
+                    channel_name   = excluded.channel_name,
+                    channel_avatar = excluded.channel_avatar,
+                    added_at       = excluded.added_at,
+                    updated_at     = excluded.updated_at,
+                    deleted        = excluded.deleted
+                 WHERE excluded.updated_at > feed_tab_channels.updated_at",
+                params![
+                    item.tab_id,
+                    item.channel_id,
+                    item.channel_name,
+                    item.channel_avatar,
+                    item.added_at,
+                    item.updated_at,
+                    item.deleted as i64
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        report.feed_tab_channels += changed;
+    }
+
     for setting in &payload.settings {
         if !SYNCED_SETTINGS.contains(&setting.key.as_str()) {
             continue;
@@ -2426,7 +2860,9 @@ pub fn merge_payload(conn: &mut Connection, payload: &SyncPayload) -> Result<Mer
         + report.playlists
         + report.playlist_items
         + report.searches
-        + report.settings;
+        + report.settings
+        + report.feed_tabs
+        + report.feed_tab_channels;
     Ok(report)
 }
 
@@ -3092,6 +3528,297 @@ mod tests {
         for local in ["cachedvideo", "a stamp that stays here", "feed_cooldown_until", "123456789"] {
             assert!(!written.contains(local), "{local}");
         }
+    }
+
+    fn tab_names(conn: &Connection) -> Vec<String> {
+        list_feed_tabs(conn).into_iter().map(|tab| tab.name).collect()
+    }
+
+    fn tab_channel_ids(conn: &Connection, tab_id: &str) -> Vec<String> {
+        list_feed_tab_channels(conn, tab_id).into_iter().map(|row| row.channel_id).collect()
+    }
+
+    #[test]
+    fn a_tab_is_made_renamed_moved_and_deleted_without_touching_subscriptions() {
+        let conn = memory_db();
+        set_subscription(&conn, "UC1", "One", "", true).unwrap();
+        let tech = create_feed_tab(&conn, "Tech").unwrap();
+        let music = create_feed_tab(&conn, "Music").unwrap();
+        let cars = create_feed_tab(&conn, "Detailing").unwrap();
+        assert_eq!(tab_names(&conn), ["Tech", "Music", "Detailing"]);
+
+        rename_feed_tab(&conn, &cars.tab_id, "Cars").unwrap();
+        assert_eq!(tab_names(&conn), ["Tech", "Music", "Cars"]);
+
+        move_feed_tab(&conn, &cars.tab_id, -1).unwrap();
+        assert_eq!(tab_names(&conn), ["Tech", "Cars", "Music"]);
+        move_feed_tab(&conn, &tech.tab_id, 1).unwrap();
+        assert_eq!(tab_names(&conn), ["Cars", "Tech", "Music"]);
+        // At an end, a move does nothing.
+        move_feed_tab(&conn, &music.tab_id, 1).unwrap();
+        move_feed_tab(&conn, &cars.tab_id, -1).unwrap();
+        assert_eq!(tab_names(&conn), ["Cars", "Tech", "Music"]);
+
+        set_feed_tab_channel(&conn, &tech.tab_id, "UC1", "One", "", true).unwrap();
+        set_feed_tab_channel(&conn, &tech.tab_id, "UC9", "Not followed", "", true).unwrap();
+        delete_feed_tab(&conn, &tech.tab_id).unwrap();
+        assert_eq!(tab_names(&conn), ["Cars", "Music"]);
+        // Its channels went with it, and the subscription stayed.
+        assert!(tab_channel_ids(&conn, &tech.tab_id).is_empty());
+        assert!(feed_tabs_of_channel(&conn, "UC1").is_empty());
+        assert!(is_subscribed(&conn, "UC1"));
+        assert!(!is_subscribed(&conn, "UC9"));
+        // A tab made after a delete goes at the end.
+        create_feed_tab(&conn, "News").unwrap();
+        assert_eq!(tab_names(&conn), ["Cars", "Music", "News"]);
+    }
+
+    #[test]
+    fn a_tab_name_is_trimmed_capped_and_unique_ignoring_case() {
+        let conn = memory_db();
+        assert_eq!(create_feed_tab(&conn, "   ").unwrap_err(), "Give the tab a name");
+        let tech = create_feed_tab(&conn, "  Tech  ").unwrap();
+        assert_eq!(tech.name, "Tech");
+        assert_eq!(create_feed_tab(&conn, "tECH").unwrap_err(), "There is already a tab called tECH");
+        assert_eq!(create_feed_tab(&conn, "Über").unwrap().name, "Über");
+        assert!(create_feed_tab(&conn, "über").is_err(), "case is folded beyond ASCII");
+
+        let longest = "x".repeat(FEED_TAB_NAME_MAX);
+        assert!(create_feed_tab(&conn, &longest).is_ok());
+        assert_eq!(
+            create_feed_tab(&conn, &"y".repeat(FEED_TAB_NAME_MAX + 1)).unwrap_err(),
+            "Keep the name to 40 characters"
+        );
+
+        // A tab may keep its own name, in another case, but not take another's.
+        rename_feed_tab(&conn, &tech.tab_id, "TECH").unwrap();
+        assert!(rename_feed_tab(&conn, &tech.tab_id, "über").is_err());
+        assert!(rename_feed_tab(&conn, &tech.tab_id, "").is_err());
+        assert_eq!(tab_names(&conn)[0], "TECH");
+
+        // The name of a deleted tab is free again.
+        delete_feed_tab(&conn, &tech.tab_id).unwrap();
+        assert!(create_feed_tab(&conn, "Tech").is_ok());
+    }
+
+    #[test]
+    fn a_channel_goes_in_and_out_of_a_tab_whether_subscribed_or_not() {
+        let conn = memory_db();
+        set_subscription(&conn, "UC1", "One", "", true).unwrap();
+        let tab = create_feed_tab(&conn, "Tech").unwrap();
+        let other = create_feed_tab(&conn, "Other").unwrap();
+
+        set_feed_tab_channel(&conn, &tab.tab_id, "UC1", "One", "", true).unwrap();
+        set_feed_tab_channel(&conn, &tab.tab_id, "UC2", "Two", "https://yt3.ggpht.com/two", true).unwrap();
+        set_feed_tab_channel(&conn, &other.tab_id, "UC2", "Two", "", true).unwrap();
+        assert_eq!(tab_channel_ids(&conn, &tab.tab_id), ["UC1", "UC2"]);
+        assert_eq!(feed_tabs_of_channel(&conn, "UC2"), [tab.tab_id.clone(), other.tab_id.clone()]);
+        // Putting a channel in a tab does not subscribe to it.
+        assert!(!is_subscribed(&conn, "UC2"));
+        assert_eq!(list_subscriptions(&conn).len(), 1);
+
+        // Adding it again keeps one row and the avatar it has.
+        set_feed_tab_channel(&conn, &tab.tab_id, "UC2", "Two", "", true).unwrap();
+        let rows = list_feed_tab_channels(&conn, &tab.tab_id);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].channel_avatar, "https://yt3.ggpht.com/two");
+
+        set_feed_tab_channel(&conn, &tab.tab_id, "UC1", "One", "", false).unwrap();
+        set_feed_tab_channel(&conn, &tab.tab_id, "UC2", "Two", "", false).unwrap();
+        assert!(tab_channel_ids(&conn, &tab.tab_id).is_empty());
+        assert_eq!(feed_tabs_of_channel(&conn, "UC2"), [other.tab_id.clone()]);
+        // Taking it out of a tab does not unsubscribe either.
+        assert!(is_subscribed(&conn, "UC1"));
+
+        // An avatar is filled in where it is missing only.
+        assert_eq!(set_feed_tab_channel_avatar(&conn, "UC2", "https://yt3.ggpht.com/new").unwrap(), 1);
+        assert_eq!(list_feed_tab_channels(&conn, &other.tab_id)[0].channel_avatar, "https://yt3.ggpht.com/new");
+        assert_eq!(set_feed_tab_channel_avatar(&conn, "UC2", "https://yt3.ggpht.com/other").unwrap(), 0);
+    }
+
+    #[test]
+    fn all_shows_only_subscriptions_and_a_tab_only_its_own_channels_newest_first() {
+        let conn = memory_db();
+        set_subscription(&conn, "UC1", "One", "", true).unwrap();
+        set_subscription(&conn, "UC2", "Two", "", true).unwrap();
+        let tab = create_feed_tab(&conn, "Tech").unwrap();
+        set_feed_tab_channel(&conn, &tab.tab_id, "UC2", "Two", "", true).unwrap();
+        set_feed_tab_channel(&conn, &tab.tab_id, "UC3", "Tab only", "", true).unwrap();
+        upsert_feed_videos(
+            &conn,
+            &[
+                feed_video("one", "UC1", 1_000),
+                feed_video("two-old", "UC2", 2_000),
+                feed_video("two-new", "UC2", 4_000),
+                feed_video("three", "UC3", 3_000),
+            ],
+            5,
+        )
+        .unwrap();
+
+        let ids = |rows: Vec<FeedVideo>| rows.into_iter().map(|row| row.video_id).collect::<Vec<_>>();
+        assert_eq!(ids(list_feed(&conn, 200)), ["two-new", "two-old", "one"]);
+        assert_eq!(ids(list_tab_feed(&conn, &tab.tab_id, 200)), ["two-new", "three", "two-old"]);
+        assert!(list_tab_feed(&conn, "no-such-tab", 200).is_empty());
+    }
+
+    #[test]
+    fn a_quiet_tab_still_shows_its_newest_videos_among_busy_channels() {
+        let conn = memory_db();
+        set_subscription(&conn, "UCbusy", "Busy", "", true).unwrap();
+        let tab = create_feed_tab(&conn, "Quiet").unwrap();
+        set_feed_tab_channel(&conn, &tab.tab_id, "UCquiet", "Quiet", "", true).unwrap();
+        // The busy channel's 300 videos are all newer than the quiet one's 3.
+        let mut videos: Vec<FeedVideo> =
+            (1..=300).map(|n| feed_video(&format!("busy{n}"), "UCbusy", 10_000 + n)).collect();
+        videos.extend((1..=3).map(|n| feed_video(&format!("quiet{n}"), "UCquiet", 100 + n)));
+        upsert_feed_videos(&conn, &videos, 5).unwrap();
+
+        let quiet = list_tab_feed(&conn, &tab.tab_id, 200);
+        let ids: Vec<&str> = quiet.iter().map(|row| row.video_id.as_str()).collect();
+        assert_eq!(ids, ["quiet3", "quiet2", "quiet1"]);
+        assert_eq!(list_tab_feed(&conn, &tab.tab_id, 2).len(), 2);
+        assert!(list_feed(&conn, 200).iter().all(|row| row.channel_id == "UCbusy"));
+    }
+
+    #[test]
+    fn the_feed_follows_subscriptions_and_every_channel_in_a_tab() {
+        let conn = memory_db();
+        set_subscription(&conn, "UC1", "One", "", true).unwrap();
+        let tab = create_feed_tab(&conn, "Tech").unwrap();
+        set_feed_tab_channel(&conn, &tab.tab_id, "UC1", "One", "", true).unwrap();
+        set_feed_tab_channel(&conn, &tab.tab_id, "UC2", "Tab only", "", true).unwrap();
+        let gone = create_feed_tab(&conn, "Gone").unwrap();
+        set_feed_tab_channel(&conn, &gone.tab_id, "UC3", "Deleted tab", "", true).unwrap();
+        delete_feed_tab(&conn, &gone.tab_id).unwrap();
+        let out = create_feed_tab(&conn, "Out").unwrap();
+        set_feed_tab_channel(&conn, &out.tab_id, "UC4", "Taken out", "", true).unwrap();
+        set_feed_tab_channel(&conn, &out.tab_id, "UC4", "Taken out", "", false).unwrap();
+
+        // Each channel once, though UC1 is both subscribed and in a tab.
+        assert_eq!(followed_feed_channels(&conn), ["UC1", "UC2"]);
+        assert_eq!(unfetched_feed_channels(&conn), ["UC1", "UC2"]);
+
+        let minute = 60_000;
+        let now = 1_795_990_000_000;
+        stamp_feed_channel(&conn, "UC1", "ok", now - 40 * minute).unwrap();
+        stamp_feed_channel(&conn, "UC2", "ok", now - 10 * minute).unwrap();
+        assert!(unfetched_feed_channels(&conn).is_empty());
+        assert_eq!(stale_feed_channels(&conn, now), ["UC1"]);
+        assert_eq!(stale_feed_channels(&conn, now + 31 * minute), ["UC1", "UC2"]);
+    }
+
+    #[test]
+    fn pruning_keeps_a_tab_only_channel_and_drops_one_followed_nowhere() {
+        let conn = memory_db();
+        set_subscription(&conn, "UC1", "One", "", true).unwrap();
+        set_subscription(&conn, "UC2", "Two", "", true).unwrap();
+        let tab = create_feed_tab(&conn, "Tech").unwrap();
+        set_feed_tab_channel(&conn, &tab.tab_id, "UC2", "Two", "", true).unwrap();
+        set_feed_tab_channel(&conn, &tab.tab_id, "UC3", "Tab only", "", true).unwrap();
+        upsert_feed_videos(
+            &conn,
+            &[feed_video("v1", "UC1", 1_000), feed_video("v2", "UC2", 2_000), feed_video("v3", "UC3", 3_000)],
+            5,
+        )
+        .unwrap();
+        for id in ["UC1", "UC2", "UC3"] {
+            stamp_feed_channel(&conn, id, "ok", 5).unwrap();
+        }
+
+        // UC1 is followed nowhere now; UC2 is still in a tab.
+        set_subscription(&conn, "UC1", "One", "", false).unwrap();
+        set_subscription(&conn, "UC2", "Two", "", false).unwrap();
+        prune_feed(&conn).unwrap();
+        let cached: Vec<String> = read_ids(&conn, "SELECT video_id FROM feed_videos ORDER BY video_id", []);
+        assert_eq!(cached, ["v2", "v3"]);
+        let stamped: Vec<String> = read_ids(&conn, "SELECT channel_id FROM feed_channels ORDER BY channel_id", []);
+        assert_eq!(stamped, ["UC2", "UC3"]);
+        // "All" shows neither, the tab both.
+        assert!(list_feed(&conn, 200).is_empty());
+        assert_eq!(list_tab_feed(&conn, &tab.tab_id, 200).len(), 2);
+
+        // Deleting the tab lets the next prune drop them too.
+        delete_feed_tab(&conn, &tab.tab_id).unwrap();
+        prune_feed(&conn).unwrap();
+        assert!(read_ids(&conn, "SELECT video_id FROM feed_videos", []).is_empty());
+    }
+
+    #[test]
+    fn selecting_a_tab_asks_only_for_its_channels_never_fetched() {
+        let conn = memory_db();
+        set_subscription(&conn, "UC1", "One", "", true).unwrap();
+        stamp_feed_channel(&conn, "UC1", "ok", 5).unwrap();
+        let tab = create_feed_tab(&conn, "Tech").unwrap();
+        assert!(unfetched_tab_channels(&conn, &tab.tab_id).is_empty());
+        set_feed_tab_channel(&conn, &tab.tab_id, "UC1", "One", "", true).unwrap();
+        set_feed_tab_channel(&conn, &tab.tab_id, "UC2", "New", "", true).unwrap();
+        // UC1 was fetched for "All" already; only UC2 is asked for.
+        assert_eq!(unfetched_tab_channels(&conn, &tab.tab_id), ["UC2"]);
+        assert_eq!(unfetched_feed_channels(&conn), ["UC2"]);
+        stamp_feed_channel(&conn, "UC2", "empty", 6).unwrap();
+        assert!(unfetched_tab_channels(&conn, &tab.tab_id).is_empty());
+    }
+
+    #[test]
+    fn tabs_and_their_channels_sync_with_tombstones_and_the_newer_edit_wins() {
+        let mut a = memory_db();
+        let tech = create_feed_tab(&a, "Tech").unwrap();
+        let music = create_feed_tab(&a, "Music").unwrap();
+        set_feed_tab_channel(&a, &tech.tab_id, "UC1", "One", "https://yt3.ggpht.com/one", true).unwrap();
+        set_feed_tab_channel(&a, &music.tab_id, "UC2", "Two", "", true).unwrap();
+
+        let mut b = memory_db();
+        let report = merge_payload(&mut b, &export_payload(&a, "dev-a")).unwrap();
+        assert_eq!((report.feed_tabs, report.feed_tab_channels), (2, 2));
+        assert_eq!(tab_names(&b), ["Tech", "Music"]);
+        assert_eq!(list_feed_tab_channels(&b, &tech.tab_id)[0].channel_avatar, "https://yt3.ggpht.com/one");
+        assert_eq!(followed_feed_channels(&b), ["UC1", "UC2"]);
+
+        // B renames and reorders, A deletes Music and takes UC1 out of Tech.
+        rename_feed_tab(&b, &tech.tab_id, "Gadgets").unwrap();
+        move_feed_tab(&b, &music.tab_id, -1).unwrap();
+        // A's edits come later: a tie in the same millisecond would keep both.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        delete_feed_tab(&a, &music.tab_id).unwrap();
+        set_feed_tab_channel(&a, &tech.tab_id, "UC1", "One", "", false).unwrap();
+        merge_payload(&mut a, &export_payload(&b, "dev-b")).unwrap();
+        merge_payload(&mut b, &export_payload(&a, "dev-a")).unwrap();
+        for conn in [&a, &b] {
+            assert_eq!(tab_names(conn), ["Gadgets"]);
+            assert!(tab_channel_ids(conn, &tech.tab_id).is_empty());
+            assert!(tab_channel_ids(conn, &music.tab_id).is_empty());
+            assert!(followed_feed_channels(conn).is_empty());
+        }
+
+        // Merging an old copy again brings nothing back.
+        let mut old = memory_db();
+        merge_payload(&mut old, &export_payload(&a, "dev-a")).unwrap();
+        let again = merge_payload(&mut a, &export_payload(&old, "dev-old")).unwrap();
+        assert_eq!((again.feed_tabs, again.feed_tab_channels), (0, 0));
+    }
+
+    #[test]
+    fn a_sync_file_from_before_tabs_reads_and_leaves_the_tabs_here_alone() {
+        let mut conn = memory_db();
+        let tab = create_feed_tab(&conn, "Tech").unwrap();
+        set_feed_tab_channel(&conn, &tab.tab_id, "UC1", "One", "", true).unwrap();
+        let old = r#"{"version":2,"generated_at":1,"generated_by":"old","subscriptions":[
+            {"channel_id":"UC2","channel_name":"Two","updated_at":5}]}"#;
+        let payload: SyncPayload = serde_json::from_str(old).unwrap();
+        assert!(payload.feed_tabs.is_empty() && payload.feed_tab_channels.is_empty());
+        merge_payload(&mut conn, &payload).unwrap();
+        assert_eq!(tab_names(&conn), ["Tech"]);
+        assert_eq!(tab_channel_ids(&conn, &tab.tab_id), ["UC1"]);
+        assert!(is_subscribed(&conn, "UC2"));
+
+        // A file with tabs keeps the format an older build accepts, and the
+        // library file carries them.
+        let written = library_snapshot(&conn, "dev-a").unwrap();
+        let read: SyncPayload = serde_json::from_str(&written).unwrap();
+        assert_eq!(read.version, 2);
+        assert_eq!(read.feed_tabs.len(), 1);
+        assert_eq!(read.feed_tab_channels.len(), 1);
     }
 
     fn download(conn: &Connection, video_id: &str) -> Download {
