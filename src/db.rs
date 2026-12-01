@@ -240,6 +240,19 @@ pub struct FeedTabChannel {
     pub deleted: bool,
 }
 
+/// Whether a subscription is left out of the "All" feed. The channel stays
+/// subscribed and stays in its tabs. Synced like a subscription: showing the
+/// channel again keeps the row, with `hidden` false, so that the change
+/// survives a merge with a machine that still hides it.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct FeedHidden {
+    pub channel_id: String,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
 /// A podcast the user follows. It is a YouTube playlist marked as a podcast,
 /// so `playlist_id` is its id. Kept apart from subscriptions: following a
 /// podcast does not subscribe to its channel. Synced like a subscription,
@@ -327,6 +340,10 @@ pub struct SyncPayload {
     /// field and reads as none; the format stays 2, as it did for the tabs.
     #[serde(default)]
     pub podcasts: Vec<Podcast>,
+    /// The subscriptions left out of the "All" feed. A file from a build
+    /// before them has no such field and reads as none; the format stays 2.
+    #[serde(default)]
+    pub feed_hidden: Vec<FeedHidden>,
 }
 
 #[derive(Serialize, Default, Debug)]
@@ -343,6 +360,7 @@ pub struct MergeReport {
     pub feed_tabs: usize,
     pub feed_tab_channels: usize,
     pub podcasts: usize,
+    pub feed_hidden: usize,
 }
 
 /// What importing a list of channels did.
@@ -666,6 +684,14 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
 
         CREATE INDEX IF NOT EXISTS feed_tab_channels_channel ON feed_tab_channels(channel_id);
 
+        -- The subscriptions left out of the "All" feed. Synced: a channel
+        -- shown again keeps its row, with hidden = 0.
+        CREATE TABLE IF NOT EXISTS feed_hidden (
+            channel_id TEXT PRIMARY KEY,
+            hidden     INTEGER NOT NULL DEFAULT 1,
+            updated_at INTEGER NOT NULL DEFAULT 0
+        );
+
         -- The podcasts followed, apart from subscriptions. Synced like them:
         -- an unfollow stays as a tombstone (deleted = 1).
         CREATE TABLE IF NOT EXISTS podcasts (
@@ -812,6 +838,13 @@ pub fn set_subscription(
                 deleted        = 0",
             params![channel_id, channel_name, channel_avatar, now],
         )?;
+        // A channel subscribed to afresh starts in "All", whatever was chosen
+        // for it the last time it was a subscription.
+        conn.execute(
+            "UPDATE feed_hidden SET hidden = 0, updated_at = MAX(?2, updated_at + 1)
+             WHERE channel_id = ?1 AND hidden = 1",
+            params![channel_id, now],
+        )?;
         Ok(true)
     } else {
         conn.execute(
@@ -948,16 +981,45 @@ const FOLLOWED_CHANNELS: &str = "SELECT channel_id FROM subscriptions WHERE dele
 /// The newest cached videos of the channels subscribed to right now: the
 /// "All" tab. Joining on live subscriptions hides a channel the moment it is
 /// unsubscribed, whether that happened here or arrived through sync, and
-/// leaves out a channel that is only in a tab.
+/// leaves out a channel that is only in a tab. A subscription hidden from the
+/// feed is left out before the limit, so the others fill the page.
 pub fn list_feed(conn: &Connection, limit: i64) -> Vec<FeedVideo> {
     read_feed_rows(
         conn,
         "SELECT v.video_id, v.channel_id, v.title, v.channel_name, v.published, v.published_exact, v.views, v.duration, v.live
          FROM feed_videos v
          JOIN subscriptions s ON s.channel_id = v.channel_id AND s.deleted = 0
+         WHERE v.channel_id NOT IN (SELECT channel_id FROM feed_hidden WHERE hidden = 1)
          ORDER BY v.published DESC, v.video_id ASC LIMIT ?1",
         params![limit],
     )
+}
+
+/// Leave a channel out of the "All" feed, or show it there again. The
+/// subscription and the channel's tabs are not touched, and its feed is still
+/// fetched, so showing it again needs no refresh.
+pub fn set_feed_hidden(conn: &Connection, channel_id: &str, hidden: bool) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO feed_hidden(channel_id, hidden, updated_at) VALUES(?1, ?2, ?3)
+         ON CONFLICT(channel_id) DO UPDATE SET
+            hidden     = excluded.hidden,
+            updated_at = MAX(excluded.updated_at, feed_hidden.updated_at + 1)",
+        params![channel_id, hidden as i64, now_ms()],
+    )?;
+    Ok(())
+}
+
+/// The subscriptions left out of the "All" feed.
+pub fn feed_hidden_channels(conn: &Connection) -> HashSet<String> {
+    read_ids(
+        conn,
+        "SELECT h.channel_id FROM feed_hidden h
+         JOIN subscriptions s ON s.channel_id = h.channel_id AND s.deleted = 0
+         WHERE h.hidden = 1",
+        [],
+    )
+    .into_iter()
+    .collect()
 }
 
 /// The newest cached videos of one tab's channels. The tab is filtered in the
@@ -2839,6 +2901,22 @@ pub fn export_payload(conn: &Connection, generated_by: &str) -> SyncPayload {
         Err(_) => Vec::new(),
     };
 
+    let feed_hidden = match conn
+        .prepare("SELECT channel_id, hidden, updated_at FROM feed_hidden")
+        .and_then(|mut stmt| {
+            let rows = stmt.query_map([], |row| {
+                Ok(FeedHidden {
+                    channel_id: row.get(0)?,
+                    hidden: row.get::<_, i64>(1)? != 0,
+                    updated_at: row.get(2)?,
+                })
+            })?;
+            Ok(rows.flatten().collect::<Vec<_>>())
+        }) {
+        Ok(list) => list,
+        Err(_) => Vec::new(),
+    };
+
     let mut settings = Vec::new();
     for key in SYNCED_SETTINGS {
         let updated_at: i64 = conn
@@ -2877,6 +2955,7 @@ pub fn export_payload(conn: &Connection, generated_by: &str) -> SyncPayload {
         feed_tabs,
         feed_tab_channels,
         podcasts,
+        feed_hidden,
     }
 }
 
@@ -3157,6 +3236,20 @@ pub fn merge_payload(conn: &mut Connection, payload: &SyncPayload) -> Result<Mer
         report.podcasts += changed;
     }
 
+    for item in &payload.feed_hidden {
+        let changed = tx
+            .execute(
+                "INSERT INTO feed_hidden(channel_id, hidden, updated_at) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(channel_id) DO UPDATE SET
+                    hidden     = excluded.hidden,
+                    updated_at = excluded.updated_at
+                 WHERE excluded.updated_at > feed_hidden.updated_at",
+                params![item.channel_id, item.hidden as i64, item.updated_at],
+            )
+            .map_err(|e| e.to_string())?;
+        report.feed_hidden += changed;
+    }
+
     for setting in &payload.settings {
         if !SYNCED_SETTINGS.contains(&setting.key.as_str()) {
             continue;
@@ -3198,7 +3291,8 @@ pub fn merge_payload(conn: &mut Connection, payload: &SyncPayload) -> Result<Mer
         + report.settings
         + report.feed_tabs
         + report.feed_tab_channels
-        + report.podcasts;
+        + report.podcasts
+        + report.feed_hidden;
     Ok(report)
 }
 
@@ -4362,6 +4456,79 @@ mod tests {
         let mut fresh = memory_db();
         merge_payload(&mut fresh, &read).unwrap();
         assert_eq!(list_podcasts(&fresh)[0].cover, podcast("PLa", "Alpha").cover);
+    }
+
+    #[test]
+    fn a_hidden_subscription_leaves_all_and_stays_subscribed_and_in_its_tabs() {
+        let conn = memory_db();
+        set_subscription(&conn, "UC1", "One", "", true).unwrap();
+        set_subscription(&conn, "UC2", "Two", "", true).unwrap();
+        let tab = create_feed_tab(&conn, "Tech").unwrap();
+        set_feed_tab_channel(&conn, &tab.tab_id, "UC2", "Two", "", true).unwrap();
+        upsert_feed_videos(
+            &conn,
+            &[feed_video("one", "UC1", 1_000), feed_video("two-old", "UC2", 2_000), feed_video("two-new", "UC2", 4_000)],
+            5,
+        )
+        .unwrap();
+        let ids = |rows: Vec<FeedVideo>| rows.into_iter().map(|row| row.video_id).collect::<Vec<_>>();
+
+        set_feed_hidden(&conn, "UC2", true).unwrap();
+        assert_eq!(ids(list_feed(&conn, 200)), ["one"]);
+        // Left out before the limit, so the page still fills.
+        assert_eq!(ids(list_feed(&conn, 1)), ["one"]);
+        assert_eq!(feed_hidden_channels(&conn), HashSet::from(["UC2".to_string()]));
+        assert!(is_subscribed(&conn, "UC2"));
+        assert_eq!(list_subscriptions(&conn).len(), 2);
+        assert_eq!(ids(list_tab_feed(&conn, &tab.tab_id, 200)), ["two-new", "two-old"]);
+        // Its feed is still asked for, so showing it again needs no refresh.
+        assert!(followed_feed_channels(&conn).contains(&"UC2".to_string()));
+        prune_feed(&conn).unwrap();
+
+        set_feed_hidden(&conn, "UC2", false).unwrap();
+        assert_eq!(ids(list_feed(&conn, 200)), ["two-new", "two-old", "one"]);
+        assert!(feed_hidden_channels(&conn).is_empty());
+    }
+
+    #[test]
+    fn subscribing_afresh_shows_a_channel_that_was_hidden() {
+        let conn = memory_db();
+        set_subscription(&conn, "UC1", "One", "", true).unwrap();
+        set_feed_hidden(&conn, "UC1", true).unwrap();
+        set_subscription(&conn, "UC1", "One", "", false).unwrap();
+        set_subscription(&conn, "UC1", "One", "", true).unwrap();
+        assert!(feed_hidden_channels(&conn).is_empty());
+    }
+
+    #[test]
+    fn hidden_channels_sync_and_the_newer_choice_wins() {
+        let mut a = memory_db();
+        set_subscription(&a, "UC1", "One", "", true).unwrap();
+        set_feed_hidden(&a, "UC1", true).unwrap();
+        let mut b = memory_db();
+        let report = merge_payload(&mut b, &export_payload(&a, "dev-a")).unwrap();
+        assert_eq!(report.feed_hidden, 1);
+        assert_eq!(report.records_applied, 2);
+        assert_eq!(feed_hidden_channels(&b), HashSet::from(["UC1".to_string()]));
+
+        // B shows the channel again; that reaches A, and A's older copy of
+        // the hide brings nothing back.
+        let old = export_payload(&a, "dev-a");
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        set_feed_hidden(&b, "UC1", false).unwrap();
+        merge_payload(&mut a, &export_payload(&b, "dev-b")).unwrap();
+        assert!(feed_hidden_channels(&a).is_empty());
+        let again = merge_payload(&mut a, &old).unwrap();
+        assert_eq!(again.feed_hidden, 0);
+        assert!(feed_hidden_channels(&a).is_empty());
+
+        // A file from a build before this has no such field.
+        let before = r#"{"version":2,"generated_at":1,"generated_by":"old","subscriptions":[]}"#;
+        let payload: SyncPayload = serde_json::from_str(before).unwrap();
+        assert!(payload.feed_hidden.is_empty());
+        set_feed_hidden(&a, "UC1", true).unwrap();
+        merge_payload(&mut a, &payload).unwrap();
+        assert_eq!(feed_hidden_channels(&a), HashSet::from(["UC1".to_string()]));
     }
 
     fn download(conn: &Connection, video_id: &str) -> Download {
