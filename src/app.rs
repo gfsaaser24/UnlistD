@@ -444,6 +444,33 @@ fn first_comments_due(show: bool, list: Option<&CommentList>) -> bool {
     })
 }
 
+/// Saves or unsaves a video in the local library and keeps the in-memory set
+/// of saved ids in step, so cards learn their state without a query each.
+/// Nothing leaves the machine. Returns whether the video is now saved.
+fn store_saved(
+    conn: &Connection,
+    ids: &mut HashSet<String>,
+    card: &VideoCard,
+    save: bool,
+) -> Result<bool, String> {
+    let saved = db::set_saved(
+        conn,
+        &card.id,
+        &card.title,
+        &card.channel_id,
+        &card.channel_name,
+        card.duration,
+        save,
+    )
+    .map_err(|err| err.to_string())?;
+    if saved {
+        ids.insert(card.id.clone());
+    } else {
+        ids.remove(&card.id);
+    }
+    Ok(saved)
+}
+
 /// What sent the user to Settings, for the tab the page opens on. The sidebar
 /// is not one of these: it opens the tab last on show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1254,8 +1281,13 @@ pub struct App {
     preview_enabled: bool,
     playback_menu_open: bool,
     bookmark_menu_open: bool,
+    /// The video whose card save menu shows its playlist list, if any.
+    card_picker: Option<String>,
     /// Which parts of the pages the Views tab leaves in.
     views: ViewPrefs,
+    /// The ids in Saved, kept in step by `store_saved`, so a card knows
+    /// whether its video is saved without a query every frame.
+    saved_ids: HashSet<String>,
     scrubbing: bool,
     sidebar_visible: bool,
     /// Optional hover-to-reveal behaviour for the sidebar.
@@ -1467,6 +1499,13 @@ impl App {
             .map(|value| value != "0")
             .unwrap_or(true);
         let views = ViewPrefs::read(&conn);
+        let saved_ids = match db::saved_ids(&conn) {
+            Ok(ids) => ids.into_iter().collect(),
+            Err(err) => {
+                eprintln!("[saved] could not read the saved videos: {err}");
+                HashSet::new()
+            }
+        };
         let queue: Vec<VideoCard> = db::get_setting(&conn, "queue_json")
             .and_then(|json| serde_json::from_str::<Vec<VideoCard>>(&json).ok())
             .unwrap_or_default();
@@ -1574,7 +1613,9 @@ impl App {
             preview_enabled,
             playback_menu_open: false,
             bookmark_menu_open: false,
+            card_picker: None,
             views,
+            saved_ids,
             scrubbing: false,
             sidebar_visible,
             sidebar_hover,
@@ -3148,6 +3189,7 @@ impl App {
         self.refresh_feed(FeedRefresh::Missing);
         self.backfill_avatars();
         self.saved = Load::Idle;
+        self.reload_saved_ids();
         self.playlists = Load::Idle;
         self.playlist_items = Load::Idle;
         self.reload_synced_settings();
@@ -4364,6 +4406,7 @@ impl App {
                 self.backfill_avatars();
                 self.history = Load::Idle;
                 self.saved = Load::Idle;
+                self.reload_saved_ids();
                 self.playlists = Load::Idle;
                 self.playlist_items = Load::Idle;
                 self.ensure_loaded();
@@ -6503,44 +6546,151 @@ impl App {
     }
 
     fn watch_bookmark(&mut self, ui: &mut Ui, card: &VideoCard, in_player: bool) {
-        let saved = self.with_db(|conn| db::is_saved(conn, &card.id)).unwrap_or(false);
+        let saved = self.saved_ids.contains(&card.id);
         let icon = if saved { t::Icon::BookmarkCheck } else { t::Icon::Bookmark };
         let response = t::player_icon_button(ui, icon, 34.0)
             .on_hover_text(if saved { "Saved · playlist actions" } else { "Save or add to playlist" });
+        let mut picker = self.playlist_picker;
         self.bookmark_menu_open = egui::Popup::menu(&response)
             .align(if in_player { egui::RectAlign::TOP_END } else { egui::RectAlign::BOTTOM_START })
             .gap(if in_player { 34.0 } else { 6.0 })
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
-                if t::quiet_button(ui, if saved { "Remove from Saved" } else { "Save" }).clicked() {
-                    let saved = self.with_db(|conn| db::set_saved(
-                        conn, &card.id, &card.title, &card.channel_id, &card.channel_name,
-                        card.duration, !saved,
-                    ));
-                    match saved {
-                        Some(Ok(saved)) => {
-                            self.saved = Load::Idle;
-                            self.toast(if saved { "Saved" } else { "Removed from Saved" });
-                            ui.close();
-                        }
-                        _ => self.toast("Couldn’t update Saved"),
-                    }
-                }
-                let upcoming = self.detail_upcoming && self.detail_id == card.id;
-                self.download_entry(ui, card, upcoming);
-                if t::quiet_button(ui, if self.playlist_picker { "Hide playlists" } else { "Add to playlist" }).clicked() {
-                    self.playlist_picker = !self.playlist_picker;
-                }
-                if self.playlist_picker {
-                    ui.set_width(300.0);
-                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                        self.playlist_picker_panel(ui, card);
-                    });
-                }
+                picker = self.bookmark_menu(ui, card, picker);
             }).is_some();
-        if !self.bookmark_menu_open {
-            self.playlist_picker = false;
+        self.playlist_picker = picker && self.bookmark_menu_open;
+    }
+
+    /// Saves or unsaves a video, with the toast that says which. The one way
+    /// every save control changes Saved, so the saved ids stay in step.
+    fn set_saved(&mut self, card: &VideoCard, save: bool) -> bool {
+        let mut ids = std::mem::take(&mut self.saved_ids);
+        let result = self.with_db(|conn| store_saved(conn, &mut ids, card, save));
+        self.saved_ids = ids;
+        match result {
+            Some(Ok(saved)) => {
+                self.saved = Load::Idle;
+                self.toast(if saved { "Saved" } else { "Removed from Saved" });
+                true
+            }
+            Some(Err(err)) => {
+                eprintln!("[saved] {err}");
+                self.toast("Couldn’t update Saved");
+                false
+            }
+            None => {
+                self.toast("Couldn’t update Saved");
+                false
+            }
         }
+    }
+
+    /// Re-reads the saved ids after the library changed underneath: a sync,
+    /// an import, or a merge.
+    fn reload_saved_ids(&mut self) {
+        match self.with_db(db::saved_ids) {
+            Some(Ok(ids)) => self.saved_ids = ids.into_iter().collect(),
+            Some(Err(err)) => eprintln!("[saved] could not read the saved videos: {err}"),
+            None => {}
+        }
+    }
+
+    /// The bookmark's menu, on the watch page and on every card: Save or
+    /// Remove, download, and the local playlists. `picker` is whether the
+    /// playlist list is open; the new state is returned.
+    fn bookmark_menu(&mut self, ui: &mut Ui, card: &VideoCard, picker: bool) -> bool {
+        let saved = self.saved_ids.contains(&card.id);
+        if t::quiet_button(ui, if saved { "Remove from Saved" } else { "Save" }).clicked()
+            && self.set_saved(card, !saved)
+        {
+            ui.close();
+        }
+        let upcoming = self.detail_upcoming && self.detail_id == card.id;
+        self.download_entry(ui, card, upcoming);
+        let mut picker = picker;
+        if t::quiet_button(ui, if picker { "Hide playlists" } else { "Add to playlist" }).clicked() {
+            picker = !picker;
+        }
+        if picker {
+            ui.set_width(300.0);
+            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                self.playlist_picker_panel(ui, card);
+            });
+        }
+        picker
+    }
+
+    /// The save button on a card's picture or at a row's end: a click saves
+    /// or unsaves at once, a right-click opens the bookmark's menu. It shows
+    /// while the card is hovered or it has focus, and always once the video
+    /// is saved. Returns the button's rect, which the card leaves to it: no
+    /// hover preview and no opening the video from there.
+    ///
+    /// `card` builds the video's card; it is called only on a click or while
+    /// the menu is open, so a list that stores plain rows pays nothing for
+    /// it on an ordinary frame.
+    fn card_save_button(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        video_id: &str,
+        card_hovered: bool,
+        card: impl Fn() -> VideoCard,
+    ) -> Rect {
+        let id = ui.id().with(("card-save", video_id));
+        let response = ui
+            .interact(rect, id, Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let saved = self.saved_ids.contains(video_id);
+        let menu_open = self.card_picker.as_deref() == Some(video_id);
+        let visible = saved || card_hovered || response.hovered() || response.has_focus() || menu_open;
+        if visible {
+            let hot = response.hovered() || response.has_focus();
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(t::RADIUS_SMALL),
+                Color32::from_black_alpha(if hot { 235 } else { 190 }),
+            );
+            if response.has_focus() {
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(t::RADIUS_SMALL),
+                    Stroke::new(1.5_f32, t::accent()),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            let icon = if saved { t::Icon::BookmarkCheck } else { t::Icon::Bookmark };
+            let color = if saved { t::ACCENT_SOFT } else { t::text() };
+            t::paint_icon(
+                ui.painter(),
+                Rect::from_center_size(rect.center(), Vec2::splat(rect.width() * 0.62)),
+                &icon,
+                color,
+            );
+        }
+        let response = response.on_hover_text(if saved {
+            "Saved · click to remove, right-click for playlists"
+        } else {
+            "Save for later · right-click for playlists"
+        });
+        if response.clicked() {
+            self.set_saved(&card(), !saved);
+        }
+        let mut picker = menu_open;
+        let open = egui::Popup::context_menu(&response)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                picker = self.bookmark_menu(ui, &card(), picker);
+            })
+            .is_some();
+        if open && picker {
+            if !menu_open {
+                self.card_picker = Some(video_id.to_string());
+            }
+        } else if menu_open {
+            self.card_picker = None;
+        }
+        rect
     }
 
     fn watch_queue(&mut self, ui: &mut Ui) {
@@ -7442,7 +7592,9 @@ impl App {
         if response.hovered() || title_hovered {
             self.prefetch_hover(&video.id, video.live);
         }
-        if thumb_hovered {
+        let save_rect = save_corner(thumb_rect, 24.0);
+        let over_save = ui.rect_contains_pointer(save_rect);
+        if thumb_hovered && !over_save {
             self.hover_now = Some((
                 video.id.clone(),
                 video.live,
@@ -7450,7 +7602,10 @@ impl App {
             ));
         }
         let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-        if response.interact(Sense::click()).clicked() || open_title {
+        let row_clicked = response.interact(Sense::click()).clicked();
+        // After the row's own click, so the button is on top of it.
+        self.card_save_button(ui, save_rect, &video.id, response.contains_pointer(), || video.clone());
+        if (row_clicked && !over_save) || open_title {
             Some(thumb_rect)
         } else {
             None
@@ -7590,16 +7745,20 @@ impl App {
                         // The history does not know which of its videos are live.
                         self.prefetch_hover(&item.video_id, false);
                     }
-                    if thumb_hovered {
+                    let save_rect = save_corner(thumb_rect, 24.0);
+                    let over_save = ui.rect_contains_pointer(save_rect);
+                    if thumb_hovered && !over_save {
                         self.hover_now = Some((
                             item.video_id.clone(),
                             false,
                             Some(Self::preview_start(item.duration)),
                         ));
                     }
-                    if (response.interact(Sense::click()).clicked() || open_title)
-                        && remove.is_none()
-                    {
+                    let row_clicked = response.interact(Sense::click()).clicked();
+                    self.card_save_button(ui, save_rect, &item.video_id, response.contains_pointer(), || {
+                        Self::history_card(item)
+                    });
+                    if ((row_clicked && !over_save) || open_title) && remove.is_none() {
                         self.begin_open(Self::history_card(item), thumb_rect);
                     }
                     ui.separator();
@@ -7909,6 +8068,7 @@ impl App {
         title: &str,
         channel: &str,
         action_label: &str,
+        save: Option<&dyn Fn() -> VideoCard>,
     ) -> (bool, bool, Rect) {
         let width = ui.available_width();
         let mut open = false;
@@ -7960,7 +8120,15 @@ impl App {
         }
         // The thumbnail and blank space open the video too; the action button
         // keeps its own click even though the row underneath is clickable.
-        if !action && response.interact(Sense::click()).clicked() {
+        let row_clicked = !action && response.interact(Sense::click()).clicked();
+        let mut over_save = false;
+        if let Some(card) = save {
+            // After the row's own click, so the button is on top of it.
+            let rect = save_corner(thumb_rect, 22.0);
+            over_save = ui.rect_contains_pointer(rect);
+            self.card_save_button(ui, rect, video_id, response.contains_pointer(), card);
+        }
+        if row_clicked && !over_save {
             open = true;
         }
         (open, action, thumb_rect)
@@ -7997,6 +8165,8 @@ impl App {
                         &item.title,
                         &item.channel_name,
                         "Remove",
+                        // Saved's own Remove is its save control.
+                        None,
                     );
                     if clicked {
                         let card = Self::stored_card(
@@ -8014,9 +8184,14 @@ impl App {
                     ui.separator();
                 }
                 if let Some(id) = remove {
-                    let _ = self.with_db(|conn| {
-                        db::set_saved(conn, &id, "", "", "", 0, false)
-                    });
+                    let card = Self::stored_card(&id, "", "", "", 0);
+                    let mut ids = std::mem::take(&mut self.saved_ids);
+                    let result = self.with_db(|conn| store_saved(conn, &mut ids, &card, false));
+                    self.saved_ids = ids;
+                    if let Some(Err(err)) = result {
+                        eprintln!("[saved] {err}");
+                        self.toast("Couldn’t update Saved");
+                    }
                     self.saved = Load::Idle;
                     self.ensure_loaded();
                 } else if let Some((card, rect)) = open {
@@ -8231,6 +8406,15 @@ impl App {
         let mut open: Option<(VideoCard, Rect)> = None;
         let mut remove: Option<String> = None;
         for item in &items {
+            let card = || {
+                Self::stored_card(
+                    &item.video_id,
+                    &item.title,
+                    &item.channel_id,
+                    &item.channel_name,
+                    item.duration,
+                )
+            };
             let (clicked, action, rect) = self.media_row(
                 ui,
                 &item.video_id,
@@ -8238,6 +8422,7 @@ impl App {
                 &item.title,
                 &item.channel_name,
                 "Remove",
+                Some(&card),
             );
             if clicked {
                 let card = Self::stored_card(
@@ -8385,6 +8570,7 @@ impl App {
                 &video.title,
                 &video.channel_name,
                 "Queue",
+                Some(&|| video.clone()),
             );
             if clicked {
                 open = Some((video.clone(), rect));
@@ -9742,6 +9928,14 @@ impl App {
                 );
                 thumb_rect = thumb;
                 self.paint_thumb(ui, thumb, &entry.video_id, "mq");
+                let save = self.card_save_button(
+                    ui,
+                    save_corner(thumb, 26.0),
+                    &entry.video_id,
+                    response.contains_pointer(),
+                    || Self::history_card(entry),
+                );
+                let over_save = ui.rect_contains_pointer(save);
                 if entry.duration > 0 && entry.position > 0 {
                     let fraction =
                         (entry.position as f32 / entry.duration as f32).clamp(0.0, 1.0);
@@ -9770,7 +9964,7 @@ impl App {
                             .sense(Sense::click()),
                     )
                     .on_hover_text(&entry.title);
-                clicked |= title.clicked() || response.clicked();
+                clicked |= title.clicked() || (response.clicked() && !over_save);
                 // The history does not know which of its videos are live.
                 if response.hovered() || title.hovered() {
                     self.prefetch_hover(&entry.video_id, false);
@@ -9821,7 +10015,21 @@ impl App {
         if previewing {
             self.preview.paint(ui, thumb);
         }
-        if response.hovered() && !lifted {
+        // Registered after the picture, so it sits on top and takes its own
+        // clicks; over it the card neither previews nor opens.
+        let over_save = if lifted {
+            false
+        } else {
+            let save = self.card_save_button(
+                ui,
+                save_corner(thumb, 28.0),
+                &card.id,
+                response.contains_pointer(),
+                || card.clone(),
+            );
+            ui.rect_contains_pointer(save)
+        };
+        if response.hovered() && !lifted && !over_save {
             self.prefetch_hover(&card.id, card.live);
             self.hover_now = Some((
                 card.id.clone(),
@@ -9893,7 +10101,7 @@ impl App {
         ui.add(egui::Label::new(RichText::new(subtitle).font(t::regular(12.5)).color(t::dim())).truncate());
 
         let title_clicked = title.is_some_and(|title| title.clicked());
-        if response.clicked() || title_clicked {
+        if (response.clicked() && !over_save) || title_clicked {
             Some(thumb)
         } else {
             None
@@ -10858,6 +11066,16 @@ fn paint_rounded_image(
 
 /// Width of the video column inside the page. Shared by the watch layout and
 /// the opening animation so the two can never disagree.
+/// Where a save button sits on a thumbnail: its top-right corner, clear of
+/// the length badge at the bottom right and the preview badge at top left.
+fn save_corner(thumb: Rect, size: f32) -> Rect {
+    let inset = (size * 0.22).round();
+    Rect::from_min_size(
+        egui::pos2(thumb.right() - size - inset, thumb.top() + inset),
+        Vec2::splat(size),
+    )
+}
+
 fn player_width(available: f32, wide: bool) -> f32 {
     if wide {
         available
@@ -11762,6 +11980,39 @@ mod tests {
         watch_off.set(ViewSwitch::Description, false);
         watch_off.set(ViewSwitch::Comments, false);
         assert!(watch_off.grid_titles(Grid::Search));
+    }
+
+    #[test]
+    fn the_saved_ids_follow_every_save_and_removal() {
+        let library = memory_library();
+        let conn = library.lock().unwrap();
+        let card = App::stored_card("savedvideo1", "A video", "UC0000000000000000000001", "A channel", 300);
+        let mut ids = HashSet::new();
+        assert_eq!(store_saved(&conn, &mut ids, &card, true), Ok(true));
+        assert!(ids.contains("savedvideo1"));
+        assert!(db::is_saved(&conn, "savedvideo1"));
+        assert_eq!(db::saved_ids(&conn).unwrap(), vec!["savedvideo1".to_string()]);
+        // Saving twice keeps one entry.
+        assert_eq!(store_saved(&conn, &mut ids, &card, true), Ok(true));
+        assert_eq!(ids.len(), 1);
+        assert_eq!(store_saved(&conn, &mut ids, &card, false), Ok(false));
+        assert!(ids.is_empty());
+        assert!(!db::is_saved(&conn, "savedvideo1"));
+        assert!(db::saved_ids(&conn).unwrap().is_empty());
+        // The set read back after a restart matches the one kept in step.
+        assert_eq!(store_saved(&conn, &mut ids, &card, true), Ok(true));
+        let reread: HashSet<String> = db::saved_ids(&conn).unwrap().into_iter().collect();
+        assert_eq!(reread, ids);
+    }
+
+    #[test]
+    fn the_save_button_sits_inside_the_thumbnail_corner() {
+        let thumb = Rect::from_min_size(egui::pos2(10.0, 20.0), Vec2::new(232.0, 130.0));
+        let button = save_corner(thumb, 28.0);
+        assert!(thumb.contains_rect(button));
+        assert!(button.right() < thumb.right() && button.top() > thumb.top());
+        // Clear of the length badge in the bottom-right corner.
+        assert!(button.bottom() < thumb.center().y);
     }
 
     #[test]

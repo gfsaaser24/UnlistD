@@ -1151,6 +1151,9 @@ pub fn reset_watch_stats(conn: &Connection) -> rusqlite::Result<()> {
 
 // ---------------------------------------------------------------------- saved
 
+/// The app asks its in-memory saved ids instead (see `saved_ids`); the tests
+/// check the table itself with this.
+#[cfg(test)]
 pub fn is_saved(conn: &Connection, video_id: &str) -> bool {
     conn.query_row(
         "SELECT deleted FROM saved WHERE video_id = ?1",
@@ -1198,6 +1201,13 @@ pub fn set_saved(
         )?;
         Ok(false)
     }
+}
+
+/// Every video in Saved, by id: what the cards ask instead of a query each.
+pub fn saved_ids(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT video_id FROM saved WHERE deleted = 0")?;
+    let ids = stmt.query_map([], |row| row.get(0))?;
+    ids.collect()
 }
 
 pub fn list_saved(conn: &Connection, limit: i64) -> Vec<SavedEntry> {
