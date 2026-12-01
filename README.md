@@ -299,8 +299,15 @@ platforms on GitHub Actions and attaches:
   bundled into `Contents/Frameworks` and `Contents/MacOS`
 - `RustTube-<version>-windows-x64.zip` — `RustTube.exe` with `libmpv-2.dll` and
   `yt-dlp.exe` alongside it
+- `RustTube-<version>-windows-x64-setup.exe` — an installer of the same files.
+  It installs for the current user into `%LOCALAPPDATA%\Programs\RustTube`
+  without an administrator prompt, adds RustTube to the Start menu (and to the
+  desktop if you tick that), and lists it under Windows' installed apps, where
+  it can be uninstalled. Uninstalling leaves your library in
+  `%APPDATA%\RustTube`. The installer is built from `installer/rusttube.iss`
+  with [Inno Setup](https://jrsoftware.org/isinfo.php).
 
-Both are unsigned. macOS needs right-click → Open the first time (or
+All three are unsigned. macOS needs right-click → Open the first time (or
 `xattr -dr com.apple.quarantine RustTube.app`); Windows may show SmartScreen,
 where More info → Run anyway works. App data stays local
 (`%APPDATA%\RustTube` on Windows, `~/Library/Application Support/RustTube` on
@@ -321,6 +328,7 @@ and in Settings > Library > Local data.
   After RustTube closes, an update helper replaces the program files in the
   existing folder and reopens `RustTube.exe`. Run the packaged `RustTube.exe`
   from a folder you can write to; no manual download or replacement is needed.
+  An installed copy updates the same way, in the folder it was installed to.
 
 
 On both platforms, your library and settings stay in the separate data folder
