@@ -587,15 +587,69 @@ const FEED_COOLDOWN_MS: i64 = 30 * 60_000;
 /// The setting that holds when that pause ends. It stays on this device.
 const FEED_COOLDOWN_KEY: &str = "feed_cooldown_until";
 
-/// Which channels a feed refresh asks.
-#[derive(Clone, Copy, PartialEq)]
+/// Which channels a feed refresh asks. "Followed" means subscribed to or in
+/// one of the page's tabs.
+#[derive(Clone, PartialEq)]
 enum FeedRefresh {
     /// Those not asked in the last half hour: opening the page.
     Stale,
-    /// Those never asked: a new subscription, or ones that arrived by sync.
+    /// Those never asked: a new subscription or tab channel, or ones that
+    /// arrived by sync.
     Missing,
-    /// Every one: the refresh button.
+    /// Every followed one: the refresh button on "All".
     All,
+    /// The channels of one tab: the refresh button on that tab.
+    Tab(String),
+}
+
+/// The device-local setting that remembers the Subscriptions tab last shown.
+/// Not synced: each device keeps its own place.
+const FEED_TAB_KEY: &str = "feed_tab";
+/// The height of a row of the tab editor's channel list, which draws only the
+/// rows in view.
+const TAB_PICKER_ROW: f32 = 30.0;
+
+/// A tab name being typed: the "+" of the tab row, a rename, or "New tab…"
+/// in a channel's menu.
+#[derive(Default)]
+struct TabNameField {
+    text: String,
+    /// Why the last name was refused.
+    error: Option<String>,
+    /// The field takes the keyboard on its next frame.
+    focus: bool,
+}
+
+impl TabNameField {
+    fn focused(text: &str) -> Self {
+        TabNameField { text: text.to_string(), error: None, focus: true }
+    }
+}
+
+/// One channel of the tab editor's list.
+#[derive(Clone, Debug, PartialEq)]
+struct PickerRow {
+    channel_id: String,
+    name: String,
+    avatar: String,
+    /// The name in lower case, for the filter, worked out once.
+    key: String,
+    subscribed: bool,
+    inside: bool,
+}
+
+/// The editor of one tab: its name, its place, deleting it, and its channels.
+/// The list is read when the editor opens and filtered in memory, so typing
+/// in the filter asks the database nothing.
+struct TabEditor {
+    tab_id: String,
+    rename: TabNameField,
+    /// Delete was pressed once; the next press deletes.
+    confirm_delete: bool,
+    filter: String,
+    rows: Vec<PickerRow>,
+    /// The rows the filter lets through, as indices into `rows`.
+    shown: Vec<usize>,
 }
 
 /// What a button of the Library card does.
@@ -1181,6 +1235,22 @@ pub struct App {
     feed_failed: usize,
     /// What the last refresh left to say, shown above the feed.
     feed_note: Option<String>,
+    /// The Subscriptions page's own tabs, in the order of the row. Read at
+    /// launch and whenever a tab or the library changes.
+    feed_tabs: Vec<db::FeedTab>,
+    /// The tab the page shows; `None` is "All". Remembered on this device.
+    feed_tab: Option<String>,
+    /// How many channels the shown tab has; 0 on "All". Read with the feed.
+    feed_tab_size: usize,
+    /// The "+" field of the tab row, while it is open.
+    new_tab: Option<TabNameField>,
+    /// The editor of the shown tab, while it is open.
+    tab_editor: Option<TabEditor>,
+    /// The tabs the open channel page's channel is in, read once per channel
+    /// and kept in step by the Add to tab menu.
+    channel_tabs: Option<(String, HashSet<String>)>,
+    /// The name typed under "New tab…" in a channel's Add to tab menu.
+    channel_tab_name: Option<TabNameField>,
     search: Load<SearchResults>,
     search_query: String,
     /// The token that loads more videos for this search; `None` at the end.
@@ -1570,6 +1640,13 @@ impl App {
             feed_asked: 0,
             feed_failed: 0,
             feed_note: None,
+            feed_tabs: Vec::new(),
+            feed_tab: None,
+            feed_tab_size: 0,
+            new_tab: None,
+            tab_editor: None,
+            channel_tabs: None,
+            channel_tab_name: None,
             search: Load::Idle,
             search_query: String::new(),
             search_next: None,
@@ -1719,6 +1796,9 @@ impl App {
         app.load_session();
 
         app.refresh_subs();
+        app.feed_tabs = app.with_db(db::list_feed_tabs).unwrap_or_default();
+        let stored = app.with_db(|conn| db::get_setting(conn, FEED_TAB_KEY)).flatten();
+        app.feed_tab = remembered_feed_tab(stored.as_deref(), &app.feed_tabs);
         app.reload_downloads();
         app.load_settings_draft();
         app.settings.appearance.apply(&app.ctx);
@@ -1749,6 +1829,14 @@ impl App {
                 app.route = route;
                 if let Some(tab) = start_settings_tab(&value) {
                     app.settings_tab = tab;
+                }
+                // `feed:<tab>` opens that tab for this launch only; plain
+                // `feed` opens "All". Neither is remembered.
+                if let Some(spec) = start_feed_tab(&value) {
+                    let tab = find_feed_tab(&app.feed_tabs, spec).map(|tab| tab.tab_id.clone());
+                    app.show_feed_tab(tab);
+                } else if value.trim() == "feed" {
+                    app.show_feed_tab(None);
                 }
                 app.notes_page.selected = start_notes_video(&value);
                 app.ensure_loaded();
@@ -2701,16 +2789,24 @@ impl App {
         });
     }
 
-    /// Shows the cached feed. Nothing is asked of YouTube.
+    /// Shows the cached feed of the shown tab. Nothing is asked of YouTube.
     fn read_feed(&mut self) {
-        let rows = self
-            .with_db(|conn| db::list_feed(conn, FEED_LIMIT))
-            .unwrap_or_default();
-        let avatars: HashMap<&str, &str> = self
-            .subs
+        let (rows, members) = match &self.feed_tab {
+            None => (self.with_db(|conn| db::list_feed(conn, FEED_LIMIT)).unwrap_or_default(), Vec::new()),
+            Some(tab) => self
+                .with_db(|conn| (db::list_tab_feed(conn, tab, FEED_LIMIT), db::list_feed_tab_channels(conn, tab)))
+                .unwrap_or_default(),
+        };
+        self.feed_tab_size = members.len();
+        // A tab channel that is not a subscription brings its own avatar.
+        let mut avatars: HashMap<&str, &str> = members
             .iter()
-            .map(|sub| (sub.channel_id.as_str(), sub.channel_avatar.as_str()))
+            .filter(|member| is_youtube_image(&member.channel_avatar))
+            .map(|member| (member.channel_id.as_str(), member.channel_avatar.as_str()))
             .collect();
+        for sub in self.subs.iter().filter(|sub| !sub.channel_avatar.is_empty()) {
+            avatars.insert(sub.channel_id.as_str(), sub.channel_avatar.as_str());
+        }
         let cards = rows
             .into_iter()
             .map(|row| {
@@ -2729,7 +2825,7 @@ impl App {
         if !may_refresh(self.feed_refreshing, self.feed_cooldown_until(), now) {
             if self.feed_refreshing {
                 self.feed_again |= which == FeedRefresh::Missing;
-            } else if which == FeedRefresh::All {
+            } else if matches!(which, FeedRefresh::All | FeedRefresh::Tab(_)) {
                 self.toast("YouTube asked for a pause. Try again later.");
             }
             return;
@@ -2737,12 +2833,13 @@ impl App {
         let channels = self
             .with_db(|conn| {
                 let _ = db::prune_feed(conn);
-                match which {
+                match &which {
                     FeedRefresh::Stale => db::stale_feed_channels(conn, now),
                     FeedRefresh::Missing => db::unfetched_feed_channels(conn),
-                    FeedRefresh::All => db::list_subscriptions(conn)
+                    FeedRefresh::All => db::followed_feed_channels(conn),
+                    FeedRefresh::Tab(tab) => db::list_feed_tab_channels(conn, tab)
                         .into_iter()
-                        .map(|sub| sub.channel_id)
+                        .map(|member| member.channel_id)
                         .collect(),
                 }
             })
@@ -3195,6 +3292,7 @@ impl App {
     /// database underneath: a finished sync, or an imported library file.
     fn reload_library(&mut self) {
         self.refresh_subs();
+        self.reload_feed_tabs();
         self.history = Load::Idle;
         self.stats = Load::Idle;
         self.read_feed();
@@ -4151,6 +4249,10 @@ impl App {
                         let _ = self.with_db(|conn| db::set_subscription_avatar(conn, id, avatar));
                         avatars = true;
                     }
+                    // A channel that is only in a tab has no other way to get one.
+                    if !avatar.is_empty() {
+                        let _ = self.with_db(|conn| db::set_feed_tab_channel_avatar(conn, id, avatar));
+                    }
                 }
                 if avatars {
                     self.refresh_subs();
@@ -4195,6 +4297,11 @@ impl App {
                     if let Ok(channel) = &result {
                         if self.channel_videos.is_empty() {
                             self.channel_videos = channel.videos.clone();
+                        }
+                        if !channel.avatar.is_empty() {
+                            let _ = self.with_db(|conn| {
+                                db::set_feed_tab_channel_avatar(conn, &channel.id, &channel.avatar)
+                            });
                         }
                         if !channel.avatar.is_empty()
                             && self
@@ -5923,7 +6030,7 @@ impl App {
         }
 
         t::section(ui, "Videos");
-        self.video_grid(ui, results.videos.clone(), Grid::Search);
+        self.video_grid(ui, &results.videos.clone(), Grid::Search);
 
         if self.search_more_loading {
             ui.add_space(12.0);
@@ -5958,7 +6065,41 @@ impl App {
         t::h1(ui, "Subscriptions");
         t::sub(ui, "Latest uploads from channels you follow");
         ui.add_space(14.0);
+        self.feed_tab_row(ui);
+        if self.tab_editor.is_some() {
+            ui.add_space(10.0);
+            self.tab_editor_panel(ui);
+        }
+        ui.add_space(14.0);
 
+        let tab = match &self.feed_tab {
+            Some(tab) => tab.clone(),
+            None => return self.view_all_feed(ui),
+        };
+        if self.feed_tab_size == 0 {
+            self.empty_block(
+                ui,
+                "This tab has no channels yet",
+                "Pick some from your subscriptions, or use Add to tab on any channel’s page.",
+            );
+            ui.add_space(12.0);
+            if self.tab_editor.is_none() && t::accent_button(ui, "Add channels").clicked() {
+                self.open_tab_editor();
+            }
+            return;
+        }
+        if self.feed_refresh_row(ui) {
+            self.refresh_feed(FeedRefresh::Tab(tab));
+        }
+        ui.add_space(12.0);
+        if !self.feed_grid(ui) && !self.feed_refreshing {
+            ui.label(RichText::new("No recent videos from these channels yet.").color(t::dim()));
+        }
+    }
+
+    /// The "All" tab: the Continue watching shelf, then every subscription's
+    /// newest videos.
+    fn view_all_feed(&mut self, ui: &mut Ui) {
         let resume = self.continue_watching.ready().cloned().unwrap_or_default();
         if !resume.is_empty() {
             t::section(ui, "Continue watching");
@@ -5993,6 +6134,18 @@ impl App {
             return;
         }
 
+        if self.feed_refresh_row(ui) {
+            self.refresh_feed(FeedRefresh::All);
+        }
+        ui.add_space(12.0);
+        if !self.feed_grid(ui) && !self.feed_refreshing {
+            ui.label(RichText::new("Nothing new right now.").color(t::dim()));
+        }
+    }
+
+    /// The Refresh button, or the spinner while a refresh runs, and what the
+    /// last refresh had to say. True when Refresh was pressed.
+    fn feed_refresh_row(&mut self, ui: &mut Ui) -> bool {
         let mut refresh = false;
         ui.horizontal(|ui| {
             if self.feed_refreshing {
@@ -6005,19 +6158,478 @@ impl App {
                 }
             }
         });
-        if refresh {
-            self.refresh_feed(FeedRefresh::All);
-        }
-        ui.add_space(12.0);
+        refresh
+    }
 
-        let cards = self.feed.ready().cloned().unwrap_or_default();
-        if cards.is_empty() {
-            if !self.feed_refreshing {
-                ui.label(RichText::new("Nothing new right now.").color(t::dim()));
+    /// The feed's cards, drawn from where they are kept rather than from a
+    /// copy made each frame. False when there are none.
+    fn feed_grid(&mut self, ui: &mut Ui) -> bool {
+        let feed = std::mem::replace(&mut self.feed, Load::Idle);
+        let shown = feed.ready().is_some_and(|cards| !cards.is_empty());
+        if let Some(cards) = feed.ready() {
+            self.video_grid(ui, cards, Grid::Other);
+        }
+        // Drawing a card can read the feed afresh; that newer list wins.
+        if self.feed.is_idle() {
+            self.feed = feed;
+        }
+        shown
+    }
+
+    /// "All", the user's tabs, "+", and Edit tab while a tab is shown. The
+    /// chips are the Settings page's; the row wraps when it runs out of room.
+    fn feed_tab_row(&mut self, ui: &mut Ui) {
+        let mut select: Option<Option<String>> = None;
+        let mut open_new = false;
+        let mut create = false;
+        let mut cancel = false;
+        let mut toggle_editor = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
+            if settings_tab_chip(ui, self.feed_tab.is_none(), "All").clicked() {
+                select = Some(None);
             }
+            for tab in &self.feed_tabs {
+                let selected = self.feed_tab.as_deref() == Some(tab.tab_id.as_str());
+                if settings_tab_chip(ui, selected, &tab.name).clicked() {
+                    select = Some(Some(tab.tab_id.clone()));
+                }
+            }
+            match &mut self.new_tab {
+                Some(field) => {
+                    let (enter, escape) = tab_name_input(ui, field, "New tab name", 170.0);
+                    create = enter || t::accent_button(ui, "Create").clicked();
+                    cancel = escape || t::quiet_button(ui, "Cancel").clicked();
+                }
+                None => {
+                    if settings_tab_chip(ui, false, "+").on_hover_text("New tab").clicked() {
+                        open_new = true;
+                    }
+                }
+            }
+            if self.feed_tab.is_some() {
+                ui.add_space(6.0);
+                let label = if self.tab_editor.is_some() { "Done" } else { "Edit tab" };
+                toggle_editor = t::quiet_button(ui, label).clicked();
+            }
+        });
+        if let Some(error) = self.new_tab.as_ref().and_then(|field| field.error.as_deref()) {
+            ui.label(RichText::new(error).size(11.5).color(t::DANGER));
+        }
+
+        if let Some(tab) = select {
+            self.select_feed_tab(tab);
+        }
+        if open_new {
+            self.new_tab = Some(TabNameField::focused(""));
+        }
+        if cancel {
+            self.new_tab = None;
+        } else if create {
+            self.create_tab_from_row();
+        }
+        if toggle_editor {
+            if self.tab_editor.is_some() {
+                self.tab_editor = None;
+            } else {
+                self.open_tab_editor();
+            }
+        }
+    }
+
+    /// Makes the tab named in the row's "+" field, shows it and opens its
+    /// channel list. A refused name stays in the field with the reason.
+    fn create_tab_from_row(&mut self) {
+        let Some(name) = self.new_tab.as_ref().map(|field| field.text.clone()) else {
+            return;
+        };
+        let refused = match self.with_db(|conn| db::create_feed_tab(conn, &name)) {
+            Some(Ok(tab)) => {
+                self.new_tab = None;
+                self.reload_feed_tabs();
+                self.select_feed_tab(Some(tab.tab_id));
+                self.open_tab_editor();
+                return;
+            }
+            Some(Err(why)) => why,
+            None => "The tab could not be saved".into(),
+        };
+        if let Some(field) = self.new_tab.as_mut() {
+            field.error = Some(refused);
+            field.focus = true;
+        }
+    }
+
+    /// Reads the tabs again after one changed here or the library changed
+    /// underneath. A shown tab that is gone falls back to "All", and an
+    /// editor of a tab that is gone closes.
+    fn reload_feed_tabs(&mut self) {
+        self.feed_tabs = self.with_db(db::list_feed_tabs).unwrap_or_default();
+        self.channel_tabs = None;
+        let exists = |id: &str| self.feed_tabs.iter().any(|tab| tab.tab_id == id);
+        if self.tab_editor.as_ref().is_some_and(|editor| !exists(&editor.tab_id)) {
+            self.tab_editor = None;
+        }
+        if self.feed_tab.as_deref().is_some_and(|tab| !exists(tab)) {
+            self.show_feed_tab(None);
+        }
+    }
+
+    /// Shows a tab, or "All" for `None`, and remembers it on this device.
+    fn select_feed_tab(&mut self, tab: Option<String>) {
+        if tab == self.feed_tab {
             return;
         }
-        self.video_grid(ui, cards, Grid::Other);
+        self.show_feed_tab(tab);
+        let stored = self.feed_tab.clone().unwrap_or_default();
+        if let Some(Err(err)) = self.with_db(|conn| db::set_setting(conn, FEED_TAB_KEY, &stored)) {
+            eprintln!("[feed] could not remember the tab: {err}");
+        }
+    }
+
+    /// Shows a tab without remembering it. A tab with channels whose feed was
+    /// never fetched starts a fetch of the never-fetched channels.
+    fn show_feed_tab(&mut self, tab: Option<String>) {
+        if self.tab_editor.as_ref().is_some_and(|editor| Some(&editor.tab_id) != tab.as_ref()) {
+            self.tab_editor = None;
+        }
+        self.feed_tab = tab;
+        self.read_feed();
+        let unfetched = match &self.feed_tab {
+            Some(tab) => self.with_db(|conn| !db::unfetched_tab_channels(conn, tab).is_empty()).unwrap_or(false),
+            None => false,
+        };
+        if unfetched {
+            self.refresh_feed(FeedRefresh::Missing);
+        }
+    }
+
+    /// Opens the editor of the shown tab, with the channel list read now.
+    fn open_tab_editor(&mut self) {
+        let Some(tab_id) = self.feed_tab.clone() else {
+            return;
+        };
+        let Some(tab) = self.feed_tabs.iter().find(|tab| tab.tab_id == tab_id) else {
+            return;
+        };
+        let rename = TabNameField { text: tab.name.clone(), error: None, focus: false };
+        let members = self.with_db(|conn| db::list_feed_tab_channels(conn, &tab_id)).unwrap_or_default();
+        let rows = picker_rows(&self.subs, &members);
+        let shown = filter_picker(&rows, "");
+        self.tab_editor = Some(TabEditor {
+            tab_id,
+            rename,
+            confirm_delete: false,
+            filter: String::new(),
+            rows,
+            shown,
+        });
+    }
+
+    /// The editor of the shown tab: rename, move, delete, and its channels.
+    /// Every change is saved at once; deleting a tab never unsubscribes.
+    fn tab_editor_panel(&mut self, ui: &mut Ui) {
+        // Taken out for the frame so the list can be drawn by `self`.
+        let Some(mut editor) = self.tab_editor.take() else {
+            return;
+        };
+        let index = self.feed_tabs.iter().position(|tab| tab.tab_id == editor.tab_id);
+        let Some(index) = index else {
+            return;
+        };
+        let last = self.feed_tabs.len() - 1;
+        let current_name = self.feed_tabs[index].name.clone();
+        let mut rename = false;
+        let mut step = 0;
+        let mut delete = false;
+        let mut toggled: Vec<usize> = Vec::new();
+
+        t::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            card_field_visuals(ui);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                ui.label(RichText::new("Name").size(12.5).color(t::dim()));
+                let (enter, _) = tab_name_input(ui, &mut editor.rename, "Tab name", 220.0);
+                let changed = editor.rename.text.trim() != current_name;
+                let clicked = |ui: &mut Ui, enabled: bool, label: &str| {
+                    ui.add_enabled_ui(enabled, |ui| t::quiet_button(ui, label)).inner.clicked()
+                };
+                rename = clicked(ui, changed, "Rename") || (enter && changed);
+                ui.add_space(12.0);
+                step -= i64::from(clicked(ui, index > 0, "Move left"));
+                step += i64::from(clicked(ui, index < last, "Move right"));
+                ui.add_space(12.0);
+                let label = if editor.confirm_delete { "Click again to delete" } else { "Delete tab" };
+                if t::danger_button(ui, label)
+                    .on_hover_text("Deletes the tab only. Your subscriptions stay.")
+                    .clicked()
+                {
+                    delete = editor.confirm_delete;
+                    editor.confirm_delete = true;
+                }
+            });
+            if let Some(error) = &editor.rename.error {
+                ui.label(RichText::new(error).size(11.5).color(t::DANGER));
+            }
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            let inside = editor.rows.iter().filter(|row| row.inside).count();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Channels in this tab").size(13.0).strong());
+                ui.label(RichText::new(format!("{inside} of {}", editor.rows.len())).size(11.5).color(t::dim_2()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let filter = ui.add(
+                        egui::TextEdit::singleline(&mut editor.filter)
+                            .hint_text(RichText::new("Filter channels").color(t::dim_2()))
+                            .desired_width(200.0)
+                            .margin(Vec2::new(8.0, 5.0)),
+                    );
+                    if filter.changed() {
+                        editor.shown = filter_picker(&editor.rows, &editor.filter);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            if editor.rows.is_empty() {
+                ui.label(
+                    RichText::new("Subscribe to channels, or use Add to tab on a channel’s page.")
+                        .size(12.0)
+                        .color(t::dim_2()),
+                );
+            } else if editor.shown.is_empty() {
+                ui.label(RichText::new("No channel matches.").size(12.0).color(t::dim_2()));
+            }
+            let spacing = ui.spacing().item_spacing.y;
+            egui::ScrollArea::vertical()
+                .id_salt("tab-picker")
+                .max_height(320.0)
+                .auto_shrink([false, true])
+                .show_rows(ui, TAB_PICKER_ROW - spacing, editor.shown.len(), |ui, range| {
+                    for &row_index in &editor.shown[range] {
+                        let row = &editor.rows[row_index];
+                        if self.tab_picker_row(ui, row) {
+                            toggled.push(row_index);
+                        }
+                    }
+                });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Changes are saved as you tick. Removing a channel or the tab never unsubscribes.")
+                    .size(11.0)
+                    .color(t::dim_2()),
+            );
+        });
+
+        let tab_id = editor.tab_id.clone();
+        let mut added = false;
+        let mut changed = false;
+        let mut failed = false;
+        for row_index in toggled {
+            let row = &mut editor.rows[row_index];
+            let saved = self.with_db(|conn| {
+                db::set_feed_tab_channel(conn, &tab_id, &row.channel_id, &row.name, &row.avatar, !row.inside)
+            });
+            match saved {
+                Some(Ok(())) => {
+                    row.inside = !row.inside;
+                    added |= row.inside;
+                    changed = true;
+                }
+                Some(Err(err)) => {
+                    eprintln!("[feed] could not change the tab: {err}");
+                    failed = true;
+                }
+                None => failed = true,
+            }
+        }
+        if failed {
+            self.toast("Couldn’t save that change to the tab");
+        }
+
+        self.tab_editor = Some(editor);
+        if rename {
+            self.rename_shown_tab();
+        }
+        if step != 0 {
+            match self.with_db(|conn| db::move_feed_tab(conn, &tab_id, step)) {
+                Some(Ok(())) => self.reload_feed_tabs(),
+                _ => self.toast("Couldn’t move the tab"),
+            }
+        }
+        if delete {
+            match self.with_db(|conn| db::delete_feed_tab(conn, &tab_id)) {
+                Some(Ok(())) => {
+                    self.tab_editor = None;
+                    self.select_feed_tab(None);
+                    self.reload_feed_tabs();
+                    self.toast("Tab deleted");
+                }
+                _ => self.toast("Couldn’t delete the tab"),
+            }
+        }
+        if changed {
+            self.channel_tabs = None;
+            self.read_feed();
+        }
+        if added {
+            self.refresh_feed(FeedRefresh::Missing);
+        }
+    }
+
+    /// One channel of the editor's list: its tick, avatar and name, and
+    /// "not subscribed" for a channel that is only in tabs. True when the
+    /// tick or the name was clicked.
+    fn tab_picker_row(&self, ui: &mut Ui, row: &PickerRow) -> bool {
+        let mut clicked = false;
+        ui.horizontal(|ui| {
+            ui.set_height(TAB_PICKER_ROW - ui.spacing().item_spacing.y);
+            let mut inside = row.inside;
+            clicked |= ui.checkbox(&mut inside, "").changed();
+            self.paint_avatar(ui, &row.name, &row.avatar, 22.0);
+            let note_width = if row.subscribed { 0.0 } else { 104.0 };
+            let name_width = (ui.available_width() - note_width).max(40.0);
+            ui.allocate_ui_with_layout(Vec2::new(name_width, 22.0), Layout::left_to_right(Align::Center), |ui| {
+                let name = egui::Label::new(RichText::new(&row.name).size(13.0)).truncate().sense(Sense::click());
+                clicked |= ui.add(name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+            });
+            if !row.subscribed {
+                ui.label(RichText::new("not subscribed").size(11.0).color(t::dim_2()));
+            }
+        });
+        clicked
+    }
+
+    fn rename_shown_tab(&mut self) {
+        let Some((tab_id, name)) =
+            self.tab_editor.as_ref().map(|editor| (editor.tab_id.clone(), editor.rename.text.clone()))
+        else {
+            return;
+        };
+        let result = match self.with_db(|conn| db::rename_feed_tab(conn, &tab_id, &name)) {
+            Some(result) => result,
+            None => Err("The name could not be saved".into()),
+        };
+        if let Some(editor) = self.tab_editor.as_mut() {
+            match result {
+                Ok(()) => editor.rename = TabNameField { text: name.trim().to_string(), error: None, focus: false },
+                Err(why) => editor.rename.error = Some(why),
+            }
+        }
+        self.reload_feed_tabs();
+    }
+
+    /// "Add to tab" beside Subscribe on a channel's page: a menu with a tick
+    /// per tab and "New tab…". A channel need not be subscribed to: one that
+    /// is only in tabs stays out of "All" and out of the subscriptions.
+    fn add_to_tab_button(&mut self, ui: &mut Ui, channel_id: &str, name: &str, avatar: &str) {
+        if self.channel_tabs.as_ref().is_none_or(|(id, _)| id != channel_id) {
+            let tabs = self.with_db(|conn| db::feed_tabs_of_channel(conn, channel_id)).unwrap_or_default();
+            self.channel_tabs = Some((channel_id.to_string(), tabs.into_iter().collect()));
+        }
+        let count = self.channel_tabs.as_ref().map_or(0, |(_, tabs)| tabs.len());
+        let label = match count {
+            0 => "Add to tab".to_string(),
+            1 => "In 1 tab".to_string(),
+            n => format!("In {n} tabs"),
+        };
+        let response = t::quiet_button(ui, &label).on_hover_text("Group this channel in a Subscriptions tab");
+
+        let mut toggle: Option<(String, bool)> = None;
+        let mut create = false;
+        let mut open_field = false;
+        let shown = egui::Popup::menu(&response)
+            .align(egui::RectAlign::BOTTOM_END)
+            .gap(6.0)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_min_width(230.0);
+                card_field_visuals(ui);
+                ui.label(RichText::new("Subscriptions tabs").size(12.5).strong());
+                ui.add_space(4.0);
+                if self.feed_tabs.is_empty() {
+                    ui.label(RichText::new("No tabs yet.").size(12.0).color(t::dim_2()));
+                }
+                let member = self.channel_tabs.as_ref().map(|(_, tabs)| tabs);
+                for tab in &self.feed_tabs {
+                    let mut inside = member.is_some_and(|tabs| tabs.contains(&tab.tab_id));
+                    if ui.checkbox(&mut inside, &tab.name).changed() {
+                        toggle = Some((tab.tab_id.clone(), inside));
+                    }
+                }
+                ui.add_space(4.0);
+                ui.separator();
+                match &mut self.channel_tab_name {
+                    Some(field) => {
+                        ui.horizontal(|ui| {
+                            let (enter, _) = tab_name_input(ui, field, "New tab name", 150.0);
+                            create = enter || t::accent_button(ui, "Add").clicked();
+                        });
+                        if let Some(error) = &field.error {
+                            ui.label(RichText::new(error).size(11.5).color(t::DANGER));
+                        }
+                    }
+                    None => {
+                        open_field = t::quiet_button(ui, "New tab…").clicked();
+                    }
+                }
+            })
+            .is_some();
+        if !shown {
+            self.channel_tab_name = None;
+        } else if open_field {
+            self.channel_tab_name = Some(TabNameField::focused(""));
+        }
+
+        if let Some((tab_id, inside)) = toggle {
+            self.put_channel_in_tab(&tab_id, channel_id, name, avatar, inside);
+        }
+        if create {
+            let text = self.channel_tab_name.as_ref().map(|field| field.text.clone()).unwrap_or_default();
+            match self.with_db(|conn| db::create_feed_tab(conn, &text)) {
+                Some(Ok(tab)) => {
+                    self.channel_tab_name = None;
+                    self.reload_feed_tabs();
+                    self.put_channel_in_tab(&tab.tab_id, channel_id, name, avatar, true);
+                }
+                Some(Err(why)) => {
+                    if let Some(field) = self.channel_tab_name.as_mut() {
+                        field.error = Some(why);
+                        field.focus = true;
+                    }
+                }
+                None => self.toast("Couldn’t save the tab"),
+            }
+        }
+    }
+
+    /// Puts a channel in a tab or takes it out, from the channel's page.
+    fn put_channel_in_tab(&mut self, tab_id: &str, channel_id: &str, name: &str, avatar: &str, inside: bool) {
+        let saved = self.with_db(|conn| db::set_feed_tab_channel(conn, tab_id, channel_id, name, avatar, inside));
+        if !matches!(saved, Some(Ok(()))) {
+            if let Some(Err(err)) = saved {
+                eprintln!("[feed] could not change the tab: {err}");
+            }
+            self.toast("Couldn’t save that change to the tab");
+            return;
+        }
+        if let Some((_, tabs)) = self.channel_tabs.as_mut() {
+            if inside {
+                tabs.insert(tab_id.to_string());
+            } else {
+                tabs.remove(tab_id);
+            }
+        }
+        let tab_name = self.feed_tabs.iter().find(|tab| tab.tab_id == tab_id).map(|tab| tab.name.clone());
+        let tab_name = tab_name.unwrap_or_else(|| "the tab".into());
+        self.toast(if inside { format!("Added to {tab_name}") } else { format!("Removed from {tab_name}") });
+        // The page reads it afresh when it is next shown.
+        self.feed = Load::Idle;
+        if inside {
+            self.refresh_feed(FeedRefresh::Missing);
+        }
     }
 
     fn view_channel(&mut self, ui: &mut Ui, id: String) {
@@ -6084,6 +6696,7 @@ impl App {
                 if button.clicked() {
                     self.toggle_subscription(&id, &channel.name, &channel.avatar);
                 }
+                self.add_to_tab_button(ui, &id, &channel.name, &channel.avatar);
             });
         });
 
@@ -6099,7 +6712,7 @@ impl App {
             self.channel_videos.clone()
         };
         let has_videos = !videos.is_empty();
-        self.video_grid(ui, videos, Grid::Other);
+        self.video_grid(ui, &videos, Grid::Other);
 
         if has_videos {
             if self.channel_more_loading {
@@ -10370,7 +10983,7 @@ impl App {
 
     // ------------------------------------------------------------------ shared
 
-    fn video_grid(&mut self, ui: &mut Ui, cards: Vec<VideoCard>, grid: Grid) {
+    fn video_grid(&mut self, ui: &mut Ui, cards: &[VideoCard], grid: Grid) {
         if cards.is_empty() {
             return;
         }
@@ -12396,6 +13009,105 @@ fn moment_rows(ui: &mut Ui, moments: &[db::VideoNote]) -> (Option<f64>, Option<S
     (seek, delete)
 }
 
+/// The tab the Subscriptions page opens on: the one remembered on this
+/// device while it still exists, otherwise "All" (`None`), for instance after
+/// it was deleted here or on another device.
+fn remembered_feed_tab(stored: Option<&str>, tabs: &[db::FeedTab]) -> Option<String> {
+    let stored = stored.map(str::trim).filter(|id| !id.is_empty())?;
+    tabs.iter().find(|tab| tab.tab_id == stored).map(|tab| tab.tab_id.clone())
+}
+
+/// The tab `feed:<spec>` names: one whose name it is, letter case aside, or
+/// else the one at that place in the row, counting from 1.
+fn find_feed_tab<'a>(tabs: &'a [db::FeedTab], spec: &str) -> Option<&'a db::FeedTab> {
+    let spec = spec.trim();
+    let folded = spec.to_lowercase();
+    tabs.iter().find(|tab| tab.name.to_lowercase() == folded).or_else(|| {
+        let place: usize = spec.parse().ok()?;
+        tabs.get(place.checked_sub(1)?)
+    })
+}
+
+/// What `RUSTTUBE_START=feed:<tab>` names after the colon, if anything.
+fn start_feed_tab(value: &str) -> Option<&str> {
+    match value.trim().split_once(':') {
+        Some(("feed", spec)) if !spec.trim().is_empty() => Some(spec.trim()),
+        _ => None,
+    }
+}
+
+/// The tab editor's list: every subscription, then the channels in the tab
+/// that are not subscriptions, so those can be taken out too.
+fn picker_rows(subs: &[Subscription], members: &[db::FeedTabChannel]) -> Vec<PickerRow> {
+    let inside: HashSet<&str> = members.iter().map(|member| member.channel_id.as_str()).collect();
+    let subscribed: HashSet<&str> = subs.iter().map(|sub| sub.channel_id.as_str()).collect();
+    let row = |channel_id: &str, name: &str, avatar: &str, subscribed: bool| {
+        let name = if name.is_empty() { channel_id } else { name };
+        // An avatar off YouTube's image hosts, say from a sync file, is not fetched.
+        let avatar = if is_youtube_image(avatar) { avatar } else { "" };
+        PickerRow {
+            channel_id: channel_id.to_string(),
+            name: name.to_string(),
+            avatar: avatar.to_string(),
+            key: name.to_lowercase(),
+            subscribed,
+            inside: inside.contains(channel_id),
+        }
+    };
+    let mut rows: Vec<PickerRow> = subs
+        .iter()
+        .map(|sub| row(&sub.channel_id, &sub.channel_name, &sub.channel_avatar, true))
+        .collect();
+    let mut others: Vec<PickerRow> = members
+        .iter()
+        .filter(|member| !subscribed.contains(member.channel_id.as_str()))
+        .map(|member| row(&member.channel_id, &member.channel_name, &member.channel_avatar, false))
+        .collect();
+    others.sort_by(|a, b| a.key.cmp(&b.key));
+    rows.append(&mut others);
+    rows
+}
+
+/// The rows whose name holds `filter`, letter case aside, as indices.
+fn filter_picker(rows: &[PickerRow], filter: &str) -> Vec<usize> {
+    let filter = filter.trim().to_lowercase();
+    rows.iter()
+        .enumerate()
+        .filter(|(_, row)| row.key.contains(&filter))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Tick boxes and text fields rest in a card's own colour, so on a card they
+/// vanish. Inside one they take the line colour and fields the darker panel,
+/// as on the Settings page.
+fn card_field_visuals(ui: &mut Ui) {
+    let visuals = ui.visuals_mut();
+    visuals.widgets.inactive.bg_fill = t::line();
+    visuals.widgets.inactive.weak_bg_fill = t::line();
+    visuals.extreme_bg_color = t::panel();
+}
+
+/// A one-line field for a tab name. Returns whether Enter confirmed it and
+/// whether Escape left it.
+fn tab_name_input(ui: &mut Ui, field: &mut TabNameField, hint: &str, width: f32) -> (bool, bool) {
+    let response = ui.add(
+        egui::TextEdit::singleline(&mut field.text)
+            .hint_text(RichText::new(hint).color(t::dim_2()))
+            .desired_width(width)
+            .margin(Vec2::new(8.0, 6.0)),
+    );
+    if std::mem::take(&mut field.focus) {
+        response.request_focus();
+    }
+    if response.changed() {
+        field.error = None;
+    }
+    let (enter, escape) =
+        ui.input(|input| (input.key_pressed(egui::Key::Enter), input.key_pressed(egui::Key::Escape)));
+    (response.lost_focus() && enter, response.lost_focus() && escape)
+}
+
 /// The video `RUSTTUBE_START=notes:<id>` opens the Notes page on.
 fn start_notes_video(value: &str) -> Option<String> {
     match value.trim().split_once(':') {
@@ -12415,7 +13127,8 @@ fn start_settings_tab(value: &str) -> Option<SettingsTab> {
 }
 
 /// The page `RUSTTUBE_START` names: `channel:<id>`, `playlist:<id>`,
-/// `video:<id>`, `settings:<tab>`, or one of the pages that need no id.
+/// `video:<id>`, `settings:<tab>`, `feed:<tab name or place>`, or one of the
+/// pages that need no id.
 /// Anything else is ignored.
 fn start_route(value: &str) -> Option<Route> {
     let value = value.trim();
@@ -12427,9 +13140,11 @@ fn start_route(value: &str) -> Option<Route> {
         Some(("video", id)) if rusttube_youtube::is_video_id(id) => Some(Route::Watch(id.to_string())),
         Some(("settings", tab)) if SettingsTab::from_id(tab).is_some() => Some(Route::Settings),
         Some(("notes", id)) if rusttube_youtube::is_video_id(id) => Some(Route::Notes),
+        Some(("feed", _)) if start_feed_tab(value).is_some() => Some(Route::Subscriptions),
         Some(_) => None,
         None => match value {
             "settings" => Some(Route::Settings),
+            "feed" => Some(Route::Subscriptions),
             "history" => Some(Route::History),
             "downloads" => Some(Route::Downloads),
             "notes" => Some(Route::Notes),
@@ -12939,6 +13654,86 @@ mod tests {
         assert_eq!(Route::Search("rust egui".into()).scroll_key(), "search:rust egui");
         assert_eq!(Route::Search("rust egui".into()).nav_key(), "search");
         assert!(Route::Search("rust".into()) != Route::Search("rust egui".into()));
+    }
+
+    fn feed_tab(id: &str, name: &str) -> db::FeedTab {
+        db::FeedTab { tab_id: id.into(), name: name.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn the_start_route_opens_the_subscriptions_page_on_the_tab_it_names() {
+        assert!(start_route("feed") == Some(Route::Subscriptions));
+        assert!(start_route("feed:Tech") == Some(Route::Subscriptions));
+        assert!(start_route(" feed:2 ") == Some(Route::Subscriptions));
+        assert!(start_route("feed:").is_none());
+        assert_eq!(start_feed_tab("feed:Tech"), Some("Tech"));
+        assert_eq!(start_feed_tab(" feed: Car care "), Some("Car care"));
+        assert_eq!(start_feed_tab("feed"), None);
+        assert_eq!(start_feed_tab("feed:  "), None);
+        assert_eq!(start_feed_tab("settings:ai"), None);
+
+        let tabs = [feed_tab("a", "Tech"), feed_tab("b", "Music"), feed_tab("c", "1984")];
+        let found = |spec: &str| find_feed_tab(&tabs, spec).map(|tab| tab.tab_id.as_str());
+        assert_eq!(found("music"), Some("b"));
+        assert_eq!(found("1"), Some("a"));
+        assert_eq!(found("2"), Some("b"));
+        // A name wins over a place.
+        assert_eq!(found("1984"), Some("c"));
+        assert_eq!(found("0"), None);
+        assert_eq!(found("4"), None);
+        assert_eq!(found("News"), None);
+    }
+
+    #[test]
+    fn the_remembered_tab_falls_back_to_all_once_it_is_gone() {
+        let tabs = [feed_tab("a", "Tech"), feed_tab("b", "Music")];
+        assert_eq!(remembered_feed_tab(Some("b"), &tabs).as_deref(), Some("b"));
+        assert_eq!(remembered_feed_tab(Some("deleted"), &tabs), None);
+        assert_eq!(remembered_feed_tab(Some(""), &tabs), None);
+        assert_eq!(remembered_feed_tab(None, &tabs), None);
+        assert_eq!(remembered_feed_tab(Some("a"), &[]), None);
+
+        // Through the database: the setting outlives a tab deleted since.
+        let conn = Connection::open_in_memory().expect("open");
+        db::init(&conn).expect("init");
+        let tab = db::create_feed_tab(&conn, "Tech").expect("tab");
+        db::set_setting(&conn, FEED_TAB_KEY, &tab.tab_id).expect("remembered");
+        let stored = db::get_setting(&conn, FEED_TAB_KEY);
+        assert_eq!(remembered_feed_tab(stored.as_deref(), &db::list_feed_tabs(&conn)), Some(tab.tab_id.clone()));
+        db::delete_feed_tab(&conn, &tab.tab_id).expect("deleted");
+        assert_eq!(remembered_feed_tab(stored.as_deref(), &db::list_feed_tabs(&conn)), None);
+        // And it stays on this device.
+        assert!(!db::SYNCED_SETTINGS.contains(&FEED_TAB_KEY));
+    }
+
+    #[test]
+    fn the_tab_picker_lists_subscriptions_then_tab_only_channels_and_filters_by_name() {
+        let sub = |id: &str, name: &str| Subscription { channel_id: id.into(), channel_name: name.into(), ..Default::default() };
+        let member = |id: &str, name: &str| db::FeedTabChannel {
+            tab_id: "t".into(),
+            channel_id: id.into(),
+            channel_name: name.into(),
+            ..Default::default()
+        };
+        let subs = [sub("UC1", "Alpha Cars"), sub("UC2", "Beta Music")];
+        let members = [member("UC2", "Beta Music"), member("UC9", "Zeta Detail"), member("UC8", "")];
+        let rows = picker_rows(&subs, &members);
+        let summary: Vec<(&str, bool, bool)> =
+            rows.iter().map(|row| (row.name.as_str(), row.subscribed, row.inside)).collect();
+        assert_eq!(
+            summary,
+            [
+                ("Alpha Cars", true, false),
+                ("Beta Music", true, true),
+                // A channel without a name is listed by its id.
+                ("UC8", false, true),
+                ("Zeta Detail", false, true),
+            ]
+        );
+        assert_eq!(filter_picker(&rows, ""), [0, 1, 2, 3]);
+        assert_eq!(filter_picker(&rows, " CAR"), [0]);
+        assert_eq!(filter_picker(&rows, "detail"), [3]);
+        assert!(filter_picker(&rows, "nothing").is_empty());
     }
 
     #[test]
