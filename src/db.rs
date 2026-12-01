@@ -1363,6 +1363,193 @@ pub fn list_playlist_items(conn: &Connection, playlist_id: &str) -> Vec<Playlist
     }
 }
 
+// ------------------------------------------------------------- account import
+//
+// What the YouTube account holds is brought into the library by adding only.
+// A row the library has already is left as it is, a row the user removed here
+// (its tombstone) stays removed, and nothing is ever deleted. Unlike a Takeout
+// import, which the user starts with a file in hand, this one runs by itself,
+// so it must not undo what the user did in RustTube.
+
+/// A video as the account import hands it to the library.
+#[derive(Clone, Debug, Default)]
+pub struct ImportedVideo {
+    pub video_id: String,
+    pub title: String,
+    pub channel_id: String,
+    pub channel_name: String,
+    pub duration: i64,
+}
+
+/// The local id of a playlist imported from YouTube: the same for the same
+/// YouTube playlist every time, so a later import, here or on a device that
+/// got the playlist by sync, finds it again instead of making a second one.
+pub fn imported_playlist_id(youtube_id: &str) -> String {
+    format!("yt-{youtube_id}")
+}
+
+/// Follows the channels of the account, given as (id, name, avatar), that
+/// the library has no row for. A channel followed already only gets a name
+/// or an avatar where its row has none. Returns how many were added.
+pub fn import_account_subscriptions(
+    conn: &mut Connection,
+    channels: &[(String, String, String)],
+) -> Result<usize, String> {
+    let now = now_ms();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let mut added = 0;
+    {
+        let mut insert = tx
+            .prepare(
+                "INSERT INTO subscriptions(channel_id, channel_name, channel_avatar, subscribed_at, updated_at, deleted)
+                 VALUES(?1, ?2, ?3, ?4, ?4, 0)
+                 ON CONFLICT(channel_id) DO NOTHING",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut fill = tx
+            .prepare(
+                "UPDATE subscriptions SET
+                    channel_name   = CASE WHEN channel_name = '' THEN ?2 ELSE channel_name END,
+                    channel_avatar = CASE WHEN channel_avatar = '' THEN ?3 ELSE channel_avatar END,
+                    updated_at     = MAX(?4, updated_at + 1)
+                 WHERE channel_id = ?1 AND deleted = 0
+                   AND ((channel_name = '' AND ?2 <> '') OR (channel_avatar = '' AND ?3 <> ''))",
+            )
+            .map_err(|e| e.to_string())?;
+        for (channel_id, name, avatar) in channels {
+            let inserted = insert.execute(params![channel_id, name, avatar, now]).map_err(|e| e.to_string())?;
+            if inserted == 0 {
+                fill.execute(params![channel_id, name, avatar, now]).map_err(|e| e.to_string())?;
+            }
+            added += inserted;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(added)
+}
+
+/// Adds the videos of Watch later to the Saved list, in their order: the
+/// first one shows on top. Returns how many were added.
+pub fn import_saved(conn: &mut Connection, videos: &[ImportedVideo]) -> Result<usize, String> {
+    let now = now_ms();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let mut added = 0;
+    {
+        let mut insert = tx
+            .prepare(
+                "INSERT INTO saved(video_id, title, channel_id, channel_name, duration, saved_at, updated_at, deleted)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)
+                 ON CONFLICT(video_id) DO NOTHING",
+            )
+            .map_err(|e| e.to_string())?;
+        for (index, video) in videos.iter().enumerate() {
+            added += insert
+                .execute(params![
+                    video.video_id,
+                    video.title,
+                    video.channel_id,
+                    video.channel_name,
+                    video.duration,
+                    now - index as i64,
+                    now
+                ])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(added)
+}
+
+/// Adds a playlist of the account under `local_id` with the videos it does
+/// not hold yet, in their order after the ones it has. `None` when the user
+/// deleted that playlist here: it stays deleted and gets nothing. A video
+/// removed from it here stays removed. Otherwise, how many videos were added.
+pub fn import_playlist(
+    conn: &mut Connection,
+    local_id: &str,
+    name: &str,
+    videos: &[ImportedVideo],
+) -> Result<Option<usize>, String> {
+    let now = now_ms();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let deleted: Option<bool> = tx
+        .query_row("SELECT deleted FROM playlists WHERE playlist_id = ?1", params![local_id], |row| {
+            row.get::<_, i64>(0).map(|deleted| deleted != 0)
+        })
+        .optional()
+        .map_err(|e| e.to_string())?;
+    match deleted {
+        Some(true) => return Ok(None),
+        Some(false) => {}
+        None => {
+            tx.execute(
+                "INSERT INTO playlists(playlist_id, name, created_at, updated_at, deleted) VALUES(?1, ?2, ?3, ?3, 0)",
+                params![local_id, name.trim(), now],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    let mut added = 0;
+    {
+        let mut insert = tx
+            .prepare(
+                "INSERT INTO playlist_items(playlist_id, video_id, title, channel_id, channel_name, duration, added_at, updated_at, deleted)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)
+                 ON CONFLICT(playlist_id, video_id) DO NOTHING",
+            )
+            .map_err(|e| e.to_string())?;
+        for (index, video) in videos.iter().enumerate() {
+            added += insert
+                .execute(params![
+                    local_id,
+                    video.video_id,
+                    video.title,
+                    video.channel_id,
+                    video.channel_name,
+                    video.duration,
+                    now + index as i64,
+                    now
+                ])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(Some(added))
+}
+
+/// Adds the videos of the account's history that the local history has no
+/// row for, each watched at the time given (unix milliseconds) and with no
+/// position to resume from. Returns how many were added.
+pub fn import_history(conn: &mut Connection, entries: &[(ImportedVideo, i64)]) -> Result<usize, String> {
+    let now = now_ms();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let mut added = 0;
+    {
+        let mut insert = tx
+            .prepare(
+                "INSERT INTO history(video_id, title, channel_id, channel_name, duration, watched_at, position, updated_at, deleted)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, 0)
+                 ON CONFLICT(video_id) DO NOTHING",
+            )
+            .map_err(|e| e.to_string())?;
+        for (video, watched_at) in entries {
+            added += insert
+                .execute(params![
+                    video.video_id,
+                    video.title,
+                    video.channel_id,
+                    video.channel_name,
+                    video.duration,
+                    watched_at,
+                    now
+                ])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(added)
+}
+
 // ------------------------------------------------------------- recent searches
 
 pub fn record_search(conn: &Connection, query: &str) -> rusqlite::Result<()> {
@@ -2924,5 +3111,159 @@ mod tests {
             assert!(!written.contains(value), "{value}");
         }
         assert_eq!(library["version"], 2);
+    }
+
+    fn imported(n: usize) -> ImportedVideo {
+        ImportedVideo {
+            video_id: format!("vid{n:08}"),
+            title: format!("Video {n}"),
+            channel_id: "UCaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            channel_name: "A channel".to_string(),
+            duration: 60,
+        }
+    }
+
+    fn account_channel(id: &str, name: &str, avatar: &str) -> (String, String, String) {
+        (id.to_string(), name.to_string(), avatar.to_string())
+    }
+
+    #[test]
+    fn an_account_import_adds_channels_fills_blanks_and_never_follows_a_removed_one_again() {
+        let mut conn = memory_db();
+        set_subscription(&conn, "UCkept", "Named here", "https://yt3.ggpht.com/here", true).unwrap();
+        set_subscription(&conn, "UCblank", "", "", true).unwrap();
+        set_subscription(&conn, "UCremoved", "Removed", "", true).unwrap();
+        set_subscription(&conn, "UCremoved", "Removed", "", false).unwrap();
+        let before = subscription_rows(&conn);
+
+        let account = [
+            account_channel("UCkept", "Named there", "https://yt3.ggpht.com/there"),
+            account_channel("UCblank", "A channel", "https://yt3.ggpht.com/a"),
+            account_channel("UCremoved", "Removed", "https://yt3.ggpht.com/r"),
+            account_channel("UCnew", "New", "https://yt3.ggpht.com/n"),
+        ];
+        assert_eq!(import_account_subscriptions(&mut conn, &account).unwrap(), 1);
+
+        let rows = subscription_rows(&conn);
+        let row = |id: &str| rows.iter().find(|row| row.0 == id).cloned().unwrap();
+        let was = |id: &str| before.iter().find(|row| row.0 == id).cloned().unwrap();
+        assert_eq!(row("UCkept"), was("UCkept"), "a row with a name and an avatar is left exactly as it was");
+        assert_eq!((row("UCblank").1.as_str(), row("UCblank").2.as_str()), ("A channel", "https://yt3.ggpht.com/a"));
+        assert_eq!(row("UCremoved"), was("UCremoved"), "an unsubscribe stays");
+        assert_eq!((row("UCnew").1.as_str(), row("UCnew").5), ("New", 0));
+
+        // The same account a second time changes nothing at all.
+        let after_first = subscription_rows(&conn);
+        assert_eq!(import_account_subscriptions(&mut conn, &account).unwrap(), 0);
+        assert_eq!(subscription_rows(&conn), after_first);
+    }
+
+    #[test]
+    fn watch_later_goes_into_saved_in_order_without_touching_or_restoring_anything() {
+        let mut conn = memory_db();
+        set_saved(&conn, "vid00000001", "Saved here", "", "", 0, true).unwrap();
+        set_saved(&conn, "vid00000002", "Removed here", "", "", 0, true).unwrap();
+        set_saved(&conn, "vid00000002", "Removed here", "", "", 0, false).unwrap();
+        // Saved a minute before the import.
+        conn.execute("UPDATE saved SET saved_at = saved_at - 60000", []).unwrap();
+
+        let videos: Vec<ImportedVideo> = (1..=4).map(imported).collect();
+        assert_eq!(import_saved(&mut conn, &videos).unwrap(), 2);
+        let saved = list_saved(&conn, 10);
+        let ids: Vec<&str> = saved.iter().map(|entry| entry.video_id.as_str()).collect();
+        // Watch later's order on top, the video saved here before below them.
+        assert_eq!(ids, ["vid00000003", "vid00000004", "vid00000001"]);
+        assert_eq!(saved[2].title, "Saved here");
+        assert!(!is_saved(&conn, "vid00000002"));
+
+        assert_eq!(import_saved(&mut conn, &videos).unwrap(), 0);
+        assert_eq!(list_saved(&conn, 10).len(), 3);
+    }
+
+    #[test]
+    fn an_imported_playlist_keeps_its_id_and_is_added_to_never_duplicated() {
+        let mut conn = memory_db();
+        let id = imported_playlist_id("PLaaaaaaaaaaaaaaaa");
+        assert_eq!(id, "yt-PLaaaaaaaaaaaaaaaa");
+        let first: Vec<ImportedVideo> = (1..=3).map(imported).collect();
+        assert_eq!(import_playlist(&mut conn, &id, "A playlist", &first).unwrap(), Some(3));
+
+        // The user removes one video here; the list on YouTube gains one.
+        remove_from_playlist(&conn, &id, "vid00000002").unwrap();
+        let second: Vec<ImportedVideo> = (1..=4).map(imported).collect();
+        assert_eq!(import_playlist(&mut conn, &id, "A playlist", &second).unwrap(), Some(1));
+
+        let playlists = list_playlists(&conn);
+        assert_eq!(playlists.len(), 1);
+        assert_eq!((playlists[0].playlist_id.as_str(), playlists[0].name.as_str()), (id.as_str(), "A playlist"));
+        let items: Vec<String> = list_playlist_items(&conn, &id).into_iter().map(|item| item.video_id).collect();
+        assert_eq!(items, ["vid00000001", "vid00000003", "vid00000004"]);
+
+        // A third time: nothing new, nothing doubled.
+        assert_eq!(import_playlist(&mut conn, &id, "A playlist", &second).unwrap(), Some(0));
+        assert_eq!(list_playlists(&conn).len(), 1);
+        assert_eq!(list_playlist_items(&conn, &id).len(), 3);
+
+        // Synced to another device, the playlist is found there by its id.
+        let mut other = memory_db();
+        merge_payload(&mut other, &export_payload(&conn, "dev-a")).unwrap();
+        assert_eq!(import_playlist(&mut other, &id, "A playlist", &second).unwrap(), Some(0));
+        assert_eq!(list_playlists(&other).len(), 1);
+    }
+
+    #[test]
+    fn a_playlist_deleted_here_stays_deleted_through_an_import() {
+        let mut conn = memory_db();
+        let id = imported_playlist_id("LL");
+        let videos: Vec<ImportedVideo> = (1..=2).map(imported).collect();
+        import_playlist(&mut conn, &id, "Liked videos", &videos).unwrap();
+        delete_playlist(&conn, &id).unwrap();
+
+        assert_eq!(import_playlist(&mut conn, &id, "Liked videos", &videos).unwrap(), None);
+        assert!(list_playlists(&conn).is_empty());
+        assert!(list_playlist_items(&conn, &id).is_empty());
+    }
+
+    #[test]
+    fn imported_history_adds_new_videos_and_leaves_existing_rows_exactly_as_they_are() {
+        let mut conn = memory_db();
+        let update = |video_id, position| WatchUpdate {
+            video_id,
+            title: "Watched here",
+            channel_id: "",
+            channel_name: "",
+            duration: 600,
+            position,
+            seconds: 0,
+            new_view: false,
+        };
+        record_watch(&conn, &update("vid00000001", 120)).unwrap();
+        record_watch(&conn, &update("vid00000002", 30)).unwrap();
+        delete_history_item(&conn, "vid00000002").unwrap();
+        let history_rows = |conn: &Connection| -> Vec<(String, String, i64, i64, i64, i64)> {
+            let mut stmt = conn
+                .prepare("SELECT video_id, title, watched_at, position, updated_at, deleted FROM history ORDER BY video_id")
+                .unwrap();
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)))
+                .unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        let before = history_rows(&conn);
+
+        let watched_at = 1_795_996_800_000; // 2026-11-29 00:00 UTC
+        let entries: Vec<(ImportedVideo, i64)> = (1..=3).map(|n| (imported(n), watched_at - n as i64)).collect();
+        assert_eq!(import_history(&mut conn, &entries).unwrap(), 1);
+
+        let after = history_rows(&conn);
+        assert_eq!(after[0], before[0], "a video in the local history is untouched");
+        assert_eq!(after[1], before[1], "a video removed from the history stays removed");
+        let (id, title, at, position, _, deleted) = after[2].clone();
+        assert_eq!((id.as_str(), title.as_str(), at, position, deleted), ("vid00000003", "Video 3", watched_at - 3, 0, 0));
+        // No watch time is made up for it.
+        assert_eq!(stats_overview(&conn).total_seconds, 0);
+
+        assert_eq!(import_history(&mut conn, &entries).unwrap(), 0);
+        assert_eq!(history_rows(&conn), after);
     }
 }
