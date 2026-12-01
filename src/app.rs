@@ -465,6 +465,24 @@ fn first_comments_due(show: bool, list: Option<&CommentList>) -> bool {
     })
 }
 
+/// How wide the bookmark's menu is, and how tall its list of playlists may
+/// grow before it scrolls.
+const BOOKMARK_MENU_WIDTH: f32 = 360.0;
+const BOOKMARK_PLAYLISTS_HEIGHT: f32 = 280.0;
+
+/// Puts a video in a local playlist.
+fn add_card_to_playlist(conn: &Connection, playlist_id: &str, card: &VideoCard) -> rusqlite::Result<()> {
+    db::add_to_playlist(
+        conn,
+        playlist_id,
+        &card.id,
+        &card.title,
+        &card.channel_id,
+        &card.channel_name,
+        card.duration,
+    )
+}
+
 /// Saves or unsaves a video in the local library and keeps the in-memory set
 /// of saved ids in step, so cards learn their state without a query each.
 /// Nothing leaves the machine. Returns whether the video is now saved.
@@ -8128,8 +8146,9 @@ impl App {
                                 color: Color32::from_black_alpha(120),
                             }),
                     );
+                // `RUSTTUBE_SHOT_MENU=bookmark` opens the bookmark's menu instead.
                 if self.shot_path.is_some()
-                    && std::env::var_os("RUSTTUBE_SHOT_MENU").is_some()
+                    && std::env::var("RUSTTUBE_SHOT_MENU").is_ok_and(|menu| menu != "bookmark")
                 {
                     popup = popup.open(true);
                 }
@@ -8315,10 +8334,15 @@ impl App {
         let response = t::player_icon_button(ui, icon, 34.0)
             .on_hover_text(if saved { "Saved · playlist actions" } else { "Save or add to playlist" });
         let mut picker = self.playlist_picker;
-        self.bookmark_menu_open = egui::Popup::menu(&response)
+        let mut popup = egui::Popup::menu(&response)
             .align(if in_player { egui::RectAlign::TOP_END } else { egui::RectAlign::BOTTOM_START })
             .gap(if in_player { 34.0 } else { 6.0 })
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        // Debug aid for captures, which cannot click the bookmark.
+        if self.shot_path.is_some() && std::env::var("RUSTTUBE_SHOT_MENU").is_ok_and(|menu| menu == "bookmark") {
+            popup = popup.open(true);
+        }
+        self.bookmark_menu_open = popup
             .show(|ui| {
                 picker = self.bookmark_menu(ui, card, picker);
             }).is_some();
@@ -8360,28 +8384,39 @@ impl App {
     }
 
     /// The bookmark's menu, on the watch page and on every card: Save or
-    /// Remove, download, and the local playlists. `picker` is whether the
-    /// playlist list is open; the new state is returned.
-    fn bookmark_menu(&mut self, ui: &mut Ui, card: &VideoCard, picker: bool) -> bool {
-        let saved = self.saved_ids.contains(&card.id);
-        if t::quiet_button(ui, if saved { "Remove from Saved" } else { "Save" }).clicked()
-            && self.set_saved(card, !saved)
-        {
-            ui.close();
-        }
-        let upcoming = self.detail_upcoming && self.detail_id == card.id;
-        self.download_entry(ui, card, upcoming);
-        let mut picker = picker;
-        if t::quiet_button(ui, if picker { "Hide playlists" } else { "Add to playlist" }).clicked() {
-            picker = !picker;
-        }
-        if picker {
-            ui.set_width(300.0);
-            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+    /// Remove, download, and the local playlists. It is a panel of its own
+    /// width with room around every row, not a strip of small buttons.
+    ///
+    /// The playlists are always listed, so the answer is always true: the
+    /// callers ask whether the list is open to keep the menu's button shown.
+    fn bookmark_menu(&mut self, ui: &mut Ui, card: &VideoCard, _picker: bool) -> bool {
+        egui::Frame::NONE.inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+            ui.set_width(BOOKMARK_MENU_WIDTH);
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+            ui.spacing_mut().button_padding = Vec2::new(14.0, 9.0);
+            card_field_visuals(ui);
+            ui.label(RichText::new("Save video").font(t::semibold(15.0)));
+            ui.add(egui::Label::new(RichText::new(&card.title).size(12.0).color(t::dim())).truncate());
+            ui.add_space(4.0);
+            let saved = self.saved_ids.contains(&card.id);
+            let upcoming = self.detail_upcoming && self.detail_id == card.id;
+            // Rows as wide as the menu, so each is an easy target.
+            ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
+                if t::quiet_button(ui, if saved { "Remove from Saved" } else { "Save for later" }).clicked()
+                    && self.set_saved(card, !saved)
+                {
+                    ui.close();
+                }
+                self.download_entry(ui, card, upcoming);
+            });
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(2.0);
+            egui::ScrollArea::vertical().max_height(BOOKMARK_PLAYLISTS_HEIGHT).show(ui, |ui| {
                 self.playlist_picker_panel(ui, card);
             });
-        }
-        picker
+        });
+        true
     }
 
     /// The save button on a card's picture or at a row's end: a click saves
@@ -10306,89 +10341,74 @@ impl App {
 
     /// Inline picker under the watch page's actions: tick an existing playlist
     /// or create a new one and put the current video in it.
+    /// The playlists of the bookmark's menu: each with Add or Remove for
+    /// this video, and a field that makes a new one with the video in it.
     fn playlist_picker_panel(&mut self, ui: &mut Ui, card: &VideoCard) {
         let playlists = self.with_db(db::list_playlists).unwrap_or_default();
-        let mut changed = false;
-        ui.add_space(4.0);
-        t::panel_frame().show(ui, |ui| {
-            ui.label(RichText::new("Save to playlist").size(12.5).strong());
-            ui.add_space(4.0);
-            if playlists.is_empty() {
-                ui.label(
-                    RichText::new("No playlists yet — create one below.")
-                        .size(11.5)
-                        .color(t::dim_2()),
-                );
-            }
-            for playlist in &playlists {
-                let inside = self
-                    .with_db(|conn| db::is_in_playlist(conn, &playlist.playlist_id, &card.id))
-                    .unwrap_or(false);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&playlist.name).size(12.5).color(t::dim()));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if t::quiet_button(ui, if inside { "Remove" } else { "Add" }).clicked() {
-                            let _ = self.with_db(|conn| {
-                                if inside {
-                                    db::remove_from_playlist(
-                                        conn,
-                                        &playlist.playlist_id,
-                                        &card.id,
-                                    )
-                                } else {
-                                    db::add_to_playlist(
-                                        conn,
-                                        &playlist.playlist_id,
-                                        &card.id,
-                                        &card.title,
-                                        &card.channel_id,
-                                        &card.channel_name,
-                                        card.duration,
-                                    )
-                                }
-                            });
-                            changed = true;
-                        }
+        let mut toggle: Option<(&str, bool)> = None;
+        ui.label(RichText::new("Playlists").font(t::semibold(13.0)));
+        if playlists.is_empty() {
+            ui.label(RichText::new("No playlists yet. Create one below.").size(12.0).color(t::dim_2()));
+        }
+        for playlist in &playlists {
+            let inside = self
+                .with_db(|conn| db::is_in_playlist(conn, &playlist.playlist_id, &card.id))
+                .unwrap_or(false);
+            ui.horizontal(|ui| {
+                // The button first, from the right, so a long name is cut
+                // short of it rather than pushing it out of the menu.
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if t::quiet_button(ui, if inside { "Remove" } else { "Add" }).clicked() {
+                        toggle = Some((&playlist.playlist_id, inside));
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(&playlist.name).size(13.5)).truncate());
                     });
                 });
-            }
-            ui.add_space(6.0);
-            let mut create = false;
-            ui.horizontal(|ui| {
-                ui.add(
+            });
+        }
+        ui.add_space(4.0);
+        let mut create = false;
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                create = t::quiet_button(ui, "Create & add").clicked();
+                let field = ui.add(
                     egui::TextEdit::singleline(&mut self.new_playlist_name)
                         .hint_text("New playlist name")
-                        .desired_width(180.0)
-                        .margin(Vec2::new(8.0, 6.0)),
+                        .desired_width(f32::INFINITY)
+                        .margin(Vec2::new(10.0, 8.0)),
                 );
-                if t::quiet_button(ui, "Create & add").clicked() {
-                    create = true;
+                create |= field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            });
+        });
+
+        let mut changed = false;
+        if let Some((playlist_id, inside)) = toggle {
+            let saved = self.with_db(|conn| {
+                if inside {
+                    db::remove_from_playlist(conn, playlist_id, &card.id)
+                } else {
+                    add_card_to_playlist(conn, playlist_id, card)
                 }
             });
-            if create {
-                let name = self.new_playlist_name.trim().to_string();
-                if !name.is_empty() {
-                    if let Some(id) = self
-                        .with_db(|conn| db::create_playlist(conn, &name).ok())
-                        .flatten()
-                    {
-                        let _ = self.with_db(|conn| {
-                            db::add_to_playlist(
-                                conn,
-                                &id,
-                                &card.id,
-                                &card.title,
-                                &card.channel_id,
-                                &card.channel_name,
-                                card.duration,
-                            )
-                        });
-                        self.new_playlist_name.clear();
-                        changed = true;
-                    }
-                }
+            changed = matches!(saved, Some(Ok(_)));
+            if !changed {
+                self.toast("Couldn’t update the playlist");
             }
-        });
+        }
+        let name = self.new_playlist_name.trim().to_string();
+        if create && !name.is_empty() {
+            let made = self.with_db(|conn| {
+                let id = db::create_playlist(conn, &name)?;
+                add_card_to_playlist(conn, &id, card)
+            });
+            if matches!(made, Some(Ok(_))) {
+                self.new_playlist_name.clear();
+                changed = true;
+            } else {
+                self.toast("Couldn’t create the playlist");
+            }
+        }
         if changed {
             self.playlists = Load::Idle;
             self.playlist_items = Load::Idle;
