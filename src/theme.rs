@@ -301,11 +301,18 @@ pub fn accent_button(ui: &mut Ui, label: &str) -> Response {
 
 /// Outlined button, the secondary action beside an accent one.
 pub fn quiet_button(ui: &mut Ui, label: &str) -> Response {
+    quiet_button_wide(ui, label, 0.0)
+}
+
+/// A quiet button at least `width` wide, so that buttons of different
+/// labels in a column line up.
+pub fn quiet_button_wide(ui: &mut Ui, label: &str, width: f32) -> Response {
     ui.add(
         egui::Button::new(RichText::new(label).font(medium(13.0)).color(text()))
             .fill(Color32::TRANSPARENT)
             .stroke(Stroke::new(1.0_f32, line()))
-            .corner_radius(CornerRadius::same(RADIUS)),
+            .corner_radius(CornerRadius::same(RADIUS))
+            .min_size(Vec2::new(width, 0.0)),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
