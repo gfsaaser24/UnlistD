@@ -524,6 +524,9 @@ struct SettingsDraft {
     mpv_path: String,
     history_enabled: bool,
     ai_enabled: bool,
+    /// Whose API summaries are asked of. The model and the key below are
+    /// that provider's; the endpoint is the custom provider's.
+    ai_provider: crate::summary::Provider,
     ai_endpoint: String,
     ai_model: String,
     ai_key: String,
@@ -2140,25 +2143,47 @@ impl App {
         });
     }
 
-    fn test_ai_connection(&mut self) {
-        let key = {
-            let draft = self.settings.ai_key.trim().to_string();
-            if draft.is_empty() {
-                self.with_db(|conn| db::get_setting(conn, "ai_key"))
-                    .flatten()
-                    .unwrap_or_default()
-            } else {
-                draft
-            }
+    /// What a summary request needs, from the settings as they are shown: the
+    /// chosen provider, its model, and the key typed in or else the one
+    /// stored for that provider. `None` when there is no key.
+    fn ai_config(&self) -> Option<crate::summary::SummaryConfig> {
+        let provider = self.settings.ai_provider;
+        let typed = self.settings.ai_key.trim();
+        let key = if typed.is_empty() {
+            self.with_db(|conn| crate::summary::stored_key(conn, provider)).unwrap_or_default()
+        } else {
+            typed.to_string()
         };
         if key.trim().is_empty() {
-            self.ai_test = Load::Failed("Enter an API key first.".into());
-            return;
+            return None;
         }
-        let config = crate::summary::SummaryConfig {
+        Some(crate::summary::SummaryConfig {
+            provider,
             endpoint: self.settings.ai_endpoint.trim().to_string(),
             model: self.settings.ai_model.trim().to_string(),
             key,
+        })
+    }
+
+    /// Shows another provider's model and whether it has a key. A key typed
+    /// for the provider shown before is dropped rather than carried over.
+    fn select_ai_provider(&mut self, provider: crate::summary::Provider) {
+        let stored = self.with_db(|conn| {
+            (crate::summary::stored_model(conn, provider), !crate::summary::stored_key(conn, provider).is_empty())
+        });
+        let (model, has_key) = stored.unwrap_or_else(|| (provider.default_model().to_string(), false));
+        let settings = &mut self.settings;
+        settings.ai_provider = provider;
+        settings.ai_model = model;
+        settings.has_ai_key = has_key;
+        settings.ai_key.clear();
+        self.ai_test = Load::Idle;
+    }
+
+    fn test_ai_connection(&mut self) {
+        let Some(config) = self.ai_config() else {
+            self.ai_test = Load::Failed("Enter an API key first.".into());
+            return;
         };
         self.ai_test = Load::Loading;
         self.spawn(async move { Msg::AiTest(crate::summary::test(&config).await) });
@@ -3320,6 +3345,10 @@ impl App {
     fn load_settings_draft(&mut self) {
         let Some(mut draft) = self.with_db(|conn| {
             let sync = SyncSettings::load(conn).info(conn);
+            if let Err(err) = crate::summary::migrate_settings(conn) {
+                eprintln!("[ai] could not sort the settings of an older build: {err}");
+            }
+            let ai_provider = crate::summary::stored_provider(conn);
             SettingsDraft {
                 playback: db::get_setting(conn, "playback")
                     .unwrap_or_else(|| "embedded".into()),
@@ -3360,14 +3389,11 @@ impl App {
                 ai_enabled: db::get_setting(conn, "ai_enabled")
                     .map(|v| v == "1")
                     .unwrap_or(false),
-                ai_endpoint: db::get_setting(conn, "ai_endpoint")
-                    .unwrap_or_else(|| "https://api.openai.com/v1".to_string()),
-                ai_model: db::get_setting(conn, "ai_model")
-                    .unwrap_or_else(|| "gpt-4o-mini".to_string()),
+                ai_provider,
+                ai_endpoint: db::get_setting(conn, "ai_endpoint").unwrap_or_default(),
+                ai_model: crate::summary::stored_model(conn, ai_provider),
                 ai_key: String::new(),
-                has_ai_key: db::get_setting(conn, "ai_key")
-                    .map(|v| !v.is_empty())
-                    .unwrap_or(false),
+                has_ai_key: !crate::summary::stored_key(conn, ai_provider).is_empty(),
                 autoplay_next: db::get_setting(conn, "autoplay_next")
                     .map(|v| v != "0")
                     .unwrap_or(true),
@@ -3472,10 +3498,12 @@ impl App {
                 "ai_enabled",
                 if draft.ai_enabled { "1" } else { "0" },
             );
+            let provider = draft.ai_provider;
+            let _ = db::set_setting(conn, crate::summary::PROVIDER_SETTING, provider.id());
             let _ = db::set_setting(conn, "ai_endpoint", draft.ai_endpoint.trim());
-            let _ = db::set_setting(conn, "ai_model", draft.ai_model.trim());
+            let _ = db::set_setting(conn, provider.model_setting(), draft.ai_model.trim());
             if !draft.ai_key.trim().is_empty() {
-                let _ = db::set_setting(conn, "ai_key", draft.ai_key.trim());
+                let _ = db::set_setting(conn, provider.key_setting(), draft.ai_key.trim());
             }
             let _ = db::set_setting(
                 conn,
@@ -9282,21 +9310,11 @@ impl App {
             self.open_settings(SettingsLink::AiSummaries);
             return;
         }
-        let key = {
-            let draft = self.settings.ai_key.trim().to_string();
-            if draft.is_empty() {
-                self.with_db(|conn| db::get_setting(conn, "ai_key"))
-                    .flatten()
-                    .unwrap_or_default()
-            } else {
-                draft
-            }
-        };
-        if key.trim().is_empty() {
+        let Some(config) = self.ai_config() else {
             self.toast("Add an API key in Settings → AI summaries.");
             self.open_settings(SettingsLink::AiSummaries);
             return;
-        }
+        };
         if !force {
             if let Some(cached) = self
                 .with_db(|conn| db::load_summary(conn, &card.id))
@@ -9308,11 +9326,6 @@ impl App {
                 return;
             }
         }
-        let config = crate::summary::SummaryConfig {
-            endpoint: self.settings.ai_endpoint.trim().to_string(),
-            model: self.settings.ai_model.trim().to_string(),
-            key,
-        };
         self.summary_for = card.id.clone();
         self.summary = Load::Loading;
         self.summary_open = true;
@@ -11496,7 +11509,7 @@ impl App {
             ui.label(RichText::new("AI summaries").size(14.5).strong());
             ui.label(
                 RichText::new(
-                    "Off by default. When you press Summarize, RustTube sends the video's caption text, title and channel name to the endpoint below. Nothing is sent automatically, and summaries are cached locally.",
+                    "Off by default. When you press Summarize, RustTube sends the video's caption text, title and channel name to the provider below. Nothing is sent automatically, and summaries are cached locally.",
                 )
                 .size(11.8)
                 .color(t::dim_2()),
@@ -11504,20 +11517,44 @@ impl App {
             ui.add_space(10.0);
             ui.checkbox(&mut self.settings.ai_enabled, "Enable AI summaries");
             ui.add_space(8.0);
+            let provider = self.settings.ai_provider;
+            ui.label(RichText::new("Provider").size(12.0).color(t::dim()));
+            let mut chosen = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                for option in crate::summary::Provider::ALL {
+                    if t::choice_chip(ui, option == provider, option.label()).clicked() && option != provider {
+                        chosen = Some(option);
+                    }
+                }
+            });
+            if let Some(option) = chosen {
+                self.select_ai_provider(option);
+            }
+            let provider = self.settings.ai_provider;
+            ui.add_space(8.0);
             ui.label(RichText::new("Endpoint").size(12.0).color(t::dim()));
-            let width = ui.available_width();
-            ui.add(
-                egui::TextEdit::singleline(&mut self.settings.ai_endpoint)
-                    .hint_text("https://api.openai.com/v1")
-                    .desired_width(width),
-            );
+            match provider.endpoint() {
+                // A named provider's address is fixed, so it is shown, not typed.
+                Some(endpoint) => {
+                    ui.label(RichText::new(endpoint).size(12.5).color(t::dim_2()));
+                }
+                None => {
+                    let width = ui.available_width();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings.ai_endpoint)
+                            .hint_text("http://localhost:11434/v1")
+                            .desired_width(width),
+                    );
+                }
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(RichText::new("Model").size(12.0).color(t::dim()));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.settings.ai_model)
-                            .hint_text("gpt-4o-mini")
+                            .hint_text(provider.default_model())
                             .desired_width(220.0),
                     );
                 });
@@ -11529,19 +11566,20 @@ impl App {
                             .hint_text(if self.settings.has_ai_key {
                                 "Stored — leave blank to keep"
                             } else {
-                                "sk-…"
+                                provider.key_hint()
                             })
                             .desired_width(280.0),
                     );
                 });
             });
-            ui.label(
-                RichText::new(
-                    "Stored locally in RustTube's database, never in the synced file. Any OpenAI-compatible API works, including a local server.",
-                )
-                .size(11.0)
-                .color(t::dim_2()),
-            );
+            let about_key = match provider.keys_page() {
+                Some(page) => format!(
+                    "Each provider keeps its own key, so switching never sends one provider another's. Get a {} key at {page}. Keys are stored locally in RustTube's database, never in the synced file.",
+                    provider.label()
+                ),
+                None => "Any OpenAI-compatible API works, including a local server. The key is stored locally in RustTube's database, never in the synced file, and is sent only to the endpoint above.".to_string(),
+            };
+            ui.label(RichText::new(about_key).size(11.0).color(t::dim_2()));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if t::quiet_button(ui, "Test connection").clicked() {
