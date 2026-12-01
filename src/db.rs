@@ -31,6 +31,11 @@ pub const SYNCED_SETTINGS: &[&str] = &[
     "anim_speed",
     "history_enabled",
     "autoplay_next",
+    // The Views tab: which parts of the pages are shown.
+    "view_watch_up_next",
+    "view_watch_description",
+    "view_watch_comments",
+    "view_search_titles",
 ];
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -3064,7 +3069,7 @@ mod tests {
         assert!(missing.starts_with("The file could not be opened"), "{missing}");
     }
 
-    /// The library file is the sync snapshot, so the same twelve preferences
+    /// The library file is the sync snapshot, so the same synced preferences
     /// travel in it and nothing else from the settings table does. A key
     /// added to the list would start leaving the device in both.
     #[test]
@@ -3083,6 +3088,10 @@ mod tests {
             "anim_speed",
             "history_enabled",
             "autoplay_next",
+            "view_watch_up_next",
+            "view_watch_description",
+            "view_watch_comments",
+            "view_search_titles",
         ];
         assert_eq!(SYNCED_SETTINGS, synced);
 

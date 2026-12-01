@@ -270,19 +270,22 @@ impl DetailCache {
 enum SettingsTab {
     Playback,
     Interface,
+    Views,
     Account,
     Library,
     Ai,
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 5] = [Self::Playback, Self::Interface, Self::Account, Self::Library, Self::Ai];
+    const ALL: [SettingsTab; 6] =
+        [Self::Playback, Self::Interface, Self::Views, Self::Account, Self::Library, Self::Ai];
 
     /// The name `RUSTTUBE_START=settings:<id>` uses.
     fn id(self) -> &'static str {
         match self {
             Self::Playback => "playback",
             Self::Interface => "interface",
+            Self::Views => "views",
             Self::Account => "account",
             Self::Library => "library",
             Self::Ai => "ai",
@@ -297,6 +300,7 @@ impl SettingsTab {
         match self {
             Self::Playback => "Playback",
             Self::Interface => "Interface",
+            Self::Views => "Views",
             Self::Account => "Account",
             Self::Library => "Library",
             Self::Ai => "AI summaries",
@@ -304,10 +308,140 @@ impl SettingsTab {
     }
 
     /// Whether the tab holds settings that wait for "Save settings". The
-    /// Account tab acts at once, so it has no Save action.
+    /// Account and Views tabs act at once, so they have no Save action.
     fn shows_save(self) -> bool {
-        self != Self::Account
+        !matches!(self, Self::Account | Self::Views)
     }
+}
+
+/// A switch of the Views tab: a part of a page that can be left out. Each
+/// acts at once and syncs like the other interface preferences.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewSwitch {
+    /// The watch page's column of related videos.
+    UpNext,
+    /// The watch page's description box.
+    Description,
+    /// The watch page's comments, and the request for them.
+    Comments,
+    /// The titles under the search results' thumbnails.
+    SearchTitles,
+}
+
+impl ViewSwitch {
+    const ALL: [ViewSwitch; 4] = [Self::UpNext, Self::Description, Self::Comments, Self::SearchTitles];
+
+    /// The settings key. "0" stores off; anything else, or nothing, is the
+    /// default.
+    fn key(self) -> &'static str {
+        match self {
+            Self::UpNext => "view_watch_up_next",
+            Self::Description => "view_watch_description",
+            Self::Comments => "view_watch_comments",
+            Self::SearchTitles => "view_search_titles",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::UpNext => "Up next",
+            Self::Description => "Description",
+            Self::Comments => "Comments",
+            Self::SearchTitles => "Video titles",
+        }
+    }
+
+    /// Every part is shown until it is turned off.
+    fn default_on(self) -> bool {
+        true
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// One card of the Views tab: a page and the parts of it that can be left
+/// out. A new page is a new entry here, not a new layout.
+struct ViewCard {
+    title: &'static str,
+    help: &'static str,
+    switches: &'static [ViewSwitch],
+}
+
+const VIEW_CARDS: &[ViewCard] = &[
+    ViewCard {
+        title: "Watch page",
+        help: "Turn a part off and the page closes up around what is left. Autoplay, the queue and Next keep working without Up next; comments that are off are never fetched.",
+        switches: &[ViewSwitch::UpNext, ViewSwitch::Description, ViewSwitch::Comments],
+    },
+    ViewCard {
+        title: "Search results",
+        help: "Without titles a result shows its picture, length and channel; hover the picture to read its title.",
+        switches: &[ViewSwitch::SearchTitles],
+    },
+];
+
+/// Which parts of the pages are shown, as the Views tab set them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ViewPrefs {
+    on: [bool; ViewSwitch::ALL.len()],
+}
+
+impl Default for ViewPrefs {
+    fn default() -> Self {
+        let mut on = [true; ViewSwitch::ALL.len()];
+        for switch in ViewSwitch::ALL {
+            on[switch.index()] = switch.default_on();
+        }
+        Self { on }
+    }
+}
+
+impl ViewPrefs {
+    fn read(conn: &Connection) -> Self {
+        let mut prefs = Self::default();
+        for switch in ViewSwitch::ALL {
+            if let Some(value) = db::get_setting(conn, switch.key()) {
+                prefs.set(switch, value.trim() != "0");
+            }
+        }
+        prefs
+    }
+
+    fn shows(&self, switch: ViewSwitch) -> bool {
+        self.on[switch.index()]
+    }
+
+    fn set(&mut self, switch: ViewSwitch, on: bool) {
+        self.on[switch.index()] = on;
+    }
+
+    /// Whether a grid card carries its title. Only the search results can
+    /// lose theirs; every other grid keeps them.
+    fn grid_titles(&self, grid: Grid) -> bool {
+        match grid {
+            Grid::Search => self.shows(ViewSwitch::SearchTitles),
+            Grid::Other => true,
+        }
+    }
+}
+
+/// Which page a video grid is on, for what the Views tab changes in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Grid {
+    Search,
+    Other,
+}
+
+/// Whether the first page of a video's comments should be asked for now:
+/// the comments are shown, the list has a first page, and nothing has been
+/// asked for or has failed yet. With comments off no request is made, and
+/// turning them on asks then.
+fn first_comments_due(show: bool, list: Option<&CommentList>) -> bool {
+    show && list.is_some_and(|list| {
+        list.items.is_empty() && !list.loading && list.failed.is_none() && list.next.is_some()
+    })
 }
 
 /// What sent the user to Settings, for the tab the page opens on. The sidebar
@@ -1120,6 +1254,8 @@ pub struct App {
     preview_enabled: bool,
     playback_menu_open: bool,
     bookmark_menu_open: bool,
+    /// Which parts of the pages the Views tab leaves in.
+    views: ViewPrefs,
     scrubbing: bool,
     sidebar_visible: bool,
     /// Optional hover-to-reveal behaviour for the sidebar.
@@ -1330,6 +1466,7 @@ impl App {
         let autoplay_next = db::get_setting(&conn, "autoplay_next")
             .map(|value| value != "0")
             .unwrap_or(true);
+        let views = ViewPrefs::read(&conn);
         let queue: Vec<VideoCard> = db::get_setting(&conn, "queue_json")
             .and_then(|json| serde_json::from_str::<Vec<VideoCard>>(&json).ok())
             .unwrap_or_default();
@@ -1437,6 +1574,7 @@ impl App {
             preview_enabled,
             playback_menu_open: false,
             bookmark_menu_open: false,
+            views,
             scrubbing: false,
             sidebar_visible,
             sidebar_hover,
@@ -2338,7 +2476,11 @@ impl App {
             CommentSection::Off | CommentSection::Changed => None,
         };
         self.replies.clear();
-        self.load_comments(None);
+        // With comments off the list keeps its first token and nothing is
+        // asked for; the watch page asks once they are turned on.
+        if first_comments_due(self.views.shows(ViewSwitch::Comments), self.comments.as_ref()) {
+            self.load_comments(None);
+        }
     }
 
     /// Asks for the next page of the comments, or of the replies to the
@@ -5725,7 +5867,7 @@ impl App {
         }
 
         t::section(ui, "Videos");
-        self.video_grid(ui, results.videos.clone());
+        self.video_grid(ui, results.videos.clone(), Grid::Search);
 
         if self.search_more_loading {
             ui.add_space(12.0);
@@ -5819,7 +5961,7 @@ impl App {
             }
             return;
         }
-        self.video_grid(ui, cards);
+        self.video_grid(ui, cards, Grid::Other);
     }
 
     fn view_channel(&mut self, ui: &mut Ui, id: String) {
@@ -5901,7 +6043,7 @@ impl App {
             self.channel_videos.clone()
         };
         let has_videos = !videos.is_empty();
-        self.video_grid(ui, videos);
+        self.video_grid(ui, videos, Grid::Other);
 
         if has_videos {
             if self.channel_more_loading {
@@ -6937,10 +7079,22 @@ impl App {
             )
         });
 
+        let show_up_next = self.views.shows(ViewSwitch::UpNext);
+        let show_description = self.views.shows(ViewSwitch::Description);
+        let show_comments = self.views.shows(ViewSwitch::Comments);
+        // Comments turned on while this video is open load now.
+        if self.comments_for == id && first_comments_due(show_comments, self.comments.as_ref()) {
+            self.load_comments(None);
+        }
+
         let available = ui.available_width();
         let wide = self.wide_player && !self.player.is_external();
+        // Without Up next there is no rail, so the player takes the width the
+        // wide layout gives it. The related list is still fetched with the
+        // page: the Next button reads it.
+        let rail = !wide && show_up_next;
         // Keep the related rail usable without ever producing clamp(min > max).
-        let left_width = player_width(available, wide);
+        let left_width = player_width(available, !rail);
 
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
@@ -7178,20 +7332,30 @@ impl App {
                     if !card.published.is_empty() {
                         meta.push(card.published.clone());
                     }
-                    self.watch_description(ui, &id, &meta.join(" · "));
-                    if !self.chapters.is_empty() {
+                    let meta = meta.join(" · ");
+                    if show_description {
+                        self.watch_description(ui, &id, &meta);
                         ui.add_space(10.0);
-                        self.watch_chapters(ui, &card);
+                    } else if !meta.is_empty() {
+                        // The views, likes and date lived in the description
+                        // box; they stay as a line of their own.
+                        ui.label(RichText::new(meta).font(t::medium(11.5)).color(t::dim()));
+                        ui.add_space(10.0);
                     }
-                    ui.add_space(10.0);
+                    if !self.chapters.is_empty() {
+                        self.watch_chapters(ui, &card);
+                        ui.add_space(10.0);
+                    }
                     self.watch_summary(ui, &card);
-                    ui.add_space(10.0);
-                    self.watch_comments(ui, &id);
+                    if show_comments {
+                        ui.add_space(10.0);
+                        self.watch_comments(ui, &id);
+                    }
 
                 },
             );
 
-            if !wide {
+            if rail {
                 ui.add_space(18.0);
                 ui.vertical(|ui| {
                     t::section(ui, "Up next");
@@ -7621,6 +7785,9 @@ impl App {
         }) else {
             return;
         };
+        if let Some(views) = self.with_db(ViewPrefs::read) {
+            self.views = views;
+        }
         self.sidebar_hover = hover;
         self.set_top_bar_pinned(top_pinned);
         self.wide_player = wide;
@@ -8455,6 +8622,7 @@ impl App {
                     self.sponsorblock_card(ui);
                 }
                 SettingsTab::Interface => self.interface_card(ui),
+                SettingsTab::Views => self.views_cards(ui),
                 // Like the Library card it acts at once, outside "Save
                 // settings", and nothing of it is a setting.
                 SettingsTab::Account => settings_card(ui, |ui| self.account_card(ui)),
@@ -8470,6 +8638,36 @@ impl App {
                 SettingsTab::Ai => self.ai_card(ui),
             }
         });
+    }
+
+    /// The Views tab: a card per page, a switch per part of it. They act at
+    /// once, like the top-bar pin, and sync with the other preferences.
+    fn views_cards(&mut self, ui: &mut Ui) {
+        for (index, card) in VIEW_CARDS.iter().enumerate() {
+            if index > 0 {
+                ui.add_space(SETTINGS_GAP);
+            }
+            settings_card(ui, |ui| {
+                ui.label(RichText::new(card.title).size(14.5).strong());
+                ui.label(RichText::new(card.help).size(11.8).color(t::dim_2()));
+                ui.add_space(10.0);
+                for &switch in card.switches {
+                    let mut on = self.views.shows(switch);
+                    if ui.checkbox(&mut on, switch.label()).changed() {
+                        self.set_view(switch, on);
+                    }
+                }
+            });
+        }
+    }
+
+    fn set_view(&mut self, switch: ViewSwitch, on: bool) {
+        self.views.set(switch, on);
+        let stored = self.with_db(|conn| db::set_setting(conn, switch.key(), if on { "1" } else { "0" }));
+        if let Some(Err(err)) = stored {
+            eprintln!("[views] could not store {}: {err}", switch.key());
+            self.toast("Couldn’t save that change");
+        }
     }
 
     /// The tabs, and on a tab with settings that wait for it, the Save action
@@ -9384,10 +9582,11 @@ impl App {
 
     // ------------------------------------------------------------------ shared
 
-    fn video_grid(&mut self, ui: &mut Ui, cards: Vec<VideoCard>) {
+    fn video_grid(&mut self, ui: &mut Ui, cards: Vec<VideoCard>, grid: Grid) {
         if cards.is_empty() {
             return;
         }
+        let titled = self.views.grid_titles(grid);
         // Extraction takes 2.5-3s, which no hover can hide, so warm the first
         // tile as soon as its grid appears: it is the most likely click, and
         // resolving more than one at a time would just contend for CPU and
@@ -9406,7 +9605,8 @@ impl App {
         let min_width = 232.0;
         let columns = (((available + gap) / (min_width + gap)).floor() as usize).max(1);
         let card_width = (available - gap * (columns.saturating_sub(1)) as f32) / columns as f32;
-        let row_height = card_width * 0.5625 + 58.0;
+        // The title line is 22 points of the 58 under the picture.
+        let row_height = card_width * 0.5625 + if titled { 58.0 } else { 36.0 };
 
         let mut index = 0;
         while index < cards.len() {
@@ -9422,7 +9622,7 @@ impl App {
                         Vec2::new(card_width, row_height),
                         Layout::top_down(Align::Min),
                         |ui| {
-                            if let Some(thumb) = self.card(ui, &card, card_width) {
+                            if let Some(thumb) = self.card(ui, &card, card_width, titled) {
                                 self.begin_open(card.clone(), thumb);
                             }
                         },
@@ -9597,10 +9797,14 @@ impl App {
         }
     }
 
-    fn card(&mut self, ui: &mut Ui, card: &VideoCard, width: f32) -> Option<Rect> {
+    fn card(&mut self, ui: &mut Ui, card: &VideoCard, width: f32, titled: bool) -> Option<Rect> {
         let height = (width * 0.5625).round();
         let (thumb, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
-        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        let mut response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if !titled {
+            // The title is not under the picture, so the picture names it.
+            response = response.on_hover_text(&card.title);
+        }
         // The card being opened has already lifted off the page; leave an empty
         // cell so only the travelling image is visible.
         let lifted = self
@@ -9652,17 +9856,20 @@ impl App {
         }
         ui.add_space(8.0);
         ui.set_max_width(width);
-        let title = ui
-            .add(
+        let title = titled.then(|| {
+            ui.add(
                 egui::Label::new(RichText::new(&card.title).font(t::medium(13.5)))
                     .truncate()
                     .sense(Sense::click()),
             )
             .on_hover_text(&card.title)
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+        });
         // The card's menu: a right-click on the picture or the title.
         response.context_menu(|ui| self.download_entry(ui, card, false));
-        title.context_menu(|ui| self.download_entry(ui, card, false));
+        if let Some(title) = &title {
+            title.context_menu(|ui| self.download_entry(ui, card, false));
+        }
         // Live cards carry no meaningful publish date; they used to show
         // "0 seconds ago" instead of saying what they are.
         let meta = if card.live {
@@ -9685,7 +9892,8 @@ impl App {
         );
         ui.add(egui::Label::new(RichText::new(subtitle).font(t::regular(12.5)).color(t::dim())).truncate());
 
-        if response.clicked() || title.clicked() {
+        let title_clicked = title.is_some_and(|title| title.clicked());
+        if response.clicked() || title_clicked {
             Some(thumb)
         } else {
             None
@@ -11437,6 +11645,7 @@ mod tests {
         assert_eq!(start_settings_tab("settings:account"), Some(SettingsTab::Account));
         assert_eq!(start_settings_tab("settings:library"), Some(SettingsTab::Library));
         assert_eq!(start_settings_tab(" settings:ai "), Some(SettingsTab::Ai));
+        assert_eq!(start_settings_tab("settings:views"), Some(SettingsTab::Views));
         // Plain "settings" keeps the remembered tab.
         assert_eq!(start_settings_tab("settings"), None);
         for value in ["settings:extra", "settings:", "settings:AI", "video:ai", "history"] {
@@ -11468,6 +11677,91 @@ mod tests {
         assert!(SettingsTab::Library.shows_save());
         assert!(SettingsTab::Ai.shows_save());
         assert!(!SettingsTab::Account.shows_save());
+        assert!(!SettingsTab::Views.shows_save());
+    }
+
+    #[test]
+    fn the_views_tab_follows_interface_and_is_a_start_route() {
+        assert_eq!(SettingsTab::from_id("views"), Some(SettingsTab::Views));
+        assert_eq!(SettingsTab::Views.label(), "Views");
+        let after_interface = SettingsTab::ALL
+            .iter()
+            .position(|tab| *tab == SettingsTab::Interface)
+            .map(|index| SettingsTab::ALL[index + 1]);
+        assert_eq!(after_interface, Some(SettingsTab::Views));
+        assert!(start_route("settings:views") == Some(Route::Settings));
+    }
+
+    #[test]
+    fn every_view_switch_starts_on_under_its_own_synced_key() {
+        let expected = [
+            (ViewSwitch::UpNext, "view_watch_up_next"),
+            (ViewSwitch::Description, "view_watch_description"),
+            (ViewSwitch::Comments, "view_watch_comments"),
+            (ViewSwitch::SearchTitles, "view_search_titles"),
+        ];
+        assert_eq!(ViewSwitch::ALL.len(), expected.len());
+        let prefs = ViewPrefs::default();
+        for (switch, key) in expected {
+            assert_eq!(switch.key(), key);
+            assert!(switch.default_on(), "{key}");
+            assert!(prefs.shows(switch), "{key}");
+            assert!(db::SYNCED_SETTINGS.contains(&key), "{key} is not synced");
+        }
+        // Every switch is on exactly one card of the tab.
+        for switch in ViewSwitch::ALL {
+            let cards = VIEW_CARDS.iter().filter(|card| card.switches.contains(&switch)).count();
+            assert_eq!(cards, 1, "{switch:?}");
+        }
+    }
+
+    #[test]
+    fn view_switches_read_off_only_from_a_stored_zero() {
+        let library = memory_library();
+        let conn = library.lock().unwrap();
+        assert_eq!(ViewPrefs::read(&conn), ViewPrefs::default());
+        db::set_setting(&conn, "view_watch_comments", "0").unwrap();
+        db::set_setting(&conn, "view_watch_up_next", "1").unwrap();
+        db::set_setting(&conn, "view_search_titles", " 0 ").unwrap();
+        let prefs = ViewPrefs::read(&conn);
+        assert!(!prefs.shows(ViewSwitch::Comments));
+        assert!(!prefs.shows(ViewSwitch::SearchTitles));
+        assert!(prefs.shows(ViewSwitch::UpNext));
+        assert!(prefs.shows(ViewSwitch::Description));
+    }
+
+    #[test]
+    fn comments_are_requested_only_while_they_are_shown() {
+        let fresh = CommentList::starting("first".to_string());
+        assert!(first_comments_due(true, Some(&fresh)));
+        assert!(!first_comments_due(false, Some(&fresh)));
+        // Turned off with no request made, the list still holds its first
+        // token, so turning comments on asks then.
+        let mut list = CommentList::starting("first".to_string());
+        assert!(!first_comments_due(false, Some(&list)));
+        assert_eq!(list.ask().as_deref(), Some("first"));
+        // Asked once: not asked again while it is on its way.
+        assert!(!first_comments_due(true, Some(&list)));
+        // A video with comments turned off by its uploader has no list.
+        assert!(!first_comments_due(true, None));
+        let failed = CommentList { failed: Some("offline".to_string()), ..CommentList::starting("first".to_string()) };
+        assert!(!first_comments_due(true, Some(&failed)));
+    }
+
+    #[test]
+    fn only_search_cards_lose_their_titles() {
+        let mut prefs = ViewPrefs::default();
+        assert!(prefs.grid_titles(Grid::Search));
+        assert!(prefs.grid_titles(Grid::Other));
+        prefs.set(ViewSwitch::SearchTitles, false);
+        assert!(!prefs.grid_titles(Grid::Search));
+        assert!(prefs.grid_titles(Grid::Other));
+        // The watch page switches do not touch any grid.
+        let mut watch_off = ViewPrefs::default();
+        watch_off.set(ViewSwitch::UpNext, false);
+        watch_off.set(ViewSwitch::Description, false);
+        watch_off.set(ViewSwitch::Comments, false);
+        assert!(watch_off.grid_titles(Grid::Search));
     }
 
     #[test]
