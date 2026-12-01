@@ -195,14 +195,13 @@ impl Jar {
 
 /// The cookie list a browser's DevTools `Storage.getCookies` answers with (its
 /// `cookies` array), as the text of a Netscape cookie file that holds only
-/// YouTube's cookies, by the same rule as a browser export. For the sign-in of
-/// `probe browser-sign-in`.
+/// YouTube's cookies, by the same rule as a browser export. For the app's
+/// sign-in view and the sign-in of `probe browser-sign-in`.
 ///
 /// A cookie with a control character in any field is left out: a tab or a
 /// line end would split its line in the file, and no real cookie has one. A
 /// cookie that lasts as long as the browser session (`session`, or `expires`
 /// -1) gets 0, as in a browser export.
-#[cfg(any(test, feature = "probe"))]
 pub(crate) fn netscape_from_devtools(cookies: &Value) -> String {
     let mut jar = Jar::default();
     for cookie in cookies.as_array().into_iter().flatten() {

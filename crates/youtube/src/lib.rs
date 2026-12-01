@@ -32,10 +32,9 @@ pub mod takeout;
 pub mod text;
 mod watch;
 
-/// What `probe browser-sign-in` needs to turn the cookies of a browser window
-/// it started into a sign-in. The probe hands the text to
+/// What turns the cookies of a browser view into a sign-in: the app's own
+/// sign-in view and `probe browser-sign-in` both hand the text to
 /// [`YouTube::sign_in`], as `probe account` does with a file.
-#[cfg(feature = "probe")]
 pub mod browser_sign_in {
     /// The `cookies` array of a DevTools `Storage.getCookies` answer, as the
     /// text of a Netscape cookie file with YouTube's cookies only.
