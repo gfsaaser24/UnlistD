@@ -45,6 +45,13 @@ self_update = { version = "1.3", default-features = false, features = [
 # The native open and save dialogs of the Library card. Without the default
 # features, which only add Linux backends.
 rfd = { version = "0.17.2", default-features = false }
+# Notes are written in Markdown and shown rendered. Without the default
+# features, so a note never loads an image from disk or the network: only the
+# parser is switched on.
+egui_commonmark = { version = "0.21.1", default-features = false, features = ["pulldown_cmark"] }
+# The parser egui_commonmark draws with, for a note's one-line excerpt and to
+# turn its images into links. The same version, without its HTML writer.
+pulldown-cmark = { version = "0.13", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 # Windows 11 rounds an undecorated window only when asked to through DWM.

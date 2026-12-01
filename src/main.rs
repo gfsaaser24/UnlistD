@@ -5,6 +5,7 @@ mod app;
 mod db;
 mod downloads;
 mod embed;
+mod notes;
 mod player;
 mod signin;
 mod sponsor;

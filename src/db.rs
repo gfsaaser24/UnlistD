@@ -127,6 +127,44 @@ pub struct VideoNote {
     pub note: String,
 }
 
+/// Which video a note is about, as the page that wrote it knew it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NoteVideo {
+    pub video_id: String,
+    pub title: String,
+    pub channel_id: String,
+    pub channel_name: String,
+}
+
+/// A video's Markdown note and the tags of its notes. Local to this device.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NotePage {
+    pub body: String,
+    pub tags: Vec<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// What writing a note did.
+#[derive(Debug, PartialEq)]
+pub enum NoteWrite {
+    Stored,
+    /// The note and its tags were empty, so nothing is kept of them.
+    Removed,
+}
+
+/// One row of the Notes page: a video with a Markdown note, moment notes, or
+/// both.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NotedVideo {
+    pub video: NoteVideo,
+    pub body: String,
+    pub tags: Vec<String>,
+    pub moments: i64,
+    /// The latest edit of the Markdown note or the newest moment note.
+    pub edited_at: i64,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Playlist {
     pub playlist_id: String,
@@ -450,6 +488,23 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
         );
 
         CREATE INDEX IF NOT EXISTS video_notes_video ON video_notes(video_id, seconds);
+
+        -- One Markdown note per video, and the tags of all its notes. Local to
+        -- this device, like the moment notes beside it. The title and channel
+        -- are kept so the Notes page can show a video that is in neither
+        -- history nor Saved. A row whose note was emptied or deleted stays as
+        -- a tombstone (deleted = 1, body and tags wiped) holding only that.
+        CREATE TABLE IF NOT EXISTS video_note_pages (
+            video_id     TEXT PRIMARY KEY,
+            title        TEXT NOT NULL DEFAULT '',
+            channel_id   TEXT NOT NULL DEFAULT '',
+            channel_name TEXT NOT NULL DEFAULT '',
+            body         TEXT NOT NULL DEFAULT '',
+            tags         TEXT NOT NULL DEFAULT '[]',
+            created_at   INTEGER NOT NULL DEFAULT 0,
+            updated_at   INTEGER NOT NULL DEFAULT 0,
+            deleted      INTEGER NOT NULL DEFAULT 0
+        );
 
         -- Paid-for AI summaries are cached so reopening a walkthrough does not
         -- spend the user's credits again.
@@ -1676,6 +1731,148 @@ pub fn delete_note(conn: &Connection, id: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Remembers which video notes are about, without writing a note: a moment
+/// note added on the watch page keeps the title for the Notes page this way.
+/// A title or channel already kept is replaced only by one that is not empty.
+pub fn remember_note_video(conn: &Connection, video: &NoteVideo) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO video_note_pages(video_id, title, channel_id, channel_name, deleted)
+         VALUES(?1, ?2, ?3, ?4, 1)
+         ON CONFLICT(video_id) DO UPDATE SET
+             title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE title END,
+             channel_id = CASE WHEN excluded.channel_id <> '' THEN excluded.channel_id ELSE channel_id END,
+             channel_name = CASE WHEN excluded.channel_name <> '' THEN excluded.channel_name ELSE channel_name END",
+        params![video.video_id, video.title, video.channel_id, video.channel_name],
+    )?;
+    Ok(())
+}
+
+/// Writes a video's Markdown note and tags. An empty note with no tags is not
+/// kept: the row becomes a tombstone with its text wiped. Rewriting a kept
+/// note keeps when it was first written.
+pub fn save_note_page(
+    conn: &Connection,
+    video: &NoteVideo,
+    body: &str,
+    tags: &[String],
+) -> rusqlite::Result<NoteWrite> {
+    let tags = crate::notes::normalize_tags(tags.iter().map(String::as_str));
+    let now = now_ms();
+    if body.trim().is_empty() && tags.is_empty() {
+        remember_note_video(conn, video)?;
+        conn.execute(
+            "UPDATE video_note_pages
+             SET body = '', tags = '[]', deleted = 1, updated_at = MAX(?2, updated_at + 1)
+             WHERE video_id = ?1",
+            params![video.video_id, now],
+        )?;
+        return Ok(NoteWrite::Removed);
+    }
+    conn.execute(
+        "INSERT INTO video_note_pages(video_id, title, channel_id, channel_name, body, tags,
+                                      created_at, updated_at, deleted)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 0)
+         ON CONFLICT(video_id) DO UPDATE SET
+             title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE title END,
+             channel_id = CASE WHEN excluded.channel_id <> '' THEN excluded.channel_id ELSE channel_id END,
+             channel_name = CASE WHEN excluded.channel_name <> '' THEN excluded.channel_name ELSE channel_name END,
+             body = excluded.body,
+             tags = excluded.tags,
+             created_at = CASE WHEN deleted = 1 OR created_at = 0 THEN excluded.created_at ELSE created_at END,
+             updated_at = MAX(excluded.updated_at, updated_at + 1),
+             deleted = 0",
+        params![
+            video.video_id,
+            video.title,
+            video.channel_id,
+            video.channel_name,
+            body,
+            crate::notes::tags_to_db(&tags),
+            now
+        ],
+    )?;
+    Ok(NoteWrite::Stored)
+}
+
+/// A video's Markdown note, if it has one.
+pub fn load_note_page(conn: &Connection, video_id: &str) -> rusqlite::Result<Option<NotePage>> {
+    conn.query_row(
+        "SELECT body, tags, created_at, updated_at FROM video_note_pages
+         WHERE video_id = ?1 AND deleted = 0",
+        params![video_id],
+        |row| {
+            Ok(NotePage {
+                body: row.get(0)?,
+                tags: crate::notes::tags_from_db(&row.get::<_, String>(1)?),
+                created_at: row.get(2)?,
+                updated_at: row.get(3)?,
+            })
+        },
+    )
+    .optional()
+}
+
+/// Deletes every note of a video: its Markdown note, tags and moment notes.
+pub fn delete_video_notes(conn: &Connection, video_id: &str) -> rusqlite::Result<()> {
+    // Both parts or neither: the app holds the connection behind a shared
+    // reference, and nothing else runs a transaction on it at the same time.
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE video_note_pages
+         SET body = '', tags = '[]', deleted = 1, updated_at = MAX(?2, updated_at + 1)
+         WHERE video_id = ?1",
+        params![video_id, now_ms()],
+    )?;
+    tx.execute("DELETE FROM video_notes WHERE video_id = ?1", params![video_id])?;
+    tx.commit()
+}
+
+/// Every video with a note, newest edit first. A title or channel the notes
+/// did not keep (moment notes written before the Markdown notes existed) comes
+/// from history, then Saved, and is empty when neither has the video.
+pub fn list_noted_videos(conn: &Connection) -> rusqlite::Result<Vec<NotedVideo>> {
+    let mut stmt = conn.prepare(
+        "WITH ids AS (
+             SELECT video_id FROM video_note_pages WHERE deleted = 0
+             UNION
+             SELECT video_id FROM video_notes
+         ),
+         moments AS (
+             SELECT video_id, COUNT(*) AS n, MAX(created_at) AS last
+             FROM video_notes GROUP BY video_id
+         )
+         SELECT ids.video_id,
+                COALESCE(NULLIF(p.title, ''), NULLIF(h.title, ''), NULLIF(s.title, ''), ''),
+                COALESCE(NULLIF(p.channel_id, ''), NULLIF(h.channel_id, ''), NULLIF(s.channel_id, ''), ''),
+                COALESCE(NULLIF(p.channel_name, ''), NULLIF(h.channel_name, ''), NULLIF(s.channel_name, ''), ''),
+                CASE WHEN p.deleted = 0 THEN p.body ELSE '' END,
+                CASE WHEN p.deleted = 0 THEN p.tags ELSE '[]' END,
+                COALESCE(m.n, 0),
+                MAX(CASE WHEN p.deleted = 0 THEN p.updated_at ELSE 0 END, COALESCE(m.last, 0)) AS edited
+         FROM ids
+         LEFT JOIN video_note_pages p ON p.video_id = ids.video_id
+         LEFT JOIN moments m ON m.video_id = ids.video_id
+         LEFT JOIN history h ON h.video_id = ids.video_id
+         LEFT JOIN saved s ON s.video_id = ids.video_id
+         ORDER BY edited DESC, ids.video_id ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(NotedVideo {
+            video: NoteVideo {
+                video_id: row.get(0)?,
+                title: row.get(1)?,
+                channel_id: row.get(2)?,
+                channel_name: row.get(3)?,
+            },
+            body: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            tags: crate::notes::tags_from_db(&row.get::<_, Option<String>>(5)?.unwrap_or_default()),
+            moments: row.get(6)?,
+            edited_at: row.get(7)?,
+        })
+    })?;
+    rows.collect()
+}
+
 // -------------------------------------------------------------- AI summaries
 
 pub fn load_summary(conn: &Connection, video_id: &str) -> Option<String> {
@@ -2441,6 +2638,151 @@ mod tests {
         save_summary(&conn, "v1", "A compact guide.", "test-model").unwrap();
         assert_eq!(load_summary(&conn, "v1").as_deref(), Some("A compact guide."));
         assert!(export_payload(&conn, "dev-a").searches.is_empty());
+    }
+
+    fn note_video(id: &str, title: &str) -> NoteVideo {
+        NoteVideo {
+            video_id: id.into(),
+            title: title.into(),
+            channel_id: "UC1".into(),
+            channel_name: "Chan".into(),
+        }
+    }
+
+    fn tags(list: &[&str]) -> Vec<String> {
+        list.iter().map(|tag| tag.to_string()).collect()
+    }
+
+    #[test]
+    fn a_markdown_note_is_written_and_read_back() {
+        let conn = memory_db();
+        assert_eq!(load_note_page(&conn, "v1").unwrap(), None);
+        let write = save_note_page(&conn, &note_video("v1", "One"), "# Plan\n- [ ] boss", &tags(&["rust"]));
+        assert_eq!(write.unwrap(), NoteWrite::Stored);
+        let page = load_note_page(&conn, "v1").unwrap().unwrap();
+        assert_eq!(page.body, "# Plan\n- [ ] boss");
+        assert_eq!(page.tags, tags(&["rust"]));
+        assert!(page.created_at > 0);
+        assert_eq!(page.created_at, page.updated_at);
+    }
+
+    #[test]
+    fn rewriting_a_note_keeps_when_it_was_first_written() {
+        let conn = memory_db();
+        save_note_page(&conn, &note_video("v1", "One"), "first", &[]).unwrap();
+        conn.execute("UPDATE video_note_pages SET created_at = 5, updated_at = 5", []).unwrap();
+        // The Notes page does not know the title; the kept one stays.
+        save_note_page(&conn, &note_video("v1", ""), "second", &[]).unwrap();
+        let page = load_note_page(&conn, "v1").unwrap().unwrap();
+        assert_eq!(page.body, "second");
+        assert_eq!(page.created_at, 5);
+        assert!(page.updated_at > 5);
+        assert_eq!(list_noted_videos(&conn).unwrap()[0].video.title, "One");
+    }
+
+    #[test]
+    fn an_emptied_note_is_removed_and_leaves_a_tombstone_without_its_text() {
+        let conn = memory_db();
+        save_note_page(&conn, &note_video("v1", "One"), "secret plan", &tags(&["a"])).unwrap();
+        let write = save_note_page(&conn, &note_video("v1", "One"), "  \n ", &[]).unwrap();
+        assert_eq!(write, NoteWrite::Removed);
+        assert_eq!(load_note_page(&conn, "v1").unwrap(), None);
+        assert!(list_noted_videos(&conn).unwrap().is_empty());
+        let (body, tags_kept, deleted): (String, String, i64) = conn
+            .query_row("SELECT body, tags, deleted FROM video_note_pages WHERE video_id = 'v1'", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap();
+        assert_eq!((body.as_str(), tags_kept.as_str(), deleted), ("", "[]", 1));
+
+        // An empty note that was never written stores nothing to show.
+        assert_eq!(save_note_page(&conn, &note_video("v2", "Two"), "", &[]).unwrap(), NoteWrite::Removed);
+        assert_eq!(load_note_page(&conn, "v2").unwrap(), None);
+
+        // Writing again after the tombstone starts a new note.
+        save_note_page(&conn, &note_video("v1", "One"), "again", &[]).unwrap();
+        assert_eq!(load_note_page(&conn, "v1").unwrap().unwrap().body, "again");
+    }
+
+    #[test]
+    fn tags_alone_keep_a_note_and_are_normalised_when_written() {
+        let conn = memory_db();
+        let write = save_note_page(&conn, &note_video("v1", "One"), "", &tags(&[" Boss ", "boss", "guide"]));
+        assert_eq!(write.unwrap(), NoteWrite::Stored);
+        assert_eq!(load_note_page(&conn, "v1").unwrap().unwrap().tags, tags(&["Boss", "guide"]));
+    }
+
+    #[test]
+    fn the_notes_list_holds_videos_with_only_moment_notes_newest_edit_first() {
+        let conn = memory_db();
+        // Moment notes written before Markdown notes existed: the title comes
+        // from history, then Saved, else stays empty.
+        add_note(&conn, "hist", 10.0, "a").unwrap();
+        add_note(&conn, "hist", 20.0, "b").unwrap();
+        conn.execute(
+            "INSERT INTO history(video_id, title, channel_id, channel_name) VALUES('hist', 'From history', 'UC9', 'Hist chan')",
+            [],
+        )
+        .unwrap();
+        add_note(&conn, "saved", 5.0, "c").unwrap();
+        set_saved(&conn, "saved", "From saved", "UC8", "Saved chan", 60, true).unwrap();
+        add_note(&conn, "bare", 1.0, "d").unwrap();
+        save_note_page(&conn, &note_video("md", "Markdown"), "body", &tags(&["x"])).unwrap();
+        add_note(&conn, "md", 3.0, "e").unwrap();
+        conn.execute("UPDATE video_notes SET created_at = 100 WHERE video_id = 'hist'", []).unwrap();
+        conn.execute("UPDATE video_notes SET created_at = 300 WHERE video_id = 'saved'", []).unwrap();
+        conn.execute("UPDATE video_notes SET created_at = 50 WHERE video_id = 'bare'", []).unwrap();
+        conn.execute("UPDATE video_notes SET created_at = 200 WHERE video_id = 'md'", []).unwrap();
+        conn.execute("UPDATE video_note_pages SET updated_at = 400 WHERE video_id = 'md'", []).unwrap();
+
+        let list = list_noted_videos(&conn).unwrap();
+        let ids: Vec<&str> = list.iter().map(|row| row.video.video_id.as_str()).collect();
+        assert_eq!(ids, ["md", "saved", "hist", "bare"]);
+        assert_eq!(list[0].moments, 1);
+        assert_eq!(list[0].body, "body");
+        assert_eq!(list[0].tags, tags(&["x"]));
+        assert_eq!(list[0].edited_at, 400);
+        assert_eq!(list[1].video.title, "From saved");
+        assert_eq!(list[2].video.title, "From history");
+        assert_eq!(list[2].video.channel_name, "Hist chan");
+        assert_eq!(list[2].moments, 2);
+        assert_eq!(list[2].edited_at, 100);
+        assert_eq!(list[3].video.title, "");
+        assert!(list[3].body.is_empty() && list[3].tags.is_empty());
+    }
+
+    #[test]
+    fn a_moment_note_keeps_the_title_it_was_written_with() {
+        let conn = memory_db();
+        remember_note_video(&conn, &note_video("v1", "Kept title")).unwrap();
+        // Remembering alone is not a note.
+        assert!(list_noted_videos(&conn).unwrap().is_empty());
+        add_note(&conn, "v1", 1.0, "x").unwrap();
+        remember_note_video(&conn, &note_video("v1", "")).unwrap();
+        assert_eq!(list_noted_videos(&conn).unwrap()[0].video.title, "Kept title");
+    }
+
+    #[test]
+    fn deleting_a_videos_notes_removes_the_note_tags_and_moments() {
+        let conn = memory_db();
+        save_note_page(&conn, &note_video("v1", "One"), "body", &tags(&["a"])).unwrap();
+        add_note(&conn, "v1", 1.0, "x").unwrap();
+        add_note(&conn, "v2", 1.0, "y").unwrap();
+        delete_video_notes(&conn, "v1").unwrap();
+        assert_eq!(load_note_page(&conn, "v1").unwrap(), None);
+        assert!(list_notes(&conn, "v1").is_empty());
+        assert_eq!(list_notes(&conn, "v2").len(), 1);
+        let ids: Vec<String> = list_noted_videos(&conn).unwrap().into_iter().map(|row| row.video.video_id).collect();
+        assert_eq!(ids, ["v2"]);
+    }
+
+    #[test]
+    fn markdown_notes_stay_out_of_sync_and_the_library_file() {
+        let conn = memory_db();
+        save_note_page(&conn, &note_video("v1", "One"), "private words", &tags(&["t"])).unwrap();
+        let snapshot = library_snapshot(&conn, "dev-a").unwrap();
+        assert!(!snapshot.contains("private words"));
+        assert!(!snapshot.contains("video_note"));
     }
 
     #[test]
