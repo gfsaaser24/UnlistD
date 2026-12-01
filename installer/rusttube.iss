@@ -8,8 +8,10 @@
 ;
 ; The install is per user: it asks for no administrator, and the folder stays
 ; writable, which the app's own updater needs to replace the program files.
-; Uninstalling removes the program folder and the shortcuts, and leaves the
-; library in %APPDATA%\RustTube alone.
+; Uninstalling removes the shortcuts and the files this installer put there,
+; and leaves the library in %APPDATA%\RustTube alone. A file that a later
+; in-app update added under a new name stays in the folder: the folder is
+; never emptied wholesale, because /DIR= can point an install anywhere.
 
 #ifndef AppVersion
   #error Pass /DAppVersion=<version>, for example /DAppVersion=0.3.15
@@ -60,7 +62,3 @@ Name: "{autodesktop}\RustTube"; Filename: "{app}\RustTube.exe"; WorkingDir: "{ap
 
 [Run]
 Filename: "{app}\RustTube.exe"; Description: "{cm:LaunchProgram,RustTube}"; Flags: nowait postinstall skipifsilent
-
-[UninstallDelete]
-; An update the app installed itself can add files this installer never listed.
-Type: filesandordirs; Name: "{app}"
