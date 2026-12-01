@@ -248,7 +248,13 @@ same target the release uses. It needs Rust from rustup
 ```
 
 The script sets `PATH` and `LIBMPV_DIR` for its own process and changes nothing
-on the machine. `run` copies `libmpv-2.dll` and `yt-dlp.exe` beside the exe.
+on the machine. `run` copies `libmpv-2.dll`, `yt-dlp.exe` and
+`WebView2Loader.dll` beside the exe. The last is the loader of the sign-in
+view's WebView2: a GNU build links it as a DLL, where an MSVC build links it
+in, and `rusttube.exe` does not start without it. The `webview2-com-sys` crate
+ships it, and the build puts a copy under
+`target\x86_64-pc-windows-gnu\<profile>\build`, where `run` finds it. A
+Windows release zip needs it beside the exe as well.
 Use `-Sandbox` for test launches: it points the app at a throwaway profile,
 because a first launch on a machine with exactly one cloud client signed in
 turns on cloud sync and writes into that cloud folder.
@@ -400,6 +406,31 @@ snapshot. Use provider app passwords; a future version should move this to the
 OS keychain. rclone keeps its own credentials in `rclone.conf`, outside
 RustTube — the app only stores the remote path.
 
+### Signing in
+
+Signing in is optional; RustTube works without an account. On Windows,
+Settings → Account has a **Sign in to YouTube** button, after plain statements
+of what signing in means: while you are signed in Google sees what you watch,
+and using a Google account with a third-party app carries a risk to that
+account.
+
+The button opens Google's own sign-in page inside the RustTube window, in a
+Microsoft Edge WebView2 (the runtime comes with Windows 10 and 11). You sign in
+there as you would in a browser. When the page has gone on to YouTube's home
+page, RustTube reads the view's YouTube cookies, checks them with one request
+to YouTube, and keeps only YouTube's cookies in
+`%LOCALAPPDATA%\RustTube\session` (`cookies.txt` and `session.json`), which
+does not roam. The view had a browser profile of its own in that folder,
+never your Edge profile; it is deleted as soon as the view closes. Cancel, or
+leave the page, to stop; the page also closes after 10 minutes without a
+sign-in.
+
+The session is not part of cloud sync, the library export or the settings.
+**Sign out** on the same card deletes it from this computer. The session stays
+valid at Google until you remove it from the devices listed in your Google
+account. This build does not yet show anything from the account (home feed,
+history, likes, playlists), so for now signing in changes nothing else.
+
 ## Layout
 
 ```
@@ -417,6 +448,8 @@ src/sponsor.rs SponsorBlock segment lookup by hash prefix, and skipping
 src/sync.rs    folder + WebDAV backends, sync orchestration
 src/downloads.rs yt-dlp download arguments, progress parsing, queue order, workers
 src/tools.rs   finding helper programs, and ending one with everything it started
+src/signin.rs  the Account card's wording, the sign-in view (WebView2) and its
+               profile folder
 ```
 
 Metadata comes from YouTube directly, through `crates/youtube`: anonymous
