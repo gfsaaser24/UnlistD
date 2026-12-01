@@ -24,8 +24,9 @@
 //! in the session folder, with no cookies file.
 //!
 //! `browser-sign-in` (Windows only) is the sign-in without a cookies file: it
-//! starts Edge or Chrome with a fresh profile inside the session folder, on
-//! YouTube's sign-in page, and reads YouTube's cookies from that window once
+//! starts Chrome, or Edge when there is no Chrome, with a fresh profile inside
+//! the session folder, on YouTube's sign-in page, and reads YouTube's cookies
+//! from that window once
 //! the person has signed in there. Then it signs in with them as `account`
 //! does with a file, closes the browser and deletes the profile. It stops when
 //! the window is closed, or after 10 minutes. Ctrl+C is not caught: close the
@@ -709,16 +710,10 @@ mod account {
         /// Each browser by the name it is asked for, the name it is shown as,
         /// and where it is installed: an environment variable that names a
         /// folder, and the program's path below it. Never `PATH`, never the
-        /// current folder.
+        /// current folder. Chrome comes first: Edge signs a new profile in to
+        /// the Windows user's Microsoft account by itself and syncs their
+        /// extensions into it, so its profile is not an empty one.
         const BROWSERS: [Installed; 2] = [
-            (
-                "edge",
-                "Edge",
-                &[
-                    ("ProgramFiles(x86)", r"Microsoft\Edge\Application\msedge.exe"),
-                    ("ProgramFiles", r"Microsoft\Edge\Application\msedge.exe"),
-                ],
-            ),
             (
                 "chrome",
                 "Chrome",
@@ -726,6 +721,14 @@ mod account {
                     ("ProgramFiles", r"Google\Chrome\Application\chrome.exe"),
                     ("ProgramFiles(x86)", r"Google\Chrome\Application\chrome.exe"),
                     ("LOCALAPPDATA", r"Google\Chrome\Application\chrome.exe"),
+                ],
+            ),
+            (
+                "edge",
+                "Edge",
+                &[
+                    ("ProgramFiles(x86)", r"Microsoft\Edge\Application\msedge.exe"),
+                    ("ProgramFiles", r"Microsoft\Edge\Application\msedge.exe"),
                 ],
             ),
         ];
@@ -762,6 +765,12 @@ mod account {
                 .map_err(|error| format!("Could not create the profile folder {}: {error}", profile.display()))?;
 
             println!("Starting {name}: {}", program.display());
+            if name == "Edge" {
+                println!(
+                    "Note: Edge signs this temporary profile in to your Microsoft account by itself and may open \
+                     pages from your extensions. Ignore those; the profile is deleted afterwards."
+                );
+            }
             let started = Command::new(&program)
                 .args(arguments(&profile))
                 .stdin(Stdio::null())
@@ -810,7 +819,7 @@ mod account {
             ]
         }
 
-        /// The browser asked for, or Edge and then Chrome, where it is
+        /// The browser asked for, or Chrome and then Edge, where it is
         /// installed.
         fn find_browser(choice: Option<&str>) -> Result<(&'static str, PathBuf), String> {
             if !cfg!(windows) {
@@ -834,7 +843,7 @@ mod account {
             let which = match choice {
                 Some("chrome") => "Chrome",
                 Some(_) => "Edge",
-                None => "Edge or Chrome",
+                None => "Chrome or Edge",
             };
             Err(format!("{which} was not found where it is installed, so no browser was started."))
         }
