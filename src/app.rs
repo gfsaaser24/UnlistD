@@ -7049,11 +7049,10 @@ impl App {
                 Msg::ChannelPodcasts(id, found)
             });
         }
-        // Taken out for the frame so that the tiles can be drawn by `self`.
-        let podcasts = std::mem::replace(&mut self.channel_podcasts, Load::Idle);
+        // The tiles only read `self`, so the list is borrowed where it is.
         let mut picked = (None, None);
         let mut retry = false;
-        match &podcasts {
+        match &self.channel_podcasts {
             Load::Idle | Load::Loading => {
                 ui.spinner();
             }
@@ -7067,9 +7066,9 @@ impl App {
             }
             Load::Ready(cards) => picked = self.podcast_tiles(ui, cards),
         }
-        // Left idle after Try again, which asks once more on the next frame.
-        if !retry {
-            self.channel_podcasts = podcasts;
+        // Idle again after Try again, which asks once more on the next frame.
+        if retry {
+            self.channel_podcasts = Load::Idle;
         }
         match picked {
             (_, Some(card)) => self.toggle_podcast_follow(card),
