@@ -117,9 +117,7 @@ impl YouTube {
     }
 
     /// One InnerTube call as the signed-in user. The number beside the answer
-    /// is for [`YouTube::session_ended`].
-    // The app makes no signed call yet; `account::probe` does.
-    #[allow(dead_code)]
+    /// is for [`YouTube::session_ended`]. Only `account.rs` calls it.
     pub(crate) async fn signed_call(&self, endpoint: &str, body: Value) -> Result<(Value, u64), String> {
         client::signed_call(&self.client, &self.session, endpoint, body).await
     }
@@ -135,8 +133,6 @@ impl YouTube {
     /// Whether `answer` to a signed call is the page YouTube shows someone who
     /// is not signed in, given how many `items` were read from it. If it is,
     /// the session that asked is Expired from here on.
-    // The app reads no signed list yet; `account::probe` does.
-    #[allow(dead_code)]
     pub(crate) fn session_ended(&self, answer: &Value, items: usize, epoch: u64) -> bool {
         if !session::is_signed_out_page(answer, items) {
             return false;
