@@ -8,6 +8,7 @@
 use crate::account_import;
 use crate::db::{self, DownloadState, HistoryEntry, StatsOverview, Subscription};
 use crate::downloads;
+use crate::notes::{self, LinkAction};
 use crate::signin;
 use crate::stream::{self, Resolved, Streams};
 use crate::sync::{self, SyncReport, SyncSettings};
@@ -47,6 +48,8 @@ enum Route {
     Watch(String),
     History,
     Downloads,
+    /// Every video with a note. Which one is open is the page's own state.
+    Notes,
     Stats,
     Settings,
     /// Google's sign-in page, in a web view over the content area.
@@ -65,6 +68,7 @@ impl Route {
             Route::Watch(_) => "watch",
             Route::History => "history",
             Route::Downloads => "downloads",
+            Route::Notes => "notes",
             Route::Stats => "stats",
             Route::Settings | Route::SignIn => "settings",
         }
@@ -1362,6 +1366,9 @@ pub struct App {
     notes: Load<Vec<db::VideoNote>>,
     notes_for: String,
     note_draft: String,
+    /// The Markdown note in the editor, on the watch page or the Notes page.
+    note: Option<NoteEditor>,
+    notes_page: NotesPage,
     /// Videos lined up to play after the current one, oldest first.
     queue: Vec<VideoCard>,
     autoplay_next: bool,
@@ -1682,6 +1689,8 @@ impl App {
             notes: Load::Idle,
             notes_for: String::new(),
             note_draft: String::new(),
+            note: None,
+            notes_page: NotesPage::default(),
             queue: queue.into_iter().take(200).collect(),
             autoplay_next,
             continue_watching: Load::Idle,
@@ -1741,6 +1750,7 @@ impl App {
                 if let Some(tab) = start_settings_tab(&value) {
                     app.settings_tab = tab;
                 }
+                app.notes_page.selected = start_notes_video(&value);
                 app.ensure_loaded();
             }
         }
@@ -2642,6 +2652,8 @@ impl App {
             }
             // Files may have been moved or deleted since the list was read.
             Route::Downloads => self.reload_downloads(),
+            // Notes are written on the watch page too; read them afresh.
+            Route::Notes => self.reload_notes_page(),
             Route::Stats if self.stats.is_idle() => {
                 self.stats = Load::Ready(
                     self.with_db(|conn| db::stats_overview(conn))
@@ -5555,6 +5567,7 @@ impl App {
                     ("subscriptions", "Subscriptions", Route::Subscriptions),
                     ("saved", "Saved", Route::Saved),
                     ("playlists", "Playlists", Route::Playlists),
+                    ("notes", "Notes", Route::Notes),
                     ("history", "History", Route::History),
                     ("downloads", "Downloads", Route::Downloads),
                     ("stats", "Statistics", Route::Stats),
@@ -6868,7 +6881,14 @@ impl App {
         if add {
             let text = self.note_draft.trim().to_string();
             if !text.is_empty() {
-                let _ = self.with_db(|conn| db::add_note(conn, &card.id, at, &text));
+                let _ = self.with_db(|conn| {
+                    // The Notes page shows the title even when the video is in
+                    // neither history nor Saved.
+                    if let Err(err) = db::remember_note_video(conn, &note_video(card)) {
+                        eprintln!("[notes] could not keep the video's title: {err}");
+                    }
+                    db::add_note(conn, &card.id, at, &text)
+                });
                 self.note_draft.clear();
                 self.load_notes(&card.id);
                 self.toast(format!("Note added at {}", t::format_clock(at)));
@@ -6884,6 +6904,586 @@ impl App {
             } else {
                 self.start_playback_at(card, Some(seconds));
                 self.navigate(Route::Watch(card.id.clone()));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ notes
+
+    /// Makes `video`'s note the one in the editor. The note open before it is
+    /// written first, so switching videos never loses words.
+    fn open_note(&mut self, video: db::NoteVideo) {
+        if let Some(note) = self.note.as_mut() {
+            if note.video.video_id == video.video_id {
+                // The watch page learns the title after the note was opened.
+                if note.video.title.is_empty() && !video.title.is_empty() {
+                    note.video = video;
+                }
+                return;
+            }
+        }
+        self.flush_note();
+        let note = match self.with_db(|conn| db::load_note_page(conn, &video.video_id)) {
+            Some(Ok(page)) => NoteEditor::new(video, page),
+            Some(Err(err)) => NoteEditor::unreadable(video, format!("Couldn’t read this note: {err}")),
+            None => NoteEditor::unreadable(video, "Couldn’t open the notes database".to_string()),
+        };
+        self.note = Some(note);
+    }
+
+    /// The same check as `open_note` without building a `NoteVideo` every
+    /// frame: only when the editor holds another video, or lacks the title.
+    fn open_note_for_card(&mut self, card: &VideoCard) {
+        let current = self
+            .note
+            .as_ref()
+            .is_some_and(|note| note.video.video_id == card.id && !(note.video.title.is_empty() && !card.title.is_empty()));
+        if !current {
+            self.open_note(note_video(card));
+        }
+    }
+
+    /// Writes the note in the editor if it has edits not yet saved.
+    fn flush_note(&mut self) {
+        if self.note.as_ref().is_some_and(|note| note.dirty) {
+            self.write_note();
+        }
+    }
+
+    fn write_note(&mut self) {
+        let Some(note) = self.note.as_mut() else {
+            return;
+        };
+        let result = match self.db.lock() {
+            Ok(conn) => db::save_note_page(&conn, &note.video, &note.body, &note.tags).map_err(|err| err.to_string()),
+            Err(_) => Err("database lock poisoned".to_string()),
+        };
+        let mut warn = false;
+        match &result {
+            Ok(_) => {
+                note.dirty = false;
+                note.save = NoteSave::Saved;
+            }
+            Err(err) => {
+                // Only the database's reason, never the note: a log line or a
+                // message must not carry what the user wrote.
+                eprintln!("[notes] could not save a note: {err}");
+                // A note no longer on screen has no status line to show this.
+                warn = !note.shown && !matches!(note.save, NoteSave::Failed(_));
+                note.save = NoteSave::Failed(format!("Couldn’t save: {err}"));
+                // Tried again after another pause, not on every frame.
+                note.edited = Instant::now();
+            }
+        }
+        if warn {
+            self.toast("Couldn’t save your note. RustTube keeps trying.");
+        }
+        if result.is_ok() && self.route == Route::Notes {
+            self.reload_notes_page();
+        }
+    }
+
+    /// Once a frame, after the page was drawn: saves the note after a pause in
+    /// the typing, or at once when it was not drawn this frame because another
+    /// page or video took its place. A note left with nothing unsaved is let go.
+    fn tick_note(&mut self, ctx: &egui::Context) {
+        let Some(note) = self.note.as_mut() else {
+            return;
+        };
+        let leaving = !note.shown;
+        note.shown = false;
+        let failed = matches!(note.save, NoteSave::Failed(_));
+        let idle = note.edited.elapsed();
+        // A failed write is retried after the pause even when leaving, so a
+        // broken database is not hammered every frame.
+        let due = notes::should_save(note.dirty, idle, leaving && !failed);
+        if note.dirty && !due {
+            ctx.request_repaint_after(notes::AUTOSAVE_DELAY.saturating_sub(idle));
+        }
+        if due {
+            self.write_note();
+        }
+        if leaving && self.note.as_ref().is_some_and(|note| !note.dirty) {
+            self.note = None;
+        }
+    }
+
+    /// A link clicked in a note: a YouTube video opens here, a web page in the
+    /// browser, and anything else not at all.
+    fn follow_note_link(&mut self, url: &str) {
+        match notes::classify_link(url) {
+            LinkAction::Browser => self.ctx.open_url(egui::OpenUrl::new_tab(url)),
+            LinkAction::InApp { video_id, seconds } => {
+                let card = self
+                    .find_card(&video_id)
+                    .unwrap_or_else(|| Self::stored_card(&video_id, "", "", "", 0));
+                self.open_video_at(&card, seconds);
+            }
+            LinkAction::Refused => self.toast("Only web links open from a note"),
+        }
+    }
+
+    /// Opens a video from the notes, at `at` seconds or its resume point. The
+    /// video already playing just seeks.
+    fn open_video_at(&mut self, card: &VideoCard, at: Option<f64>) {
+        let playing = self.player.now().is_some_and(|now| now.video_id == card.id);
+        if playing && self.route == Route::Watch(card.id.clone()) {
+            if let Some(seconds) = at {
+                self.player.seek_to(seconds);
+            }
+            return;
+        }
+        self.flush_note();
+        if playing {
+            if let Some(seconds) = at {
+                self.player.seek_to(seconds);
+            }
+        } else {
+            self.start_playback_at(card, at);
+        }
+        self.navigate(Route::Watch(card.id.clone()));
+    }
+
+    /// The Notes page, with `video_id`'s notes open when it has any.
+    fn show_all_notes(&mut self, video_id: Option<&str>) {
+        self.flush_note();
+        self.notes_page.selected = video_id.map(str::to_string);
+        self.notes_page.delete_armed = false;
+        if self.route == Route::Notes {
+            self.reload_notes_page();
+        } else {
+            self.navigate(Route::Notes);
+        }
+    }
+
+    /// The watch page's note: a "Write a note" button while the video has no
+    /// note, and the editor once it has one or the button was pressed, with
+    /// the video's moment notes under it.
+    fn watch_note_panel(&mut self, ui: &mut Ui, card: &VideoCard, playing_this: bool) {
+        self.open_note_for_card(card);
+        let Some(mut note) = self.note.take() else {
+            return;
+        };
+        note.shown = true;
+        let moments = if self.notes_for == card.id {
+            self.notes.ready().map(Vec::as_slice).unwrap_or_default()
+        } else {
+            &[]
+        };
+        let mut all_notes = false;
+        let mut link = None;
+        let mut seek = None;
+        let mut delete = None;
+        if !note.open && note.is_empty() && !note.dirty {
+            ui.horizontal(|ui| {
+                let write = t::quiet_button(ui, "Write a note")
+                    .on_hover_text("A Markdown note for this video, kept on this machine");
+                if write.clicked() {
+                    note.open = true;
+                    note.view = NoteView::Edit;
+                    note.focus = true;
+                }
+                if ui.link(RichText::new("All notes").size(12.5).color(ui.visuals().hyperlink_color)).clicked() {
+                    all_notes = true;
+                }
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Notes").font(t::bold(17.0)));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.link(RichText::new("All notes").size(12.5).color(ui.visuals().hyperlink_color)).clicked() {
+                        all_notes = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            t::panel_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                link = draw_note(ui, &mut note);
+                if !moments.is_empty() {
+                    ui.add_space(14.0);
+                    (seek, delete) = moment_rows(ui, moments);
+                }
+            });
+        }
+        self.note = Some(note);
+        if let Some(id) = delete {
+            let _ = self.with_db(|conn| db::delete_note(conn, &id));
+            self.load_notes(&card.id);
+        }
+        if let Some(seconds) = seek {
+            if playing_this {
+                self.player.seek_to(seconds);
+            } else {
+                self.start_playback_at(card, Some(seconds));
+            }
+        }
+        if let Some(url) = link {
+            self.follow_note_link(&url);
+        } else if all_notes {
+            self.show_all_notes(Some(&card.id));
+        }
+    }
+
+    /// Reads the Notes page's list again, keeping the search, the tag filters
+    /// and the open note.
+    fn reload_notes_page(&mut self) {
+        let read = self.with_db(db::list_noted_videos);
+        let editing = self.note.as_ref().map(|note| note.video.video_id.as_str());
+        let page = &mut self.notes_page;
+        match read {
+            Some(Ok(list)) => page.set_rows(list),
+            Some(Err(err)) => page.rows = Load::Failed(format!("Couldn’t read your notes: {err}")),
+            None => page.rows = Load::Failed("Couldn’t open the notes database".to_string()),
+        }
+        let found = page
+            .selected
+            .as_deref()
+            .and_then(|id| page.row(id))
+            .map(|row| row.item.video.clone());
+        match found {
+            Some(video) => page.selected_video = Some(video),
+            // A note emptied while it is open drops out of the list; it stays
+            // open so the next words have somewhere to go.
+            None if page.selected_video.is_some() && page.selected.as_deref() == editing => {}
+            None => {
+                page.selected = None;
+                page.selected_video = None;
+            }
+        }
+        self.load_note_moments();
+    }
+
+    fn load_note_moments(&mut self) {
+        let moments = match self.notes_page.selected.as_deref() {
+            Some(id) => self.with_db(|conn| db::list_notes(conn, id)).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        self.notes_page.moments = moments;
+    }
+
+    fn select_note(&mut self, video_id: Option<&str>) {
+        if self.notes_page.selected.as_deref() == video_id {
+            return;
+        }
+        self.flush_note();
+        let page = &mut self.notes_page;
+        page.delete_armed = false;
+        page.selected = video_id.map(str::to_string);
+        page.selected_video = video_id.and_then(|id| page.row(id)).map(|row| row.item.video.clone());
+        self.load_note_moments();
+    }
+
+    fn view_notes(&mut self, ui: &mut Ui) {
+        t::h1(ui, "Notes");
+        t::sub(ui, "Markdown notes and moments for any video · kept on this machine");
+        ui.add_space(14.0);
+        match &self.notes_page.rows {
+            Load::Idle | Load::Loading => {
+                ui.spinner();
+                return;
+            }
+            Load::Failed(err) => {
+                ui.label(RichText::new(err).size(12.5).color(t::DANGER));
+                return;
+            }
+            Load::Ready(rows) if rows.is_empty() && self.notes_page.selected_video.is_none() => {
+                self.empty_block(
+                    ui,
+                    "No notes yet",
+                    "Open a video and press “Write a note” under it for a Markdown note, or use its Notes \
+                     button to pin a line to a moment. Every video you write about gathers here.",
+                );
+                return;
+            }
+            Load::Ready(_) => {}
+        }
+
+        let width = ui.available_width();
+        let wide = width >= NOTES_TWO_PANE_WIDTH;
+        // Taken out for the frame and put back, so the open video is not
+        // cloned on every frame.
+        let selected = self.notes_page.selected_video.take();
+        let action = match (&selected, wide) {
+            (Some(video), false) => {
+                let mut back = false;
+                if ui.link(RichText::new("← All notes").size(13.0).color(ui.visuals().hyperlink_color)).clicked() {
+                    back = true;
+                }
+                ui.add_space(10.0);
+                let action = self.note_detail(ui, video);
+                if back { Some(NoteDetailAction::Back) } else { action }
+            }
+            (_, false) => {
+                self.notes_list(ui);
+                None
+            }
+            (selected, true) => {
+                let list_width = (width * 0.42).clamp(340.0, 440.0);
+                let mut action = None;
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(Vec2::new(list_width, 0.0), Layout::top_down(Align::Min), |ui| {
+                        ui.set_width(list_width);
+                        self.notes_list(ui);
+                    });
+                    ui.add_space(20.0);
+                    let rest = ui.available_width();
+                    ui.allocate_ui_with_layout(Vec2::new(rest, 0.0), Layout::top_down(Align::Min), |ui| {
+                        ui.set_width(rest);
+                        match selected {
+                            Some(video) => action = self.note_detail(ui, video),
+                            None => {
+                                t::panel_frame().show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(RichText::new("Pick a video").size(14.5).strong());
+                                    ui.label(
+                                        RichText::new("Its Markdown note, tags and moments open here.")
+                                            .size(12.0)
+                                            .color(t::dim_2()),
+                                    );
+                                });
+                            }
+                        }
+                    });
+                });
+                action
+            }
+        };
+        // Selecting a row this frame chose another video; that one stays.
+        if self.notes_page.selected_video.is_none()
+            && self.notes_page.selected.as_deref() == selected.as_ref().map(|video| video.video_id.as_str())
+        {
+            self.notes_page.selected_video = selected;
+        }
+        if let Some(action) = action {
+            self.note_detail_action(action);
+        }
+    }
+
+    /// The search field, the tag filters and the rows.
+    fn notes_list(&mut self, ui: &mut Ui) {
+        let page = &mut self.notes_page;
+        let search = ui.add(
+            egui::TextEdit::singleline(&mut page.query)
+                .id_salt("notes-search")
+                .hint_text("Search notes, titles, channels and tags")
+                .desired_width(f32::INFINITY)
+                .margin(Vec2::new(10.0, 7.0)),
+        );
+        if search.changed() {
+            page.refilter();
+        }
+        if !page.all_tags.is_empty() {
+            ui.add_space(8.0);
+            let mut toggle = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                for tag in &page.all_tags {
+                    let on = page.tags_on.iter().any(|wanted| wanted.eq_ignore_ascii_case(tag));
+                    if t::choice_chip(ui, on, tag).clicked() {
+                        toggle = Some(tag.clone());
+                    }
+                }
+            });
+            if let Some(tag) = toggle {
+                page.toggle_tag(tag);
+            }
+        }
+        ui.add_space(10.0);
+
+        let Load::Ready(rows) = &self.notes_page.rows else {
+            return;
+        };
+        let shown = &self.notes_page.shown;
+        if shown.is_empty() {
+            ui.label(RichText::new("No notes match.").size(12.5).color(t::dim()));
+            return;
+        }
+        ui.label(
+            RichText::new(if shown.len() == 1 { "1 video".to_string() } else { format!("{} videos", shown.len()) })
+                .size(11.5)
+                .color(t::dim_2()),
+        );
+        ui.add_space(4.0);
+        let selected = self.notes_page.selected.as_deref();
+        let mut clicked = None;
+        for &index in shown {
+            let Some(row) = rows.get(index) else {
+                continue;
+            };
+            let is_selected = selected == Some(row.item.video.video_id.as_str());
+            if self.note_row(ui, row, is_selected).clicked() {
+                clicked = Some(index);
+            }
+        }
+        if let Some(index) = clicked {
+            let id = self.notes_page.row_at(index).map(|row| row.item.video.video_id.clone());
+            self.select_note(id.as_deref());
+        }
+    }
+
+    /// One video on the Notes page: thumbnail, title, channel, how many moment
+    /// notes and when last edited, the note's first line and its tags.
+    fn note_row(&self, ui: &mut Ui, row: &NotesRow, selected: bool) -> egui::Response {
+        let width = ui.available_width();
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, NOTE_ROW_HEIGHT), Sense::click());
+        if selected || response.hovered() {
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(t::RADIUS),
+                if selected { t::panel_3() } else { t::panel_2() },
+            );
+        }
+        let thumb = Rect::from_min_size(
+            egui::pos2(rect.left() + 8.0, rect.center().y - 33.0),
+            Vec2::new(118.0, 66.0),
+        );
+        self.paint_thumb(ui, thumb, &row.item.video.video_id, "mq");
+        // The lines are centred on the thumbnail, so a row with only a title
+        // and a meta line does not hang from the top. Heights are the line
+        // heights of the sizes below, with their spacing.
+        let mut lines = 17.0 + 3.0 + 15.0;
+        if !row.excerpt.is_empty() {
+            lines += 3.0 + 16.0;
+        }
+        if !row.item.tags.is_empty() {
+            lines += 3.0 + 20.0;
+        }
+        let top = (rect.center().y - lines / 2.0).max(rect.top() + 4.0);
+        let text = Rect::from_min_max(
+            egui::pos2(thumb.right() + 12.0, top),
+            egui::pos2(rect.right() - 10.0, rect.bottom() - 4.0),
+        );
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(text).layout(Layout::top_down(Align::Min)));
+        child.spacing_mut().item_spacing.y = 3.0;
+        let title = if row.item.video.title.is_empty() { &row.item.video.video_id } else { &row.item.video.title };
+        child.add(egui::Label::new(RichText::new(title).size(13.5).color(t::text())).truncate().selectable(false));
+        child.add(egui::Label::new(RichText::new(&row.meta).size(11.3).color(t::dim_2())).truncate().selectable(false));
+        if !row.excerpt.is_empty() {
+            child.add(egui::Label::new(RichText::new(&row.excerpt).size(12.0).color(t::dim())).truncate().selectable(false));
+        }
+        if !row.item.tags.is_empty() {
+            child.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for tag in &row.item.tags {
+                    tag_label(ui, tag);
+                }
+            });
+        }
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    }
+
+    /// The open video's notes: its title, Open video and Delete notes, the
+    /// Markdown note with its tags, and the moment notes.
+    fn note_detail(&mut self, ui: &mut Ui, video: &db::NoteVideo) -> Option<NoteDetailAction> {
+        if self.note.as_ref().map(|note| note.video.video_id.as_str()) != Some(video.video_id.as_str()) {
+            self.open_note(video.clone());
+        }
+        let Some(mut note) = self.note.take() else {
+            return None;
+        };
+        note.shown = true;
+        // Every page's text fields sit on a panel here, so they take the
+        // darker fill, as on the Settings page.
+        let mut action = None;
+        let armed = self.notes_page.delete_armed;
+        let moments = &self.notes_page.moments;
+        t::panel_frame().inner_margin(Margin::same(18)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let title = if video.title.is_empty() { video.video_id.as_str() } else { video.title.as_str() };
+            ui.add(egui::Label::new(RichText::new(title).font(t::bold(18.0))).wrap());
+            if !video.channel_name.is_empty() {
+                ui.label(RichText::new(&video.channel_name).size(12.5).color(t::dim()));
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if t::accent_button(ui, "Open video").clicked() {
+                    action = Some(NoteDetailAction::Open(None));
+                }
+                if armed {
+                    if t::danger_button(ui, "Delete all notes for this video").clicked() {
+                        action = Some(NoteDetailAction::DeleteAll);
+                    }
+                    if t::quiet_button(ui, "Cancel").clicked() {
+                        action = Some(NoteDetailAction::Disarm);
+                    }
+                } else if t::danger_button(ui, "Delete notes").clicked() {
+                    action = Some(NoteDetailAction::Arm);
+                }
+            });
+            ui.add_space(16.0);
+            if let Some(url) = draw_note(ui, &mut note) {
+                action = Some(NoteDetailAction::Link(url));
+            }
+            ui.add_space(18.0);
+            if moments.is_empty() {
+                ui.label(RichText::new("Moments").font(t::semibold(13.5)));
+                ui.label(
+                    RichText::new("None yet. On the video's page, the Notes button pins a line to the current moment.")
+                        .size(11.8)
+                        .color(t::dim_2()),
+                );
+            } else {
+                let (seek, delete) = moment_rows(ui, moments);
+                if let Some(seconds) = seek {
+                    action = Some(NoteDetailAction::Open(Some(seconds)));
+                }
+                if let Some(id) = delete {
+                    action = Some(NoteDetailAction::DeleteMoment(id));
+                }
+            }
+        });
+        self.note = Some(note);
+        action
+    }
+
+    fn note_detail_action(&mut self, action: NoteDetailAction) {
+        let Some(video) = self.notes_page.selected_video.clone() else {
+            return;
+        };
+        match action {
+            NoteDetailAction::Back => self.select_note(None),
+            NoteDetailAction::Arm => self.notes_page.delete_armed = true,
+            NoteDetailAction::Disarm => self.notes_page.delete_armed = false,
+            NoteDetailAction::Link(url) => self.follow_note_link(&url),
+            NoteDetailAction::Open(at) => {
+                let card = self.find_card(&video.video_id).unwrap_or_else(|| {
+                    Self::stored_card(&video.video_id, &video.title, &video.channel_id, &video.channel_name, 0)
+                });
+                self.open_video_at(&card, at);
+            }
+            NoteDetailAction::DeleteMoment(id) => {
+                if let Some(Err(err)) = self.with_db(|conn| db::delete_note(conn, &id)) {
+                    eprintln!("[notes] could not delete a moment note: {err}");
+                    self.toast("Couldn’t delete that note");
+                }
+                if self.notes_for == video.video_id {
+                    self.notes_for.clear();
+                }
+                self.reload_notes_page();
+            }
+            NoteDetailAction::DeleteAll => {
+                match self.with_db(|conn| db::delete_video_notes(conn, &video.video_id)) {
+                    Some(Ok(())) => {
+                        // Dropped without writing: what it holds was just deleted.
+                        if self.note.as_ref().is_some_and(|note| note.video.video_id == video.video_id) {
+                            self.note = None;
+                        }
+                        if self.notes_for == video.video_id {
+                            self.notes_for.clear();
+                        }
+                        self.notes_page.selected = None;
+                        self.notes_page.selected_video = None;
+                        self.notes_page.delete_armed = false;
+                        self.reload_notes_page();
+                        self.toast("Notes deleted");
+                    }
+                    Some(Err(err)) => {
+                        eprintln!("[notes] could not delete a video's notes: {err}");
+                        self.toast("Couldn’t delete these notes");
+                    }
+                    None => self.toast("Couldn’t open the notes database"),
+                }
             }
         }
     }
@@ -7496,6 +8096,8 @@ impl App {
                         self.watch_chapters(ui, &card);
                         ui.add_space(10.0);
                     }
+                    self.watch_note_panel(ui, &card, playing_this);
+                    ui.add_space(10.0);
                     self.watch_summary(ui, &card);
                     if show_comments {
                         ui.add_space(10.0);
@@ -10981,6 +11583,7 @@ impl eframe::App for App {
                             Route::Watch(id) => self.view_watch(ui, id),
                             Route::History => self.view_history(ui),
                             Route::Downloads => self.view_downloads(ui),
+                            Route::Notes => self.view_notes(ui),
                             Route::Stats => self.view_stats(ui),
                             Route::Settings => self.view_settings(ui),
                             Route::SignIn => {}
@@ -11012,6 +11615,7 @@ impl eframe::App for App {
             ctx.set_cursor_icon(egui::CursorIcon::None);
         }
         self.sync_hover_preview();
+        self.tick_note(ctx);
         self.suggestions_layer(ctx);
         self.toast_layer(ctx);
         self.drive_sign_in(ctx, window);
@@ -11023,6 +11627,9 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // First, while everything else is still standing: the last words
+        // typed must not wait for the autosave pause.
+        self.flush_note();
         self.close_sign_in_now();
         self.flush_watch();
         self.stop_downloads();
@@ -11299,6 +11906,504 @@ fn settings_tab_chip(ui: &mut Ui, selected: bool, label: &str) -> egui::Response
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// The width from which the Notes page shows its list and the open note side
+/// by side; narrower, the note takes the page with a way back.
+const NOTES_TWO_PANE_WIDTH: f32 = 860.0;
+/// The width from which a note can show its text and rendering side by side.
+const NOTE_SPLIT_MIN_WIDTH: f32 = 680.0;
+const NOTE_ROW_HEIGHT: f32 = 92.0;
+/// A rendered note's body text: a shade under the white of its headings and
+/// bold words, so those stand out.
+const NOTE_BODY_TEXT: Color32 = Color32::from_rgb(0xd0, 0xd5, 0xdc);
+const NOTE_HINT: &str = "Write in Markdown: # Heading, - list, - [ ] task, **bold**, [link](https://…), > quote, ``` code";
+
+/// Which face of a note the editor shows.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum NoteView {
+    Edit,
+    Preview,
+    /// The text and its rendering next to each other, when there is room.
+    Split,
+}
+
+/// Whether the note on screen has reached the database.
+enum NoteSave {
+    /// Just read: nothing to report.
+    Idle,
+    Saved,
+    /// The last write failed. Holds the database's reason, never the note.
+    Failed(String),
+}
+
+/// The Markdown note open on the watch page or the Notes page. There is one at
+/// a time; opening another video's note writes this one first.
+struct NoteEditor {
+    video: db::NoteVideo,
+    body: String,
+    tags: Vec<String>,
+    tag_draft: String,
+    view: NoteView,
+    /// Edits not yet written, and when the last one was made.
+    dirty: bool,
+    edited: Instant,
+    save: NoteSave,
+    /// False when the stored note could not be read: typing would then
+    /// overwrite a note the user cannot see, so the editor is not offered.
+    readable: bool,
+    /// What the preview draws, rebuilt when the text changes rather than on
+    /// every frame.
+    preview: String,
+    preview_stale: bool,
+    markdown: egui_commonmark::CommonMarkCache,
+    /// Drawn this frame. A note that was not is being left, and is written at
+    /// once.
+    shown: bool,
+    /// The watch page folds an empty note into a "Write a note" button.
+    open: bool,
+    /// Put the cursor in the text on the next frame.
+    focus: bool,
+}
+
+impl NoteEditor {
+    fn new(video: db::NoteVideo, page: Option<db::NotePage>) -> Self {
+        let (body, tags) = page.map(|page| (page.body, page.tags)).unwrap_or_default();
+        let written = !body.trim().is_empty();
+        Self {
+            video,
+            open: written || !tags.is_empty(),
+            // A note with words opens to be read; an empty one to be written.
+            view: if written { NoteView::Preview } else { NoteView::Edit },
+            body,
+            tags,
+            tag_draft: String::new(),
+            dirty: false,
+            edited: Instant::now(),
+            save: NoteSave::Idle,
+            readable: true,
+            preview: String::new(),
+            preview_stale: true,
+            markdown: egui_commonmark::CommonMarkCache::default(),
+            shown: false,
+            focus: false,
+        }
+    }
+
+    fn unreadable(video: db::NoteVideo, reason: String) -> Self {
+        let mut note = Self::new(video, None);
+        note.readable = false;
+        note.open = true;
+        note.save = NoteSave::Failed(reason);
+        note
+    }
+
+    fn changed(&mut self) {
+        self.dirty = true;
+        self.edited = Instant::now();
+        self.preview_stale = true;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.body.trim().is_empty() && self.tags.is_empty()
+    }
+}
+
+/// One row of the Notes page, with what it shows and searches by worked out
+/// once when the list is read.
+struct NotesRow {
+    item: db::NotedVideo,
+    search: String,
+    excerpt: String,
+    /// Channel, moment count and when last edited, as one line.
+    meta: String,
+}
+
+/// The Notes page's own state: the rows, the search and tag filters, and the
+/// video whose notes are open.
+struct NotesPage {
+    rows: Load<Vec<NotesRow>>,
+    query: String,
+    tags_on: Vec<String>,
+    /// Every tag in use, for the filter chips.
+    all_tags: Vec<String>,
+    /// Which rows pass the filters, worked out when they change.
+    shown: Vec<usize>,
+    selected: Option<String>,
+    selected_video: Option<db::NoteVideo>,
+    moments: Vec<db::VideoNote>,
+    delete_armed: bool,
+}
+
+impl Default for NotesPage {
+    fn default() -> Self {
+        Self {
+            rows: Load::Idle,
+            query: String::new(),
+            tags_on: Vec::new(),
+            all_tags: Vec::new(),
+            shown: Vec::new(),
+            selected: None,
+            selected_video: None,
+            moments: Vec::new(),
+            delete_armed: false,
+        }
+    }
+}
+
+impl NotesPage {
+    fn set_rows(&mut self, list: Vec<db::NotedVideo>) {
+        let mut all_tags: Vec<String> = Vec::new();
+        let rows: Vec<NotesRow> = list
+            .into_iter()
+            .map(|item| {
+                for tag in &item.tags {
+                    if !all_tags.iter().any(|kept| kept.eq_ignore_ascii_case(tag)) {
+                        all_tags.push(tag.clone());
+                    }
+                }
+                let search = notes::search_text(&item.video.title, &item.video.channel_name, &item.body, &item.tags);
+                let excerpt = notes::excerpt(&item.body, notes::EXCERPT_CHARS);
+                let meta = note_row_meta(&item);
+                NotesRow { item, search, excerpt, meta }
+            })
+            .collect();
+        all_tags.sort_by_key(|tag| tag.to_lowercase());
+        // A filter on a tag no note carries any more would hide everything.
+        self.tags_on.retain(|wanted| all_tags.iter().any(|tag| tag.eq_ignore_ascii_case(wanted)));
+        self.all_tags = all_tags;
+        self.rows = Load::Ready(rows);
+        self.refilter();
+    }
+
+    fn refilter(&mut self) {
+        self.shown = match &self.rows {
+            Load::Ready(rows) => rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| notes::matches(&row.search, &row.item.tags, &self.query, &self.tags_on))
+                .map(|(index, _)| index)
+                .collect(),
+            _ => Vec::new(),
+        };
+    }
+
+    fn toggle_tag(&mut self, tag: String) {
+        if let Some(at) = self.tags_on.iter().position(|wanted| wanted.eq_ignore_ascii_case(&tag)) {
+            self.tags_on.remove(at);
+        } else {
+            self.tags_on.push(tag);
+        }
+        self.refilter();
+    }
+
+    fn row(&self, video_id: &str) -> Option<&NotesRow> {
+        self.rows.ready()?.iter().find(|row| row.item.video.video_id == video_id)
+    }
+
+    fn row_at(&self, index: usize) -> Option<&NotesRow> {
+        self.rows.ready()?.get(index)
+    }
+}
+
+/// What a click in the open note on the Notes page asked for.
+enum NoteDetailAction {
+    Back,
+    Open(Option<f64>),
+    Arm,
+    Disarm,
+    DeleteAll,
+    DeleteMoment(String),
+    Link(String),
+}
+
+fn note_video(card: &VideoCard) -> db::NoteVideo {
+    db::NoteVideo {
+        video_id: card.id.clone(),
+        title: card.title.clone(),
+        channel_id: card.channel_id.clone(),
+        channel_name: card.channel_name.clone(),
+    }
+}
+
+fn note_row_meta(item: &db::NotedVideo) -> String {
+    let mut parts = Vec::new();
+    if !item.video.channel_name.is_empty() {
+        parts.push(item.video.channel_name.clone());
+    }
+    match item.moments {
+        0 => {}
+        1 => parts.push("1 moment".to_string()),
+        n => parts.push(format!("{n} moments")),
+    }
+    if item.edited_at > 0 {
+        parts.push(format!("edited {}", t::format_relative(item.edited_at)));
+    }
+    parts.join(" · ")
+}
+
+/// A note's view switch, save state, tags, and its text or rendering. Returns
+/// a link clicked in the rendering, for the app to judge; the click itself
+/// opens nothing.
+fn draw_note(ui: &mut Ui, note: &mut NoteEditor) -> Option<String> {
+    if !note.readable {
+        note_status(ui, note);
+        return None;
+    }
+    let split_fits = ui.available_width() >= NOTE_SPLIT_MIN_WIDTH;
+    // Side by side, chosen in a wide window, reads as Edit in a narrow one
+    // and comes back when there is room again.
+    let view = if note.view == NoteView::Split && !split_fits { NoteView::Edit } else { note.view };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for (choice, label) in [
+            (NoteView::Edit, "Edit"),
+            (NoteView::Preview, "Preview"),
+            (NoteView::Split, "Side by side"),
+        ] {
+            if choice == NoteView::Split && !split_fits {
+                continue;
+            }
+            if t::choice_chip(ui, view == choice, label).clicked() {
+                note.view = choice;
+                note.focus = choice != NoteView::Preview;
+            }
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| note_status(ui, note));
+    });
+    ui.add_space(10.0);
+    note_tags(ui, note);
+    ui.add_space(10.0);
+    let mut clicked = None;
+    match view {
+        NoteView::Edit => note_text(ui, note),
+        NoteView::Preview => clicked = note_preview(ui, note),
+        NoteView::Split => {
+            ui.columns(2, |columns| {
+                note_text(&mut columns[0], note);
+                clicked = note_preview(&mut columns[1], note);
+            });
+        }
+    }
+    clicked
+}
+
+/// "Saving…" while edits wait, "Saved" once written, and a failure in red.
+fn note_status(ui: &mut Ui, note: &NoteEditor) {
+    let (text, color) = match &note.save {
+        NoteSave::Failed(reason) => (reason.as_str(), t::DANGER),
+        _ if note.dirty => ("Saving…", t::dim_2()),
+        NoteSave::Saved => ("Saved", t::dim_2()),
+        NoteSave::Idle => return,
+    };
+    ui.label(RichText::new(text).size(11.5).color(color));
+}
+
+/// The tag chips, each removed by a click, and a field that adds what is
+/// typed on Enter.
+fn note_tags(ui: &mut Ui, note: &mut NoteEditor) {
+    let mut remove = None;
+    let mut added = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+        for (index, tag) in note.tags.iter().enumerate() {
+            if tag_chip(ui, tag).on_hover_text("Remove this tag").clicked() {
+                remove = Some(index);
+            }
+        }
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut note.tag_draft)
+                .id_salt(("note-tag", &note.video.video_id))
+                .hint_text(if note.tags.is_empty() { "Add tags…" } else { "Add a tag…" })
+                .desired_width(130.0)
+                .margin(Vec2::new(8.0, 4.0)),
+        );
+        if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+            added = notes::add_tags(&mut note.tags, &note.tag_draft);
+            note.tag_draft.clear();
+            // Back into the field, so the next tag is typed straight away.
+            field.request_focus();
+        }
+    });
+    if let Some(index) = remove {
+        note.tags.remove(index);
+    }
+    if added || remove.is_some() {
+        note.changed();
+    }
+}
+
+/// The Markdown source, in a monospace face with room between the lines. Tab
+/// indents (Shift+Tab takes it back) instead of leaving the field.
+fn note_text(ui: &mut Ui, note: &mut NoteEditor) {
+    let font = FontId::monospace(13.5);
+    let color = t::text();
+    let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
+        // egui's own layouter copies the text the same way; the galley is
+        // cached, so an unchanged note is not laid out again.
+        let mut job = egui::text::LayoutJob::single_section(
+            text.as_str().to_owned(),
+            egui::TextFormat {
+                font_id: font.clone(),
+                color,
+                line_height: Some(21.0),
+                ..Default::default()
+            },
+        );
+        job.wrap.max_width = wrap_width;
+        ui.fonts(|fonts| fonts.layout_job(job))
+    };
+    let response = ui.add(
+        egui::TextEdit::multiline(&mut note.body)
+            .id_salt(("note-text", &note.video.video_id))
+            .hint_text(NOTE_HINT)
+            .desired_width(f32::INFINITY)
+            .desired_rows(12)
+            .lock_focus(true)
+            .margin(Vec2::new(12.0, 10.0))
+            .layouter(&mut layouter),
+    );
+    if note.focus {
+        response.request_focus();
+        note.focus = false;
+    }
+    if response.changed() {
+        note.changed();
+    }
+}
+
+fn note_preview(ui: &mut Ui, note: &mut NoteEditor) -> Option<String> {
+    if note.preview_stale {
+        note.preview = notes::without_images(&note.body).into_owned();
+        note.preview_stale = false;
+    }
+    if note.body.trim().is_empty() {
+        ui.label(
+            RichText::new("Nothing written yet. Switch to Edit to start.")
+                .size(12.5)
+                .color(t::dim_2()),
+        );
+        return None;
+    }
+    show_markdown(ui, &mut note.markdown, &note.preview)
+}
+
+/// Draws Markdown in the app's look and returns a link clicked in it. The
+/// renderer asks egui to open links itself; those requests are taken back
+/// here so only links the app accepts are ever opened.
+fn show_markdown(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, text: &str) -> Option<String> {
+    let before = ui.ctx().output(|output| output.commands.len());
+    ui.scope(|ui| {
+        let visuals = ui.visuals_mut();
+        // The app pins every text to one colour, which made **bold** (egui's
+        // "strong" is a colour, not a weight) look like the words around it
+        // and left links white. Here body text is a shade softer than strong
+        // text and headings, and links take the link colour.
+        visuals.override_text_color = None;
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, NOTE_BODY_TEXT);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+        // The code block's fill; on a panel the default is the panel itself.
+        visuals.extreme_bg_color = t::bg();
+        visuals.code_bg_color = t::panel_3();
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, t::line());
+        // Checkbox boxes rest in this fill, which vanished on a panel, and
+        // the app's rounding made them circles.
+        visuals.widgets.inactive.bg_fill = t::line();
+        visuals.widgets.inactive.weak_bg_fill = t::line();
+        for widget in [
+            &mut visuals.widgets.noninteractive,
+            &mut visuals.widgets.inactive,
+            &mut visuals.widgets.hovered,
+            &mut visuals.widgets.active,
+        ] {
+            widget.corner_radius = CornerRadius::same(t::RADIUS_SMALL);
+        }
+        let style = ui.style_mut();
+        // Links are laid out top-aligned by the renderer; the words around
+        // them follow, or a link sits higher than its sentence.
+        style.override_text_valign = Some(Align::Min);
+        style.spacing.item_spacing.y = 7.0;
+        style.text_styles.insert(egui::TextStyle::Heading, t::bold(21.0));
+        style.text_styles.insert(egui::TextStyle::Monospace, FontId::monospace(13.0));
+        egui_commonmark::CommonMarkViewer::new().show(ui, cache, text);
+    });
+    ui.ctx().output_mut(|output| {
+        let at = before.min(output.commands.len());
+        let mut clicked = None;
+        for command in output.commands.split_off(at) {
+            match command {
+                egui::OutputCommand::OpenUrl(open) => clicked = Some(open.url),
+                other => output.commands.push(other),
+            }
+        }
+        clicked
+    })
+}
+
+/// A tag on a note being edited: a pill a click removes.
+fn tag_chip(ui: &mut Ui, tag: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            RichText::new(format!("{tag}  ×")).font(t::medium(11.5)).color(t::text()),
+        )
+        .fill(t::panel_3())
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(11))
+        .min_size(Vec2::new(0.0, 24.0)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A tag shown on a row of the Notes page: read only.
+fn tag_label(ui: &mut Ui, tag: &str) {
+    egui::Frame::NONE
+        .fill(Color32::from_white_alpha(10))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(7, 1))
+        .show(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new(tag).size(10.8).color(t::dim())).selectable(false));
+        });
+}
+
+/// A video's moment notes: the time opens the video there, × deletes the note.
+/// Returns the time clicked and the note to delete.
+fn moment_rows(ui: &mut Ui, moments: &[db::VideoNote]) -> (Option<f64>, Option<String>) {
+    let mut seek = None;
+    let mut delete = None;
+    ui.label(RichText::new("Moments").font(t::semibold(13.5)));
+    ui.add_space(4.0);
+    let right = ui.max_rect().right();
+    for moment in moments {
+        ui.horizontal_top(|ui| {
+            let time = RichText::new(t::format_clock(moment.seconds))
+                .font(t::semibold(12.5))
+                .color(ui.visuals().hyperlink_color);
+            if ui.link(time).on_hover_text("Play from here").clicked() {
+                seek = Some(moment.seconds);
+            }
+            // The text wraps short of the row's end, where × always sits.
+            let room = (right - ui.cursor().left() - 30.0).max(60.0);
+            let top = ui.cursor().top();
+            ui.allocate_ui_with_layout(Vec2::new(room, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_max_width(room);
+                ui.add(egui::Label::new(RichText::new(&moment.note).size(12.5)).wrap());
+            });
+            let cross = Rect::from_min_size(egui::pos2(right - 22.0, top - 4.0), Vec2::new(22.0, 18.0));
+            let button = egui::Button::new(RichText::new("×").size(14.0).color(t::dim_2())).frame(false);
+            if ui.put(cross, button).on_hover_text("Delete this note").clicked() {
+                delete = Some(moment.id.clone());
+            }
+        });
+    }
+    (seek, delete)
+}
+
+/// The video `RUSTTUBE_START=notes:<id>` opens the Notes page on.
+fn start_notes_video(value: &str) -> Option<String> {
+    match value.trim().split_once(':') {
+        Some(("notes", id)) if rusttube_youtube::is_video_id(id) => Some(id.to_string()),
+        _ => None,
+    }
+}
+
 /// The Settings tab `RUSTTUBE_START=settings:<tab>` names, such as
 /// `settings:ai`. Plain `settings` names none, and the page opens on its
 /// remembered tab.
@@ -11321,11 +12426,13 @@ fn start_route(value: &str) -> Option<Route> {
         }
         Some(("video", id)) if rusttube_youtube::is_video_id(id) => Some(Route::Watch(id.to_string())),
         Some(("settings", tab)) if SettingsTab::from_id(tab).is_some() => Some(Route::Settings),
+        Some(("notes", id)) if rusttube_youtube::is_video_id(id) => Some(Route::Notes),
         Some(_) => None,
         None => match value {
             "settings" => Some(Route::Settings),
             "history" => Some(Route::History),
             "downloads" => Some(Route::Downloads),
+            "notes" => Some(Route::Notes),
             "saved" => Some(Route::Saved),
             "playlists" => Some(Route::Playlists),
             "stats" => Some(Route::Stats),
@@ -11851,8 +12958,20 @@ mod tests {
         assert!(start_route(" settings ") == Some(Route::Settings));
         assert!(start_route("signin") == Some(Route::SignIn));
         assert!(start_route("signin:x").is_none());
+        assert!(start_route("notes") == Some(Route::Notes));
+        assert!(start_route(&format!("notes:{video}")) == Some(Route::Notes));
+        assert!(start_route("notes:not-an-id").is_none());
         for tab in ["playback", "interface", "account", "library", "ai"] {
             assert!(start_route(&format!("settings:{tab}")) == Some(Route::Settings), "{tab}");
+        }
+    }
+
+    #[test]
+    fn the_start_route_opens_the_notes_of_the_video_it_names() {
+        assert_eq!(start_notes_video("notes:dQw4w9WgXcQ").as_deref(), Some("dQw4w9WgXcQ"));
+        assert_eq!(start_notes_video(" notes:dQw4w9WgXcQ ").as_deref(), Some("dQw4w9WgXcQ"));
+        for value in ["notes", "notes:", "notes:short", "video:dQw4w9WgXcQ"] {
+            assert_eq!(start_notes_video(value), None, "{value:?}");
         }
     }
 
