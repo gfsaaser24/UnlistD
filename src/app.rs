@@ -1633,6 +1633,8 @@ pub struct App {
     /// Content rect of the page, used to keep the destination hidden while a
     /// transition is in flight.
     page_rect: Option<Rect>,
+    /// The measuring mode `RUSTTUBE_BENCH` turns on; `None` otherwise.
+    bench: Option<crate::bench::Bench>,
     /// Optional thumbnail-to-player expand animation.
     watch_zoom: bool,
     /// Close the drawer after navigating from it, and keep it closed until the
@@ -1779,7 +1781,8 @@ impl App {
         if let Some(parent) = db_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let conn = db::open(&db_path).expect("Could not open the RustTube database");
+        let mut conn = db::open(&db_path).expect("Could not open the RustTube database");
+        crate::bench::seed_from_env(&mut conn);
         let device = db::device_id(&conn).unwrap_or_else(|_| "unknown".to_string());
         // No download survives the app: what the last session left waiting or
         // running is listed as interrupted, with Retry.
@@ -1990,6 +1993,7 @@ impl App {
             sidebar_started: Instant::now(),
             anim_speed,
             page_rect: None,
+            bench: crate::bench::Bench::from_env(),
             watch_zoom,
             drawer_hold: false,
             opening: None,
@@ -13273,6 +13277,9 @@ fn sign_in_timing(line: &str) {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, window: &mut eframe::Frame) {
+        if let Some(bench) = self.bench.as_mut() {
+            bench.frame_start(ctx, window.info().cpu_usage);
+        }
         while let Ok(message) = self.rx.try_recv() {
             self.handle(message);
         }
@@ -13468,6 +13475,9 @@ impl eframe::App for App {
             // The launch import starts at the next frame.
             self.frames_drawn = 1;
             ctx.request_repaint();
+        }
+        if let Some(bench) = self.bench.as_mut() {
+            bench.frame_end(ctx);
         }
     }
 

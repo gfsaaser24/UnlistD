@@ -1030,7 +1030,9 @@ impl Inner {
                     data: ptr::null_mut(),
                 },
             ];
+            let timer = crate::bench::render_timer();
             let rc = mpv_render_context_render(state.ctx, params.as_mut_ptr());
+            crate::bench::render_done(timer);
             if rc < 0 {
                 eprintln!("embed: mpv render failed ({rc})");
             } else {

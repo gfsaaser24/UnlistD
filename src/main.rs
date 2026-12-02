@@ -2,6 +2,7 @@
 
 mod account_import;
 mod app;
+mod bench;
 mod db;
 mod downloads;
 mod embed;
@@ -21,6 +22,7 @@ use app::App;
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
+    bench::mark_start();
     // Draw the app into the titlebar area: the top bar becomes the window
     // chrome. The macOS traffic lights start hidden and are revealed when the
     // pointer comes near them; on Windows the OS cannot hide just the caption
@@ -81,11 +83,13 @@ fn round_window_corners(cc: &eframe::CreationContext<'_>) {
     }
 }
 
-/// The window's first size: 1200 by 740, or for a capture the size
-/// `RUSTTUBE_WINDOW=<width>x<height>` names, so a frame can be taken at the
-/// smallest and at a large size. The minimum size still applies.
+/// The window's first size: 1200 by 740, or for a capture or a benchmark
+/// run the size `RUSTTUBE_WINDOW=<width>x<height>` names, so a frame can be
+/// taken at the smallest and at a large size and a benchmark always draws
+/// the same. The minimum size still applies.
 fn window_size() -> [f32; 2] {
     std::env::var_os("RUSTTUBE_SHOT")
+        .or_else(|| std::env::var_os("RUSTTUBE_BENCH"))
         .and_then(|_| std::env::var("RUSTTUBE_WINDOW").ok())
         .and_then(|value| {
             let (width, height) = value.trim().split_once('x')?;
