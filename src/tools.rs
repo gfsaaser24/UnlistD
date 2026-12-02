@@ -39,17 +39,29 @@ fn mended_path(
 }
 
 /// Whether the folder, or a folder above it, is a symbolic link or a junction.
-/// A folder that cannot be looked at counts as one, so that it is resolved or
-/// left out rather than handed to a helper program as it is.
+/// A folder Windows refuses to look at because a link on the way is not
+/// trusted counts as one, so that it is resolved or left out; one that cannot
+/// be looked at for another reason (a network drive that is offline, a folder
+/// the user may not read) stays on PATH as it was.
 fn through_a_link(dir: &Path) -> bool {
     if !dir.is_absolute() {
         return false;
     }
-    dir.ancestors().filter(|part| part.parent().is_some()).any(|part| match std::fs::symlink_metadata(part) {
-        Ok(meta) => meta.file_type().is_symlink(),
-        // A folder that is not there is harmless on PATH.
-        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
-    })
+    dir.ancestors()
+        .filter(|part| part.parent().is_some())
+        .any(|part| match std::fs::symlink_metadata(part) {
+            Ok(meta) => meta.file_type().is_symlink(),
+            Err(err) => refused_for_a_link(&err),
+        })
+}
+
+/// "The path cannot be traversed because it contains an untrusted mount
+/// point": what Windows answers, instead of looking, in a process that only
+/// follows links it trusts.
+const ERROR_UNTRUSTED_MOUNT_POINT: i32 = 448;
+
+fn refused_for_a_link(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(ERROR_UNTRUSTED_MOUNT_POINT)
 }
 
 /// The folder a linked folder leads to, in the plain form PATH takes.
@@ -58,12 +70,17 @@ fn resolved(dir: &Path) -> Option<PathBuf> {
 }
 
 /// A path without the `\\?\` that Windows puts in front of a resolved one:
-/// programs that search PATH do not all understand it. A network path keeps
-/// its long form, which has no plain equivalent that is safe to rebuild here.
+/// programs that search PATH do not all understand it. `\\?\C:\x` becomes
+/// `C:\x` and `\\?\UNC\server\share\x` becomes `\\server\share\x`; any other
+/// long form (a volume with no drive letter) is kept as it is.
 fn plain(path: PathBuf) -> PathBuf {
     let Some(text) = path.to_str() else { return path };
-    match text.strip_prefix(r"\\?\") {
-        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+    let Some(rest) = text.strip_prefix(r"\\?\") else { return path };
+    if rest.as_bytes().get(1) == Some(&b':') {
+        return PathBuf::from(rest);
+    }
+    match rest.get(..4) {
+        Some(unc) if unc.eq_ignore_ascii_case(r"UNC\") => PathBuf::from(format!(r"\\{}", &rest[4..])),
         _ => path,
     }
 }
@@ -301,11 +318,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// PATH can hold relative entries and empty ones, which mean "wherever the
-    /// app was started from". A program found that way has no absolute path,
-    /// and that folder is not one the user chose to run programs from. Tests
-    /// run in the package folder, so its `Cargo.toml` is the file a relative
-    /// search would find.
     #[test]
     fn a_linked_folder_on_path_is_replaced_by_where_it_leads() {
         let dirs = ["/bin", "/apps/current/bin", "/usr/bin"].map(PathBuf::from);
@@ -332,10 +344,41 @@ mod tests {
     }
 
     #[test]
-    fn a_resolved_drive_path_loses_its_long_prefix_and_a_network_path_keeps_it() {
+    fn a_resolved_path_loses_its_long_prefix_on_a_drive_and_on_a_network_share() {
         assert_eq!(plain(PathBuf::from(r"\\?\C:\Tools\bin")), PathBuf::from(r"C:\Tools\bin"));
-        assert_eq!(plain(PathBuf::from(r"\\?\UNC\server\share")), PathBuf::from(r"\\?\UNC\server\share"));
+        assert_eq!(plain(PathBuf::from(r"\\?\C:\Wérkzeug\bin")), PathBuf::from(r"C:\Wérkzeug\bin"));
+        // A linked folder on a mapped network drive resolves to its share.
+        assert_eq!(plain(PathBuf::from(r"\\?\UNC\server\share\bin")), PathBuf::from(r"\\server\share\bin"));
+        // A volume with no drive letter has no plain form.
+        let volume = PathBuf::from(r"\\?\Volume{1b3c5d7e-0000-0000-0000-100000000000}\bin");
+        assert_eq!(plain(volume.clone()), volume);
         assert_eq!(plain(PathBuf::from(r"C:\Tools\bin")), PathBuf::from(r"C:\Tools\bin"));
+    }
+
+    /// Only Windows' refusal to follow an untrusted link marks a folder as
+    /// reached through one. Any other failure to look at it (an offline network
+    /// drive, no permission) leaves it on PATH, as it was before PATH was mended.
+    #[test]
+    fn only_an_untrusted_mount_point_counts_as_a_link_when_a_folder_cannot_be_looked_at() {
+        assert!(refused_for_a_link(&std::io::Error::from_raw_os_error(448)));
+        assert!(!refused_for_a_link(&std::io::Error::from_raw_os_error(5))); // access denied
+        assert!(!refused_for_a_link(&std::io::Error::from_raw_os_error(53))); // network path not found
+        assert!(!refused_for_a_link(&std::io::ErrorKind::NotFound.into()));
+    }
+
+    /// Mending reads PATH apart and writes it back: what nothing changed must
+    /// come back meaning the same, including a quoted entry with a `;` in it,
+    /// a trailing backslash, an empty entry and a name that is not ASCII.
+    #[cfg(windows)]
+    #[test]
+    fn a_path_with_nothing_linked_is_written_back_the_same() {
+        let path = std::ffi::OsString::from(r#"C:\Tools\;"C:\Odd;Name\bin";;C:\Wérkzeug\bin;relative"#);
+        let mended = mended_path(std::env::split_paths(&path), |_| false, |_| None);
+        let joined = std::env::join_paths(mended).unwrap();
+        let again: Vec<PathBuf> = std::env::split_paths(&joined).collect();
+        let first: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        assert_eq!(again, first);
+        assert_eq!(first[1], PathBuf::from(r"C:\Odd;Name\bin"));
     }
 
     #[test]
@@ -370,6 +413,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// PATH can hold relative entries and empty ones, which mean "wherever the
+    /// app was started from". A program found that way has no absolute path,
+    /// and that folder is not one the user chose to run programs from. Tests
+    /// run in the package folder, so its `Cargo.toml` is the file a relative
+    /// search would find.
     #[test]
     fn a_relative_folder_is_never_searched() {
         let here = std::env::current_dir().unwrap();
