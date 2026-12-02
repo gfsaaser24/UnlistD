@@ -1,15 +1,22 @@
-//! Visual language, modelled on Spotifast's `src/theme.rs`.
+//! Visual language: every colour, radius, type size and button of the app.
 //!
-//! Same foundation it uses: Inter at four weights instead of egui's default
-//! face, a neutral blue-grey surface ramp rather than pure black, 8px radii,
-//! sentence-case section titles, and a restrained type scale (11.5 → 22). The
-//! accent stays RustTube red; Spotifast's green is one constant away.
+//! The default look is a quiet black workspace. The canvas and the sidebar
+//! are black, one raised plane (cards, fields, menus) sits a small step above
+//! them, and planes are told apart by hairlines and by type weight rather
+//! than by fills. One blue marks the primary action, the focus and links;
+//! the rest is neutral. Controls answer the press itself: a button's fill
+//! changes on hover and on press, and it is drawn a little smaller while
+//! held. Floating layers carry one wide black shadow. egui has no blur, so
+//! there is no glass: a floating layer is the raised plane with a hairline.
 //!
-//! egui draws the interface, including the bundled Lucide player icons.
+//! The look before this one stays as the "Classic" appearance, with its
+//! blue-grey surfaces and red accent; OLED black and YouTube dark are the
+//! other two. Inter is used at four weights, and egui draws the interface,
+//! including the bundled Lucide icons.
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Rect,
-    Response, RichText, Sense, Stroke, TextStyle, Ui, Vec2,
+    Response, RichText, Sense, Stroke, TextStyle, Ui, Vec2, emath::TSTransform, epaint::Shadow,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -21,14 +28,45 @@ use std::time::Duration;
 
 // All painting happens on the UI thread, including custom-painted controls.
 #[derive(Clone, Copy, Default, PartialEq)]
-pub enum Appearance { #[default] RustTube, Oled, YouTube }
+pub enum Appearance {
+    /// The default: black, hairlines, one blue.
+    #[default]
+    RustTube,
+    /// The look before it: blue-grey surfaces and a red accent.
+    Classic,
+    Oled,
+    YouTube,
+}
 
 thread_local! { static APPEARANCE: std::cell::Cell<Appearance> = const { std::cell::Cell::new(Appearance::RustTube) }; }
 
 impl Appearance {
-    pub fn key(self) -> &'static str { match self { Self::RustTube => "rusttube", Self::Oled => "oled", Self::YouTube => "youtube" } }
-    pub fn label(self) -> &'static str { match self { Self::RustTube => "RustTube", Self::Oled => "OLED black", Self::YouTube => "YouTube dark" } }
-    pub fn load(key: &str) -> Self { match key { "oled" => Self::Oled, "youtube" => Self::YouTube, _ => Self::RustTube } }
+    pub const ALL: [Appearance; 4] = [Self::RustTube, Self::Classic, Self::Oled, Self::YouTube];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::RustTube => "rusttube",
+            Self::Classic => "classic",
+            Self::Oled => "oled",
+            Self::YouTube => "youtube",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RustTube => "RustTube",
+            Self::Classic => "Classic",
+            Self::Oled => "OLED black",
+            Self::YouTube => "YouTube dark",
+        }
+    }
+
+    /// The appearance a stored key names. Anything else, a missing setting
+    /// included, is the default.
+    pub fn load(key: &str) -> Self {
+        Self::ALL.into_iter().find(|appearance| appearance.key() == key).unwrap_or_default()
+    }
+
     pub fn apply(self, ctx: &egui::Context) {
         APPEARANCE.set(self);
         ctx.set_visuals(visuals());
@@ -36,39 +74,83 @@ impl Appearance {
     }
 }
 
+/// One colour of the palette, as 0xRRGGBB for each appearance in the order
+/// of `Appearance::ALL`.
 macro_rules! tone {
-    ($name:ident, $default:expr, $oled:expr, $youtube:expr) => {
+    ($(#[$doc:meta])* $name:ident, $default:expr, $classic:expr, $oled:expr, $youtube:expr) => {
+        $(#[$doc])*
         pub fn $name() -> Color32 {
-            let rgb: u32 = match APPEARANCE.get() { Appearance::RustTube => $default, Appearance::Oled => $oled, Appearance::YouTube => $youtube };
+            let rgb: u32 = match APPEARANCE.get() {
+                Appearance::RustTube => $default,
+                Appearance::Classic => $classic,
+                Appearance::Oled => $oled,
+                Appearance::YouTube => $youtube,
+            };
             Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
         }
     };
 }
-tone!(accent, 0xf23b33, 0xf23b33, 0xff0033);
-pub const ACCENT_SOFT: Color32 = Color32::from_rgb(0xff, 0x74, 0x66);
-pub const ON_ACCENT: Color32 = Color32::from_rgb(0x16, 0x08, 0x07);
 
-/// Window behind everything.
-tone!(bg, 0x0f1114, 0x000000, 0x0f0f0f);
-/// Sidebar, player bar, dialogs.
-tone!(panel, 0x15181c, 0x000000, 0x0f0f0f);
-/// Cards, inputs, chips.
-tone!(panel_2, 0x1d2127, 0x0c0c0c, 0x212121);
-/// Hover / selected.
-tone!(panel_3, 0x262b33, 0x191919, 0x303030);
-tone!(surface_active, 0x2f353f, 0x272727, 0x3f3f3f);
-tone!(line, 0x2a3038, 0x282828, 0x383838);
-tone!(text, 0xf2f4f6, 0xf5f5f5, 0xf1f1f1);
-tone!(dim, 0xa9b1bc, 0xababab, 0xaaaaaa);
-tone!(dim_2, 0x6e7784, 0x888888, 0x909090);
+tone!(
+    /// The one accent: the primary action, the focus, the playing video's
+    /// progress. Never a decoration.
+    accent, 0x346bf1, 0xf23b33, 0xf23b33, 0xff0033
+);
+tone!(
+    /// The accent as text or an icon on a dark surface, where the accent
+    /// itself is too dark to read: links, a saved bookmark, "Resume at".
+    accent_soft, 0x51a2ff, 0xff7466, 0xff7466, 0xff7466
+);
+tone!(
+    /// Text and icons on an accent fill.
+    on_accent, 0xffffff, 0x160807, 0x160807, 0x160807
+);
+tone!(
+    /// Window behind everything.
+    bg, 0x000000, 0x0f1114, 0x000000, 0x0f0f0f
+);
+tone!(
+    /// Sidebar, player bar, dialogs.
+    panel, 0x000000, 0x15181c, 0x000000, 0x0f0f0f
+);
+tone!(
+    /// The raised plane: cards, inputs, menus.
+    panel_2, 0x111111, 0x1d2127, 0x0c0c0c, 0x212121
+);
+tone!(
+    /// Hover / selected.
+    panel_3, 0x1c1c1c, 0x262b33, 0x191919, 0x303030
+);
+tone!(surface_active, 0x282828, 0x2f353f, 0x272727, 0x3f3f3f);
+tone!(
+    /// Hairlines: separators, panel edges, the outline of a quiet button.
+    line, 0x232323, 0x2a3038, 0x282828, 0x383838
+);
+tone!(text, 0xf5f5f5, 0xf2f4f6, 0xf5f5f5, 0xf1f1f1);
+tone!(dim, 0xa1a1a1, 0xa9b1bc, 0xababab, 0xaaaaaa);
+tone!(dim_2, 0x8f8f8f, 0x6e7784, 0x888888, 0x909090);
 pub const DANGER: Color32 = Color32::from_rgb(0xf5, 0x71, 0x7f);
 /// Healthy state: the sync tick.
 pub const GOOD: Color32 = Color32::from_rgb(0x5e, 0xd6, 0x8c);
 
 // ------------------------------------------------------------------- metrics
 
+/// Controls: buttons, fields, chips, rows.
 pub const RADIUS: u8 = 8;
+/// Badges and the small marks on a picture.
 pub const RADIUS_SMALL: u8 = 4;
+/// Cards and pictures.
+pub const RADIUS_CARD: u8 = 12;
+/// Floating layers: dialogs, large menus, the mini player.
+pub const RADIUS_FLOAT: u8 = 16;
+/// How small a button is drawn while the pointer holds it down.
+const PRESS_SCALE: f32 = 0.97;
+
+/// The one shadow of a floating layer: wide, black and straight down, so
+/// the layer sinks into the black behind it instead of glowing.
+pub fn float_shadow() -> Shadow {
+    Shadow { offset: [0, 16], blur: 40, spread: 0, color: Color32::from_black_alpha(200) }
+}
 pub const TOP_BAR_HEIGHT: f32 = 56.0;
 pub const SIDEBAR_WIDTH: f32 = 240.0;
 /// Corner reserved for the custom Windows caption buttons (minimize,
@@ -153,14 +235,14 @@ pub fn apply(ctx: &egui::Context) {
     style.text_styles = [
         (TextStyle::Small, regular(11.5)),
         (TextStyle::Body, regular(14.0)),
-        (TextStyle::Button, regular(14.0)),
-        (TextStyle::Heading, bold(22.0)),
+        (TextStyle::Button, medium(13.0)),
+        (TextStyle::Heading, semibold(22.0)),
         (TextStyle::Monospace, FontId::new(13.0, FontFamily::Monospace)),
     ]
     .into();
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.button_padding = Vec2::new(12.0, 6.0);
-    style.spacing.interact_size = Vec2::new(40.0, 28.0);
+    style.spacing.interact_size = Vec2::new(40.0, 30.0);
 
     let mut scroll = egui::style::ScrollStyle::floating();
     scroll.bar_width = 8.0;
@@ -169,7 +251,9 @@ pub fn apply(ctx: &egui::Context) {
     set_scrollbar_opacity(&mut scroll, 0.0);
     style.spacing.scroll = scroll;
 
-    style.animation_time = 0.12;
+    // Menus and tooltips arrive in 150 ms: long enough to read as arriving,
+    // short enough never to be waited for.
+    style.animation_time = 0.15;
     ctx.set_style(style);
 }
 
@@ -217,10 +301,15 @@ fn set_scrollbar_opacity(scroll: &mut egui::style::ScrollStyle, alpha: f32) {
 fn visuals() -> egui::Visuals {
     let mut v = egui::Visuals::dark();
     v.panel_fill = panel();
-    v.window_fill = panel_3();
+    // A menu or a dialog is the raised plane with a hairline and one shadow.
+    v.window_fill = panel_2();
+    v.window_stroke = Stroke::new(1.0_f32, line());
+    v.window_shadow = float_shadow();
+    v.popup_shadow = float_shadow();
     v.extreme_bg_color = panel_2();
     v.faint_bg_color = panel_2();
     v.override_text_color = Some(text());
+    v.hyperlink_color = accent_soft();
     v.selection.bg_fill = accent().gamma_multiply(0.35);
     v.selection.stroke = Stroke::new(1.0_f32, accent());
 
@@ -249,54 +338,108 @@ fn visuals() -> egui::Visuals {
     v.widgets.open.bg_fill = panel_3();
     v.widgets.open.weak_bg_fill = panel_3();
 
-    v.window_corner_radius = CornerRadius::same(RADIUS);
-    v.menu_corner_radius = CornerRadius::same(RADIUS);
+    v.window_corner_radius = CornerRadius::same(RADIUS_FLOAT);
+    v.menu_corner_radius = CornerRadius::same(RADIUS_CARD);
     v
 }
 
 // -------------------------------------------------------------------- blocks
 
+/// A page's title. Large type is set a little tighter than body type,
+/// whose spacing is drawn for small sizes.
 pub fn h1(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).font(bold(22.0)).color(self::text()));
+    ui.label(RichText::new(text).font(semibold(22.0)).extra_letter_spacing(-0.3).color(self::text()));
 }
 
 pub fn sub(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).font(regular(13.0)).color(dim()));
 }
 
-/// Sentence-case section heading, as Spotifast titles its rows.
+/// Sentence-case section heading.
 pub fn section(ui: &mut Ui, text: &str) {
     ui.add_space(8.0);
-    ui.label(RichText::new(text).font(bold(17.0)).color(self::text()));
+    ui.label(RichText::new(text).font(semibold(17.0)).extra_letter_spacing(-0.15).color(self::text()));
     ui.add_space(4.0);
 }
 
+/// A bordered region on the canvas.
 pub fn panel_frame() -> egui::Frame {
     egui::Frame::NONE
         .fill(panel())
         .stroke(Stroke::new(1.0_f32, line()))
-        .corner_radius(CornerRadius::same(RADIUS))
+        .corner_radius(CornerRadius::same(RADIUS_CARD))
         .inner_margin(Margin::same(16))
 }
 
+/// A card: the raised plane with a hairline. Nothing raised goes inside
+/// one; a second level is told apart by a hairline or by space.
 pub fn card_frame() -> egui::Frame {
     egui::Frame::NONE
         .fill(panel_2())
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(RADIUS))
+        .stroke(Stroke::new(1.0_f32, line()))
+        .corner_radius(CornerRadius::same(RADIUS_CARD))
         .inner_margin(Margin::symmetric(16, 14))
 }
 
 // ------------------------------------------------------------------- buttons
 
-pub fn accent_button(ui: &mut Ui, label: &str) -> Response {
-    ui.add(
-        egui::Button::new(RichText::new(label).font(semibold(13.0)).color(ON_ACCENT))
-            .fill(accent())
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(RADIUS)),
-    )
+/// Adds a button through `add` and draws it a little smaller while the
+/// pointer holds it down, so the press is felt before the release acts.
+/// Only the drawing shrinks: the button keeps its place and its hit area.
+fn pressable(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> Response) -> Response {
+    // Where the button was held on the frame before. Kept under the place
+    // the button takes in its parent, which is the same on every frame; the
+    // scope below is entered held or not, so the button's own id is too.
+    let slot = ui.next_auto_id().with("held");
+    let held_at: Option<egui::Pos2> = ui.data(|data| data.get_temp(slot));
+    let transform = match held_at {
+        Some(center) => TSTransform::new(center.to_vec2() * (1.0 - PRESS_SCALE), PRESS_SCALE),
+        None => TSTransform::IDENTITY,
+    };
+    let response = ui.with_visual_transform(transform, add).inner;
+    let held = response.is_pointer_button_down_on().then(|| response.rect.center());
+    if held != held_at {
+        ui.data_mut(|data| match held {
+            Some(center) => data.insert_temp(slot, center),
+            None => data.remove::<egui::Pos2>(slot),
+        });
+    }
+    response
+}
+
+/// A button whose fill is `fills` at rest, under the pointer and held.
+/// The fills are set on the widget states of a scope: `Button::fill` would
+/// fix one fill for all three, and the button would stop answering.
+fn tinted_button(ui: &mut Ui, button: egui::Button<'_>, fills: [Color32; 3], stroke: Stroke, radius: u8) -> Response {
+    pressable(ui, |ui| {
+        let widgets = &mut ui.visuals_mut().widgets;
+        let states = [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active];
+        for (state, fill) in states.into_iter().zip(fills) {
+            state.weak_bg_fill = fill;
+            state.bg_stroke = stroke;
+            state.corner_radius = CornerRadius::same(radius);
+        }
+        ui.add(button)
+    })
     .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The fills of a button that rests on `fill`: a step darker under the
+/// pointer and another while held.
+fn filled(fill: Color32) -> [Color32; 3] {
+    [fill, fill.gamma_multiply(0.9), fill.gamma_multiply(0.8)]
+}
+
+/// The fills of a button that rests clear: a trace of white that grows
+/// under the pointer and while held.
+fn clear(rest: u8) -> [Color32; 3] {
+    [Color32::from_white_alpha(rest), Color32::from_white_alpha(rest + 10), Color32::from_white_alpha(rest + 20)]
+}
+
+/// The primary action of a group: the one accent-filled button in it.
+pub fn accent_button(ui: &mut Ui, label: &str) -> Response {
+    let text = RichText::new(label).font(medium(13.0)).color(on_accent());
+    tinted_button(ui, egui::Button::new(text), filled(accent()), Stroke::NONE, RADIUS)
 }
 
 /// Outlined button, the secondary action beside an accent one.
@@ -307,48 +450,50 @@ pub fn quiet_button(ui: &mut Ui, label: &str) -> Response {
 /// A quiet button at least `width` wide, so that buttons of different
 /// labels in a column line up.
 pub fn quiet_button_wide(ui: &mut Ui, label: &str, width: f32) -> Response {
-    ui.add(
-        egui::Button::new(RichText::new(label).font(medium(13.0)).color(text()))
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::new(1.0_f32, line()))
-            .corner_radius(CornerRadius::same(RADIUS))
-            .min_size(Vec2::new(width, 0.0)),
-    )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    let text = RichText::new(label).font(medium(13.0)).color(text());
+    let button = egui::Button::new(text).min_size(Vec2::new(width, 0.0));
+    tinted_button(ui, button, clear(8), Stroke::new(1.0_f32, line()), RADIUS)
 }
 
 pub fn danger_button(ui: &mut Ui, label: &str) -> Response {
-    ui.add(
-        egui::Button::new(RichText::new(label).font(medium(12.5)).color(DANGER))
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::new(1.0_f32, DANGER.gamma_multiply(0.6)))
-            .corner_radius(CornerRadius::same(RADIUS)),
-    )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    let text = RichText::new(label).font(medium(12.5)).color(DANGER);
+    let fills = [Color32::TRANSPARENT, DANGER.gamma_multiply(0.12), DANGER.gamma_multiply(0.2)];
+    tinted_button(ui, egui::Button::new(text), fills, Stroke::new(1.0_f32, DANGER.gamma_multiply(0.6)), RADIUS)
 }
 
-/// Sidebar navigation row: rounded fill on hover, filled when active.
+/// One of a row of choices: tabs, filters, the player's quality and speed.
+/// The chosen one is a neutral fill, not the accent, which is kept for the
+/// action. Both states use one weight, so choosing never shifts the row.
+pub fn chip(ui: &mut Ui, selected: bool, label: &str, size: f32, height: f32) -> Response {
+    let text = RichText::new(label).font(medium(size)).color(if selected { text() } else { dim() });
+    let fills = if selected { clear(28) } else { [Color32::TRANSPARENT, Color32::from_white_alpha(12), Color32::from_white_alpha(22)] };
+    let button = egui::Button::new(text).min_size(Vec2::new(0.0, height));
+    tinted_button(ui, button, fills, Stroke::NONE, RADIUS)
+}
+
+/// Sidebar navigation row: a trace of white under the pointer, a step more
+/// while held, and a steady fill on the page that is shown.
 pub fn nav_row(ui: &mut Ui, label: &str, active: bool) -> Response {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::click());
     let hovered = response.hovered();
-
-    if active || hovered {
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(RADIUS),
-            if active { panel_3() } else { panel_2() },
-        );
+    let fill = if response.is_pointer_button_down_on() {
+        Some(28)
+    } else if active {
+        Some(22)
+    } else if hovered {
+        Some(14)
+    } else {
+        None
+    };
+    if let Some(alpha) = fill {
+        ui.painter().rect_filled(rect, CornerRadius::same(RADIUS), Color32::from_white_alpha(alpha));
     }
     ui.painter().text(
         egui::pos2(rect.left() + 12.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        if active {
-            semibold(13.5)
-        } else {
-            medium(13.5)
-        },
+        medium(13.5),
         if active || hovered { text() } else { dim() },
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -688,7 +833,7 @@ pub fn player_primary_button(ui: &mut Ui, icon: Icon, size: f32) -> Response {
 pub fn player_icon_button(ui: &mut Ui, icon: Icon, size: f32) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let color = if matches!(icon, Icon::BookmarkCheck) {
-        ACCENT_SOFT
+        accent_soft()
     } else {
         text()
     };
@@ -708,27 +853,9 @@ pub fn player_icon_button(ui: &mut Ui, icon: Icon, size: f32) -> Response {
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Small pill used for the quality and speed choices in the playback menu.
+/// Small chip used for the quality and speed choices in the playback menu.
 pub fn choice_chip(ui: &mut Ui, selected: bool, label: &str) -> Response {
-    let text = RichText::new(label)
-        .font(if selected { semibold(11.5) } else { medium(11.5) })
-        .color(if selected { Color32::WHITE } else { dim() });
-    ui.add(
-        egui::Button::new(text)
-            .fill(if selected {
-                accent()
-            } else {
-                Color32::from_white_alpha(8)
-            })
-            .stroke(if selected {
-                Stroke::NONE
-            } else {
-                Stroke::new(1.0_f32, Color32::from_white_alpha(16))
-            })
-            .corner_radius(CornerRadius::same(6))
-            .min_size(Vec2::new(0.0, 24.0)),
-    )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    chip(ui, selected, label, 11.5, 24.0)
 }
 
 pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: &Icon, color: Color32) {

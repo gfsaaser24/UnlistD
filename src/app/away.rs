@@ -791,7 +791,7 @@ impl App {
         let clicked = child
             .add_sized(
                 button.size(),
-                egui::Button::new(RichText::new("Bring it back").font(t::medium(12.5)).color(t::ON_ACCENT))
+                egui::Button::new(RichText::new("Bring it back").font(t::medium(12.5)).color(t::on_accent()))
                     .fill(t::accent())
                     .corner_radius(CornerRadius::same(t::RADIUS)),
             )
@@ -965,7 +965,7 @@ fn toggle_button(ui: &Ui, rect: Rect, id: &str, icon: t::Icon, on: bool, hint: &
         (false, true) => Color32::from_black_alpha(220),
         (false, false) => Color32::from_black_alpha(150),
     };
-    let color = if on { t::ON_ACCENT } else { t::text() };
+    let color = if on { t::on_accent() } else { t::text() };
     ui.painter().circle_filled(rect.center(), rect.width() * 0.5, fill);
     t::paint_icon(
         ui.painter(),

@@ -6467,7 +6467,7 @@ impl App {
                             let (label, fill, stroke, text_color) = if subscribed {
                                 ("Subscribed", Color32::TRANSPARENT, t::line(), t::text())
                             } else {
-                                ("Subscribe", t::accent(), Color32::TRANSPARENT, t::ON_ACCENT)
+                                ("Subscribe", t::accent(), Color32::TRANSPARENT, t::on_accent())
                             };
                             let button = ui
                                 .put(
@@ -6939,7 +6939,7 @@ impl App {
                     let (label, fill, stroke, text) = if followed {
                         ("Following", Color32::TRANSPARENT, t::line(), t::text())
                     } else {
-                        ("Follow", t::accent(), Color32::TRANSPARENT, t::ON_ACCENT)
+                        ("Follow", t::accent(), Color32::TRANSPARENT, t::on_accent())
                     };
                     let button = put_button(
                         ui,
@@ -7005,7 +7005,7 @@ impl App {
                 let (label, fill, stroke, text) = if followed {
                     ("Following", Color32::TRANSPARENT, t::line(), t::text())
                 } else {
-                    ("Follow", t::accent(), Color32::TRANSPARENT, t::ON_ACCENT)
+                    ("Follow", t::accent(), Color32::TRANSPARENT, t::on_accent())
                 };
                 toggle = ui
                     .add(
@@ -8541,7 +8541,7 @@ impl App {
                 );
             }
             let icon = if saved { t::Icon::BookmarkCheck } else { t::Icon::Bookmark };
-            let color = if saved { t::ACCENT_SOFT } else { t::text() };
+            let color = if saved { t::accent_soft() } else { t::text() };
             t::paint_icon(
                 ui.painter(),
                 Rect::from_center_size(rect.center(), Vec2::splat(rect.width() * 0.62)),
@@ -10191,7 +10191,7 @@ impl App {
                                                 t::format_clock(item.position as f64)
                                             ))
                                             .size(11.0)
-                                            .color(t::ACCENT_SOFT),
+                                            .color(t::accent_soft()),
                                         );
                                     }
                                 });
@@ -11542,7 +11542,7 @@ impl App {
             ui.label(RichText::new("Color theme").size(12.0).color(t::dim()));
             let mut appearance = self.settings.appearance;
             egui::ComboBox::from_id_salt("appearance").selected_text(appearance.label()).show_ui(ui, |ui| {
-                for choice in [t::Appearance::RustTube, t::Appearance::Oled, t::Appearance::YouTube] {
+                for choice in t::Appearance::ALL {
                     ui.selectable_value(&mut appearance, choice, choice.label());
                 }
             });
@@ -12931,7 +12931,7 @@ impl App {
                         Align2::CENTER_CENTER,
                         initials,
                         t::semibold(rect.width() * 0.36),
-                        t::ACCENT_SOFT,
+                        t::accent_soft(),
                     );
                 }
             }
@@ -13788,17 +13788,7 @@ fn settings_card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 /// up to sit under a page heading. It is a button, so Tab reaches it and
 /// Enter or Space picks it, like the app's other chips.
 fn settings_tab_chip(ui: &mut Ui, selected: bool, label: &str) -> egui::Response {
-    let text = RichText::new(label)
-        .font(if selected { t::semibold(13.0) } else { t::medium(13.0) })
-        .color(if selected { Color32::WHITE } else { t::dim() });
-    ui.add(
-        egui::Button::new(text)
-            .fill(if selected { t::accent() } else { Color32::from_white_alpha(8) })
-            .stroke(if selected { Stroke::NONE } else { Stroke::new(1.0_f32, Color32::from_white_alpha(16)) })
-            .corner_radius(CornerRadius::same(6))
-            .min_size(Vec2::new(0.0, 30.0)),
-    )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    t::chip(ui, selected, label, 13.0, 30.0)
 }
 
 /// The width from which the Notes page shows its list and the open note side
