@@ -820,6 +820,14 @@ struct RunningDownload {
     cancelling: bool,
 }
 
+/// How long the window may take to go fullscreen before the app fills the
+/// monitor itself.
+const FULLSCREEN_FALLBACK_AFTER: Duration = Duration::from_secs(2);
+
+/// The room "10:00 / 10:00" takes in the player's controls; with less, the
+/// clock shows the time without the length.
+const HUD_CLOCK_WIDTH: f32 = 84.0;
+
 /// How long the pointer rests over a fullscreen video before it hides.
 const CURSOR_HIDE_AFTER: Duration = Duration::from_millis(1500);
 
@@ -2123,7 +2131,12 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return true;
         }
-        if !self.shot_requested && self.shot_started.elapsed() > self.shot_delay {
+        // A still page draws no frames of its own: wake when the delay is up.
+        let waited = self.shot_started.elapsed();
+        if !self.shot_requested && waited <= self.shot_delay {
+            ctx.request_repaint_after(self.shot_delay - waited + Duration::from_millis(10));
+        }
+        if !self.shot_requested && waited > self.shot_delay {
             if self.away.aids.shot_popout {
                 // The pop-out window saves its own frame and closes the app;
                 // until it is open there is nothing to capture.
@@ -2148,6 +2161,12 @@ impl App {
             let _ = tx.send(message);
             ctx.request_repaint();
         });
+    }
+
+    /// Debug aid for captures: whether `RUSTTUBE_SHOT_MENU` names this
+    /// menu or panel, to show it open in a frame nobody can click.
+    fn shot_menu(&self, name: &str) -> bool {
+        self.shot_path.is_some() && std::env::var("RUSTTUBE_SHOT_MENU").is_ok_and(|menu| menu.trim() == name)
     }
 
     fn toast(&mut self, message: impl Into<String>) {
@@ -5807,10 +5826,15 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
             }
         }
+        let since_toggle = self.fullscreen_toggled_at.elapsed();
+        if self.fullscreen && actual != Some(true) && !self.fullscreen_fallback && since_toggle <= FULLSCREEN_FALLBACK_AFTER {
+            // A paused picture draws nothing: wake to check again.
+            ctx.request_repaint_after(FULLSCREEN_FALLBACK_AFTER - since_toggle + Duration::from_millis(10));
+        }
         if self.fullscreen
             && actual != Some(true)
             && !self.fullscreen_fallback
-            && self.fullscreen_toggled_at.elapsed() > Duration::from_secs(2)
+            && since_toggle > FULLSCREEN_FALLBACK_AFTER
         {
             if let Some(size) = ctx.input(|input| input.viewport().monitor_size) {
                 self.fullscreen_fallback = true;
@@ -6260,6 +6284,8 @@ impl App {
                     0.0
                 };
                 let height = (ui.available_height() - t::SPACE_2 - now_playing).max(0.0);
+                // Less than a row's room shows no row at all, not a sliver of one.
+                let height = if height < t::ROW_HEIGHT { 0.0 } else { height };
                 let mut open: Option<String> = None;
                 egui::ScrollArea::vertical()
                     .id_salt("subs")
@@ -8098,6 +8124,16 @@ impl App {
             }
 
             ui.add_space(14.0);
+            // The row's width, measured: play and the skips at the left, the
+            // round buttons (one fewer in fullscreen) and the volume rail at
+            // the right. A narrow player gives up the rail first, then the
+            // length of the video, so the time itself is always whole.
+            let volume_rail = hud_width >= HUD_VOLUME_WIDTH;
+            let buttons = if self.fullscreen { 4.0 } else { 5.0 };
+            let right_width = buttons * 34.0 + (buttons - 1.0) * 2.0 + if volume_rail { 74.0 } else { 0.0 };
+            let left_width = 38.0 + 14.0 + if hud_width >= 380.0 { 72.0 } else { 0.0 };
+            let room = (hud_width - left_width - right_width - t::SPACE_1).max(24.0);
+            let whole_clock = room >= HUD_CLOCK_WIDTH;
             let mut time = egui::text::LayoutJob::default();
             time.append(
                 &if live { "LIVE".to_string() } else { t::format_clock(snapshot.position) },
@@ -8108,7 +8144,7 @@ impl App {
                     ..Default::default()
                 },
             );
-            if duration > 0.0 {
+            if duration > 0.0 && whole_clock {
                 time.append(
                     " / ",
                     0.0,
@@ -8128,15 +8164,8 @@ impl App {
                     },
                 );
             }
-            // The right-hand controls take a Pop out button more outside
-            // fullscreen.
-            let right = if self.fullscreen { 0.0 } else { 36.0 };
-            // A narrow player gives up the volume rail before the clock: the
-            // mute button stays, and the time keeps room to be read.
-            let volume_rail = hud_width >= HUD_VOLUME_WIDTH;
-            let fixed = if hud_width >= 380.0 { 272.0 } else { 200.0 } - if volume_rail { 0.0 } else { 74.0 };
             ui.allocate_ui_with_layout(
-                Vec2::new((hud_width - right - fixed).clamp(24.0, 112.0), 38.0),
+                Vec2::new(room.min(112.0), 38.0),
                 Layout::left_to_right(Align::Center),
                 |ui| { ui.add(egui::Label::new(time).truncate().selectable(false)); },
             );
@@ -8173,7 +8202,9 @@ impl App {
                 // and `card:<video id>` a card's.
                 if self.shot_path.is_some()
                     && std::env::var("RUSTTUBE_SHOT_MENU")
-                        .is_ok_and(|menu| menu != "bookmark" && !menu.starts_with("card:"))
+                        .is_ok_and(|menu| {
+                            !matches!(menu.trim(), "bookmark" | "queue" | "description") && !menu.starts_with("card:")
+                        })
                 {
                     popup = popup.open(true);
                 }
@@ -8500,9 +8531,13 @@ impl App {
         let mut hovered: Option<(String, bool)> = None;
         let mut remove: Option<usize> = None;
         let mut clear = false;
-        egui::Popup::menu(&response)
+        let mut popup = egui::Popup::menu(&response)
             .align(egui::RectAlign::BOTTOM_START)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        if self.shot_menu("queue") {
+            popup = popup.open(true);
+        }
+        popup
             .show(|ui| {
                 ui.set_width(330.0);
                 ui.label(RichText::new("Play queue").font(t::semibold(13.0)));
@@ -8536,7 +8571,7 @@ impl App {
                                     hovered = Some((queued.id.clone(), queued.live));
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.small_button("×").clicked() {
+                                    if t::remove_button(ui, "Take it out of the queue").clicked() {
                                         remove = Some(index);
                                     }
                                 });
@@ -9506,8 +9541,7 @@ impl App {
                     let expand = ui.id().with(("description-expanded", id));
                     // `RUSTTUBE_SHOT_MENU=description` shows it open, for a capture.
                     let expanded = ui.data(|data| data.get_temp::<bool>(expand)).unwrap_or(false)
-                        || (self.shot_path.is_some()
-                            && std::env::var("RUSTTUBE_SHOT_MENU").is_ok_and(|menu| menu == "description"));
+                        || self.shot_menu("description");
                     let mut job = egui::text::LayoutJob::simple(
                         text.clone(), t::regular(13.0), t::text(), ui.available_width(),
                     );

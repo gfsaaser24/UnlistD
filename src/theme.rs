@@ -778,6 +778,16 @@ pub fn paint_chrome_button(
     paint(ui.painter(), glyph, color);
 }
 
+/// A small × that removes the row it ends: a chrome button with the
+/// row's tooltip.
+pub fn remove_button(ui: &mut Ui, hint: &str) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+    paint_chrome_button(ui, rect, &response, true, |painter, rect, color| {
+        painter.text(rect.center(), Align2::CENTER_CENTER, "×", regular(14.0), color);
+    });
+    response.on_hover_text(hint).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// `rect` shrunk about its centre to `scale` of its size.
 fn scaled(rect: Rect, scale: f32) -> Rect {
     Rect::from_center_size(rect.center(), rect.size() * scale)
@@ -1401,8 +1411,8 @@ pub fn progress(
     });
     let shown = target.unwrap_or(fraction).clamp(0.0, 1.0);
     let radius = CornerRadius::same((thickness * 0.5).round() as u8);
-    ui.painter()
-        .rect_filled(line, radius, Color32::from_white_alpha(46));
+    // The track is faint enough that the accent fill on it reads at 3 to 1.
+    ui.painter().rect_filled(line, radius, tint(36));
     let filled = Rect::from_min_size(line.min, Vec2::new(width * shown, thickness));
     if shown > 0.0 {
         ui.painter().rect_filled(filled, radius, hovered_fill);
