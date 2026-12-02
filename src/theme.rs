@@ -1626,7 +1626,8 @@ mod tests {
         let rect = std::cell::Cell::new(Rect::NOTHING);
         let clicks = std::cell::Cell::new(0);
         let frame = |events| {
-            ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+            // Only what the frame does to the button is of interest here.
+            let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let response = accent_button(ui, "Save settings");
                     rect.set(response.rect);
