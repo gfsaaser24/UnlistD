@@ -699,6 +699,21 @@ const FEED_COOLDOWN_MS: i64 = 30 * 60_000;
 /// the podcast episodes refresh keeps to it too, so that the two feeds
 /// together never ask YouTube more than one of them would.
 const FEED_COOLDOWN_KEY: &str = "feed_cooldown_until";
+/// The setting behind "Play as me when YouTube asks for a sign-in".
+const ACCOUNT_PLAYBACK_KEY: &str = "account_playback";
+/// How long hovers ask YouTube for no streams after it asked for a sign-in.
+const BOT_CHECK_PAUSE: Duration = Duration::from_secs(30 * 60);
+
+/// What the user reads when YouTube asks for a sign-in and the video cannot
+/// be asked for as them: they are not signed in, or have turned that off.
+fn bot_check_message(signed_in: bool) -> &'static str {
+    if signed_in {
+        "YouTube is asking this network to sign in before it plays videos. Turn on \u{201c}Play as me when YouTube asks for a sign-in\u{201d} under Settings > Account, or try again later."
+    } else {
+        "YouTube is asking this network to sign in before it plays videos. Sign in under Settings > Account, or try again later."
+    }
+}
+
 /// How many episodes the New episodes tab of the Podcasts page shows.
 const PODCAST_FEED_LIMIT: i64 = 120;
 /// How many podcasts have their episodes asked for at once. Each is one RSS
@@ -1592,6 +1607,12 @@ pub struct App {
     /// Live streams the user opens are resolved through Streamlink when it is
     /// installed. Stays on this device.
     streamlink_enabled: bool,
+    /// The user's setting: a video they open may be asked for with their
+    /// account when YouTube refuses to answer this network without a sign-in.
+    account_playback: bool,
+    /// Until when hovers ask YouTube for no streams, after it asked for a
+    /// sign-in. `None` when it has not, this run.
+    bot_check_until: Option<Instant>,
     /// Where Streamlink is, for the line in Settings. The outer `None` means
     /// it has not been looked for since Settings was last opened.
     streamlink_found: Option<Option<PathBuf>>,
@@ -1814,6 +1835,7 @@ impl App {
         let streamlink_enabled = db::get_setting(&conn, "streamlink")
             .map(|v| v != "0")
             .unwrap_or(true);
+        let account_playback = db::get_setting(&conn, ACCOUNT_PLAYBACK_KEY).map(|v| v != "0").unwrap_or(true);
         let hardware_decoding = crate::embed::HardwareDecoding::from_setting(
             &db::get_setting(&conn, "hardware_decoding").unwrap_or_default(),
         );
@@ -1969,6 +1991,8 @@ impl App {
             folder_picking: false,
             ffmpeg: None,
             streamlink_enabled,
+            account_playback,
+            bot_check_until: None,
             streamlink_found: None,
             hardware_decoding,
             away,
@@ -4293,10 +4317,24 @@ impl App {
     /// Resolve a video's stream URLs in the background. Deduplicated by the
     /// cache, so hovering and then clicking only ever runs yt-dlp once.
     fn resolve(&mut self, id: &str, height: u32, intent: stream::Intent) {
+        // While YouTube refuses this network a hover asks for nothing: it
+        // would be refused too, and keeps the network flagged.
+        let refused = self.bot_check_until.is_some_and(|until| Instant::now() < until);
+        if refused && intent == stream::Intent::Prefetch {
+            return;
+        }
         if !self.streams.claim(id, height) {
             return;
         }
         self.player.warm();
+        // A video the user opens meanwhile is asked for as them at once,
+        // where that is allowed, instead of being refused first.
+        if refused {
+            if let Some(cookies) = self.session_copy() {
+                self.resolve_signed(id, height, cookies);
+                return;
+            }
+        }
         let options = stream::Options {
             intent,
             known_live: self.is_live(id),
@@ -4308,6 +4346,56 @@ impl App {
             let result = stream::resolve(&id, options).await;
             Msg::Stream(id, height, result)
         });
+    }
+
+    /// A private copy of the session's cookies for one signed stream lookup,
+    /// when the user is signed in and has left "Play as me" on. The lookup
+    /// deletes it.
+    fn session_copy(&self) -> Option<PathBuf> {
+        if !self.account_playback || self.youtube.session_state() != SessionState::SignedIn {
+            return None;
+        }
+        let folder = self.session_folder.as_ref().ok()?;
+        let name = format!("helper-{}.txt", uuid::Uuid::new_v4());
+        match self.youtube.write_session_cookies(folder, &name) {
+            Ok(path) => Some(path),
+            Err(err) => {
+                eprintln!("[stream] {err}");
+                None
+            }
+        }
+    }
+
+    /// Asks for a video's stream as the signed-in user. Only for a video the
+    /// user opened, after YouTube refused the anonymous lookup.
+    fn resolve_signed(&mut self, id: &str, height: u32, cookies: PathBuf) {
+        let known_live = self.is_live(id);
+        let id = id.to_string();
+        self.spawn(async move {
+            let result = stream::resolve_signed(&id, height, known_live, cookies).await;
+            Msg::Stream(id, height, result)
+        });
+    }
+
+    /// The "Play as me" switch of the Account card. It belongs to this device
+    /// and its sign-in, so it is stored at once and is not synced.
+    fn account_playback_setting(&mut self, ui: &mut Ui) {
+        let mut enabled = self.account_playback;
+        if t::checkbox(ui, &mut enabled, "Play as me when YouTube asks for a sign-in").changed() {
+            let value = if enabled { "1" } else { "0" };
+            if self.with_db(|conn| db::set_setting(conn, ACCOUNT_PLAYBACK_KEY, value).is_ok()) == Some(true) {
+                self.account_playback = enabled;
+            } else {
+                self.toast("Could not save the setting");
+            }
+        }
+        ui.label(
+            RichText::new(
+                "YouTube sometimes refuses to play anything on a network until the viewer signs in (\u{201c}confirm you\u{2019}re not a bot\u{201d}). With this on, a video you open is then asked for with your account. Hovers, previews and downloads never use it, and nothing is written to your account. YouTube does not support using an account outside its own apps and can restrict one that is.",
+            )
+            .size(12.0)
+            .color(t::dim_2()),
+        );
     }
 
     /// Prefetch once the pointer has rested on a card, so sweeping across the
@@ -4796,6 +4884,28 @@ impl App {
                             self.detail_upcoming = true;
                         }
                         self.stop_unstarted(&id);
+                    }
+                    Err(stream::NoStream::BotCheck) => {
+                        self.streams.release(&id, height);
+                        self.bot_check_until = Some(Instant::now() + BOT_CHECK_PAUSE);
+                        if waiting {
+                            // The user opened this video: ask once more, as
+                            // them. That lookup never answers with the bot
+                            // check, so this cannot go round again.
+                            match self.session_copy() {
+                                Some(cookies) => {
+                                    self.streams.claim(&id, height);
+                                    self.resolve_signed(&id, height, cookies);
+                                }
+                                None => {
+                                    self.pending_play = None;
+                                    self.player.stop();
+                                    self.attempted = None;
+                                    let signed_in = self.youtube.session_state() == SessionState::SignedIn;
+                                    self.toast(bot_check_message(signed_in));
+                                }
+                            }
+                        }
                     }
                     Err(stream::NoStream::Failed(err)) => {
                         self.streams.release(&id, height);
@@ -13037,6 +13147,10 @@ impl App {
                 sign_out = t::quiet_button(ui, "Sign out").clicked();
             }
         });
+        if self.account == SessionState::SignedIn {
+            ui.add_space(8.0);
+            self.account_playback_setting(ui);
+        }
         if import {
             self.start_account_import();
         }

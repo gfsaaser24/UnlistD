@@ -19,6 +19,13 @@
 //! A live stream the user opens is first handed to Streamlink, when it is
 //! installed and the setting allows it. Streamlink only prints a URL; anything
 //! else it does or fails to do leads to the steps above.
+//!
+//! Every step above asks as nobody. YouTube sometimes refuses that for a whole
+//! network until the viewer signs in ("Sign in to confirm you're not a bot").
+//! No anonymous step gets past it, so none is tried: the lookup stops with
+//! [`NoStream::BotCheck`], and the app may ask once more as the signed-in
+//! user through [`resolve_signed`], for a video that user opened. Nothing
+//! else here ever carries the account.
 
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -90,9 +97,13 @@ pub enum NoStream {
     /// A scheduled stream or premiere that has not started. Nothing failed,
     /// and nothing was tried beyond the one player request.
     Upcoming,
+    /// YouTube refuses this network's anonymous requests until the viewer
+    /// signs in. Asking again as nobody would be refused the same way.
+    BotCheck,
     /// Anything else, as a message for the user.
     Failed(String),
 }
+
 
 /// Shared cache plus in-flight reservations, so one video is never resolved twice.
 #[derive(Clone, Default)]
@@ -274,6 +285,11 @@ async fn resolve_with(
     if answer.as_ref().is_some_and(|answer| answer.upcoming) {
         return Err(NoStream::Upcoming);
     }
+    // yt-dlp asks as nobody too, and three more refused requests only keep
+    // the network flagged for longer.
+    if answer.as_ref().is_some_and(|answer| answer.bot_check) {
+        return Err(NoStream::BotCheck);
+    }
     let live = answer
         .as_ref()
         .map(|answer| answer.live)
@@ -310,9 +326,88 @@ async fn resolve_with(
         .await
         .unwrap_or_else(|err| Err(format!("Stream resolution failed: {err}")));
     log_timing("stream resolution total", started);
-    result
-        .map(|resolved| Resolved { live, ..resolved })
-        .map_err(NoStream::Failed)
+    result.map(|resolved| Resolved { live, ..resolved }).map_err(no_stream)
+}
+
+/// Why a helper's lookup failed: the bot check when its message says so,
+/// since the player request is not the only place YouTube raises it.
+fn no_stream(message: String) -> NoStream {
+    if says_bot_check(&message) { NoStream::BotCheck } else { NoStream::Failed(message) }
+}
+
+/// Whether a refusal is YouTube's "Sign in to confirm you're not a bot". The
+/// apostrophe comes straight or curly, so the words after it are matched.
+fn says_bot_check(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("not a bot")
+}
+
+/// The private copy of the session's cookies that one signed lookup hands to
+/// yt-dlp. It is deleted when the lookup ends, however it ends.
+struct CookieCopy(PathBuf);
+
+impl Drop for CookieCopy {
+    fn drop(&mut self) {
+        if let Err(err) = std::fs::remove_file(&self.0) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("[stream] a copy of the session could not be deleted: {err}");
+            }
+        }
+    }
+}
+
+/// Resolves a video as the signed-in user, after YouTube refused the
+/// anonymous lookup. `cookies` is a private copy of the session's cookies
+/// (see `YouTube::write_session_cookies`); yt-dlp reads it, and it is deleted
+/// before this returns.
+///
+/// Only a video the user opened is resolved this way: never a hover, a
+/// prefetch or a download. It never answers [`NoStream::BotCheck`], so the
+/// caller cannot be sent round again.
+pub async fn resolve_signed(id: &str, max_height: u32, known_live: bool, cookies: PathBuf) -> Result<Resolved, NoStream> {
+    let started = Instant::now();
+    let copy = CookieCopy(cookies);
+    let max_height = max_height.max(1);
+    let request = id.to_string();
+    let file = copy.0.clone();
+    // One blocking task for both yt-dlp runs, so the copy outlives them: the
+    // playlist first, and a single-file stream for a video that has none.
+    let found = tokio::task::spawn_blocking(move || match signed_manifest(&request, &file) {
+        Ok(master) => Ok(Signed::Playlist(master)),
+        Err(_) => signed_direct(&request, max_height, &file).map(Signed::Direct),
+    })
+    .await
+    .unwrap_or_else(|err| Err(format!("Stream resolution failed: {err}")));
+    drop(copy);
+    log_timing("signed stream resolution", started);
+    let resolved = match found.map_err(NoStream::Failed)? {
+        Signed::Playlist(master) => {
+            let playlist = http_text(&master).await.map_err(NoStream::Failed)?;
+            resolved_from_playlist(&master, &playlist, max_height)
+        }
+        Signed::Direct(direct) => direct,
+    };
+    Ok(Resolved { live: known_live, ..resolved })
+}
+
+/// What a signed lookup found.
+enum Signed {
+    /// The HLS master playlist.
+    Playlist(String),
+    Direct(Resolved),
+}
+
+/// The HLS master playlist of a video, asked for as the signed-in user.
+fn signed_manifest(id: &str, cookies: &Path) -> Result<String, String> {
+    let stdout = run_ytdlp_as(Some(cookies), &MANIFEST_ARGS, &watch_url(id))?;
+    manifest_line(&stdout).ok_or_else(|| "This video has no adaptive stream.".to_string())
+}
+
+/// A single-file stream of a video, asked for as the signed-in user, for a
+/// video without an HLS playlist.
+fn signed_direct(id: &str, max_height: u32, cookies: &Path) -> Result<Resolved, String> {
+    let format = format!("b[height<=?{max_height}]/b");
+    let args = ["--no-warnings", "--no-playlist", "--no-progress", "-g", "-f", &format];
+    parse_output(&String::from_utf8_lossy(&run_ytdlp_as(Some(cookies), &args, &watch_url(id))?))
 }
 
 /// Whether Streamlink may run at all: only for a play, only of a video
@@ -424,6 +519,8 @@ struct PlayerAnswer {
     live: bool,
     /// A scheduled stream or premiere that has not started.
     upcoming: bool,
+    /// YouTube wants a sign-in before it answers this network at all.
+    bot_check: bool,
 }
 
 /// One lightweight player API request is enough to get the HLS master. The
@@ -481,7 +578,16 @@ fn parse_player(value: &serde_json::Value) -> PlayerAnswer {
         manifest: parse_innertube_manifest(value),
         live: says("isLive"),
         upcoming: says("isUpcoming"),
+        bot_check: is_bot_check(value),
     }
+}
+
+/// A refusal that asks for a sign-in to show the viewer is not a bot. A video
+/// that asks for a sign-in for its own reasons, an age limit for one, is not
+/// this: a helper program can still play some of those anonymously.
+fn is_bot_check(value: &serde_json::Value) -> bool {
+    let status = &value["playabilityStatus"];
+    status["status"] == "LOGIN_REQUIRED" && says_bot_check(&status.to_string())
 }
 
 /// Accept only a playable player response with a non-empty HLS manifest. Any
@@ -532,27 +638,30 @@ fn manifest_blocking(id: &str, legacy: bool) -> Result<String, String> {
     Err("This video has no adaptive stream.".to_string())
 }
 
+/// What makes yt-dlp print a video's HLS master playlist and nothing else.
+const MANIFEST_ARGS: [&str; 7] = [
+    "--no-warnings",
+    "--no-playlist",
+    "--no-progress",
+    "-f",
+    "bv*[protocol^=m3u8]/ba[protocol^=m3u8]/b[protocol^=m3u8]",
+    "--print",
+    "%(manifest_url)s",
+];
+
 fn manifest_once(id: &str, extractor: Option<&str>) -> Result<String, String> {
-    let mut args = vec![
-        "--no-warnings",
-        "--no-playlist",
-        "--no-progress",
-        "-f",
-        "bv*[protocol^=m3u8]/ba[protocol^=m3u8]/b[protocol^=m3u8]",
-        "--print",
-        "%(manifest_url)s",
-    ];
+    let mut args = MANIFEST_ARGS.to_vec();
     if let Some(rule) = extractor {
         args.push("--extractor-args");
         args.push(rule);
     }
     let stdout = run_ytdlp(&args, &watch_url(id))?;
-    String::from_utf8_lossy(&stdout)
-        .lines()
-        .map(str::trim)
-        .find(|line| line.starts_with("http"))
-        .map(str::to_string)
-        .ok_or_else(|| "This video has no adaptive stream.".to_string())
+    manifest_line(&stdout).ok_or_else(|| "This video has no adaptive stream.".to_string())
+}
+
+/// The playlist address in what yt-dlp printed.
+fn manifest_line(stdout: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(stdout).lines().map(str::trim).find(|line| line.starts_with("http")).map(str::to_string)
 }
 
 fn direct_blocking(id: &str, max_height: u32) -> Result<Resolved, String> {
@@ -578,11 +687,15 @@ fn direct_blocking(id: &str, max_height: u32) -> Result<Resolved, String> {
 
 /// Every yt-dlp call is built here, and none reads the user's yt-dlp
 /// configuration: a file there can add cookies, a proxy or an account to a
-/// request the app means to make anonymously.
-fn ytdlp_command(args: &[&str], url: &str) -> Command {
+/// request the app means to make anonymously. The one call that carries the
+/// account is given its cookie file here, by [`resolve_signed`].
+fn ytdlp_command(cookies: Option<&Path>, args: &[&str], url: &str) -> Command {
     let mut command = Command::new(crate::tools::ytdlp());
+    command.arg("--ignore-config");
+    if let Some(cookies) = cookies {
+        command.arg("--cookies").arg(cookies);
+    }
     command
-        .arg("--ignore-config")
         .args(args)
         .arg(url)
         .stdin(Stdio::null())
@@ -611,6 +724,7 @@ pub async fn video_metadata(id: &str) -> Result<serde_json::Value, String> {
         use std::io::Read;
 
         let mut child = ytdlp_command(
+            None,
             &[
                 "--no-playlist", "--skip-download", "--no-warnings",
                 "--socket-timeout", "5", "--retries", "0", "--extractor-retries", "0",
@@ -647,7 +761,13 @@ pub async fn video_metadata(id: &str) -> Result<serde_json::Value, String> {
 }
 
 fn run_ytdlp(args: &[&str], url: &str) -> Result<Vec<u8>, String> {
-    let output = ytdlp_command(args, url).output().map_err(|err| match err.kind() {
+    run_ytdlp_as(None, args, url)
+}
+
+/// Runs yt-dlp as nobody, or as the signed-in user when given the copy of
+/// the session's cookies.
+fn run_ytdlp_as(cookies: Option<&Path>, args: &[&str], url: &str) -> Result<Vec<u8>, String> {
+    let output = ytdlp_command(cookies, args, url).output().map_err(|err| match err.kind() {
         std::io::ErrorKind::NotFound => "yt-dlp is not installed. Install it with \
                 `brew install yt-dlp` (macOS) or `winget install yt-dlp` (Windows)."
             .to_string(),
@@ -1532,8 +1652,60 @@ https://host/avc1-1440p30/index.m3u8
     #[test]
     fn every_ytdlp_call_ignores_the_users_configuration() {
         let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
-        let command = ytdlp_command(&["--no-playlist", "-g"], url);
+        let command = ytdlp_command(None, &["--no-playlist", "-g"], url);
         let args: Vec<_> = command.get_args().collect();
         assert_eq!(args, ["--ignore-config", "--no-playlist", "-g", url]);
+    }
+
+    /// The signed lookup hands yt-dlp the copy of the session and still keeps
+    /// it away from the user's own configuration.
+    #[test]
+    fn a_signed_ytdlp_call_names_the_cookie_copy_and_still_ignores_the_configuration() {
+        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        let command = ytdlp_command(Some(Path::new("session/helper.txt")), &["-g"], url);
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args, ["--ignore-config", "--cookies", "session/helper.txt", "-g", url]);
+    }
+
+    #[test]
+    fn a_refusal_that_asks_to_confirm_you_are_not_a_bot_is_the_bot_check() {
+        let refused = |reason: &str| {
+            parse_player(&json!({ "playabilityStatus": { "status": "LOGIN_REQUIRED", "reason": reason } }))
+        };
+        // YouTube writes the apostrophe curly; yt-dlp may print it straight.
+        assert!(refused("Sign in to confirm you\u{2019}re not a bot").bot_check);
+        assert!(refused("Sign in to confirm you're not a bot").bot_check);
+        assert!(refused("Sign in to confirm you\u{2019}re not a bot").manifest.is_none());
+    }
+
+    #[test]
+    fn a_video_that_asks_for_a_sign_in_for_its_age_limit_is_not_the_bot_check() {
+        let answer =
+            parse_player(&json!({ "playabilityStatus": { "status": "LOGIN_REQUIRED", "reason": "Sign in to confirm your age" } }));
+        assert!(!answer.bot_check);
+    }
+
+    #[test]
+    fn a_playable_video_is_not_the_bot_check_whatever_its_text_says() {
+        let answer = parse_player(&json!({ "playabilityStatus": { "status": "OK", "reason": "not a bot" } }));
+        assert!(!answer.bot_check);
+    }
+
+    #[test]
+    fn a_helpers_refusal_is_the_bot_check_only_when_it_says_so() {
+        let said = "Could not resolve this video: ERROR: [youtube] xn6J5BmQHcM: Sign in to confirm you\u{2019}re not a bot. Use --cookies";
+        assert_eq!(no_stream(said.to_string()), NoStream::BotCheck);
+        let other = "Could not resolve this video: ERROR: [youtube] abc: Video unavailable";
+        assert_eq!(no_stream(other.to_string()), NoStream::Failed(other.to_string()));
+    }
+
+    #[test]
+    fn the_copy_of_the_session_is_deleted_when_the_lookup_lets_go_of_it() {
+        let path = std::env::temp_dir().join(format!("rusttube-stream-copy-{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(&path, "cookies").unwrap();
+        drop(CookieCopy(path.clone()));
+        assert!(!path.exists());
+        // Letting go of one that is already gone is quiet.
+        drop(CookieCopy(path));
     }
 }

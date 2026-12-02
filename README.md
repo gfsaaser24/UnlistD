@@ -477,6 +477,22 @@ snapshot. Use provider app passwords; a future version should move this to the
 OS keychain. rclone keeps its own credentials in `rclone.conf`, outside
 RustTube — the app only stores the remote path.
 
+### When YouTube asks for a sign-in before it plays anything
+
+YouTube sometimes refuses every anonymous request from a network until the
+viewer signs in ("Sign in to confirm you're not a bot"). Nothing anonymous gets
+past that, so RustTube does not keep trying: hovers and previews stop asking
+for streams for half an hour, which also lets the refusal lift sooner.
+
+If you are signed in (below), a video you open is then asked for with your
+account: yt-dlp is given a private copy of the session's cookies, which is
+deleted as soon as it has run. Only a video you open is asked for this way,
+never a hover, a preview or a download, and nothing is written to your account.
+**Play as me when YouTube asks for a sign-in** in Settings → Account turns this
+off. YouTube does not support using an account outside its own apps and can
+restrict one that is. If you are not signed in, the message says so and points
+to Settings → Account.
+
 ### Signing in
 
 Signing in is optional; RustTube works without an account. On Windows,

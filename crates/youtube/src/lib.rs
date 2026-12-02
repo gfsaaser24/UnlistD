@@ -16,7 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub mod account;
@@ -116,6 +116,15 @@ impl YouTube {
         let deleted = self.session.sign_out();
         self.client.reset_visitor();
         deleted
+    }
+
+    /// Writes a copy of the signed-in session's cookies to `name` in `folder`
+    /// for a helper program, readable by this user only, and returns where it
+    /// is. The one caller is the stream lookup that asks as the user after
+    /// YouTube refused the anonymous one; it deletes the copy when the helper
+    /// has run. Nothing is written unless a session is signed in.
+    pub fn write_session_cookies(&self, folder: &Path, name: &str) -> Result<PathBuf, String> {
+        self.session.export(folder, name)
     }
 
     /// One InnerTube call as the signed-in user. The number beside the answer

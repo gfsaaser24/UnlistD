@@ -504,6 +504,23 @@ impl Session {
         })
     }
 
+    /// Writes the signed-in session's cookies to `name` in `folder` as a
+    /// Netscape cookie file that only the user can read: a copy for a helper
+    /// program that has to ask YouTube as the user, which the caller deletes
+    /// once the helper is done. Only a signed-in session has anything to
+    /// write.
+    pub(crate) fn export(&self, folder: &Path, name: &str) -> Result<PathBuf, String> {
+        let inner = self.lock();
+        match inner.state {
+            SessionState::SignedIn => {}
+            SessionState::Private => return Err(NOT_SIGNED_IN.to_string()),
+            SessionState::Expired => return Err(ENDED.to_string()),
+        }
+        write_private(folder, name, &inner.jar.to_netscape())
+            .map_err(|err| format!("Could not write the session for the helper: {err}"))?;
+        Ok(folder.join(name))
+    }
+
     /// Takes in the `Set-Cookie` lines of an answer from `host` to a request
     /// signed in `epoch`, and stores the result.
     ///
@@ -792,6 +809,29 @@ SAPISID3PHASH 1700000000_898be6c615e322770fcdc5dd5d0a8a799ff7f1d6_u";
                 std::fs::metadata(folder.session().join("cookies.txt")).expect("the session file").permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn a_signed_in_session_writes_a_private_copy_of_its_cookies_for_a_helper() {
+        let folder = Folder::new("export");
+        let session = signed_in(&folder.session());
+        let copy = session.export(&folder.session(), "helper.txt").expect("a copy");
+        assert_eq!(copy, folder.session().join("helper.txt"));
+        assert_eq!(std::fs::read_to_string(&copy).expect("the copy"), KEPT);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&copy).expect("the copy").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn a_session_that_is_not_signed_in_writes_no_copy() {
+        let folder = Folder::new("export-private");
+        let session = Session::new();
+        assert_eq!(session.export(&folder.session(), "helper.txt").err().as_deref(), Some(NOT_SIGNED_IN));
+        assert!(!folder.session().join("helper.txt").exists());
     }
 
     #[test]
