@@ -341,6 +341,32 @@ fn says_bot_check(text: &str) -> bool {
     text.to_ascii_lowercase().contains("not a bot")
 }
 
+/// What every copy of the session made for a signed lookup is called, so
+/// that one a crash left behind can be told from the session's own files.
+const COPY_PREFIX: &str = "helper-";
+const COPY_SUFFIX: &str = ".txt";
+
+/// A name for a new copy of the session, unlike any other.
+pub fn session_copy_name() -> String {
+    format!("{COPY_PREFIX}{}{COPY_SUFFIX}", uuid::Uuid::new_v4())
+}
+
+/// Deletes the copies of the session that an earlier run left in `folder`:
+/// one is deleted when its lookup ends, but not when the app is ended in the
+/// middle of one. Called at launch, before any lookup.
+pub fn forget_session_copies(folder: &Path) {
+    let Ok(entries) = std::fs::read_dir(folder) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(COPY_PREFIX) && name.ends_with(COPY_SUFFIX) {
+            if let Err(err) = std::fs::remove_file(entry.path()) {
+                eprintln!("[stream] a copy of the session could not be deleted: {err}");
+            }
+        }
+    }
+}
+
 /// The private copy of the session's cookies that one signed lookup hands to
 /// yt-dlp. It is deleted when the lookup ends, however it ends.
 struct CookieCopy(PathBuf);
@@ -1697,6 +1723,22 @@ https://host/avc1-1440p30/index.m3u8
         assert_eq!(no_stream(said.to_string()), NoStream::BotCheck);
         let other = "Could not resolve this video: ERROR: [youtube] abc: Video unavailable";
         assert_eq!(no_stream(other.to_string()), NoStream::Failed(other.to_string()));
+    }
+
+    #[test]
+    fn copies_of_the_session_left_by_an_earlier_run_are_deleted_and_nothing_else_is() {
+        let folder = std::env::temp_dir().join(format!("rusttube-stream-copies-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let left = folder.join(session_copy_name());
+        for file in [left.clone(), folder.join("cookies.txt"), folder.join("session.json")] {
+            std::fs::write(file, "x").unwrap();
+        }
+        forget_session_copies(&folder);
+        assert!(!left.exists());
+        assert!(folder.join("cookies.txt").exists() && folder.join("session.json").exists());
+        // A folder that is not there is nothing to do.
+        forget_session_copies(&folder.join("missing"));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

@@ -4356,8 +4356,7 @@ impl App {
             return None;
         }
         let folder = self.session_folder.as_ref().ok()?;
-        let name = format!("helper-{}.txt", uuid::Uuid::new_v4());
-        match self.youtube.write_session_cookies(folder, &name) {
+        match self.youtube.write_session_cookies(folder, &stream::session_copy_name()) {
             Ok(path) => Some(path),
             Err(err) => {
                 eprintln!("[stream] {err}");
@@ -13068,6 +13067,7 @@ impl App {
         if let Err(why) = signin::remove_view_profile(folder, &signin::view_profile(folder)) {
             self.account_note = Some(Err(why));
         }
+        stream::forget_session_copies(folder);
         self.account = self.youtube.load_session(folder);
         self.account_import_last = self
             .with_db(|conn| db::get_setting(conn, account_import::LAST_RESULT_KEY))
