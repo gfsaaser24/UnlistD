@@ -4351,13 +4351,13 @@ impl App {
     /// A private copy of the session's cookies for one signed stream lookup,
     /// when the user is signed in and has left "Play as me" on. The lookup
     /// deletes it.
-    fn session_copy(&self) -> Option<PathBuf> {
+    fn session_copy(&self) -> Option<stream::CookieCopy> {
         if !self.account_playback || self.youtube.session_state() != SessionState::SignedIn {
             return None;
         }
         let folder = self.session_folder.as_ref().ok()?;
         match self.youtube.write_session_cookies(folder, &stream::session_copy_name()) {
-            Ok(path) => Some(path),
+            Ok(path) => Some(stream::CookieCopy::new(path)),
             Err(err) => {
                 eprintln!("[stream] {err}");
                 None
@@ -4367,7 +4367,7 @@ impl App {
 
     /// Asks for a video's stream as the signed-in user. Only for a video the
     /// user opened, after YouTube refused the anonymous lookup.
-    fn resolve_signed(&mut self, id: &str, height: u32, cookies: PathBuf) {
+    fn resolve_signed(&mut self, id: &str, height: u32, cookies: stream::CookieCopy) {
         let known_live = self.is_live(id);
         let id = id.to_string();
         self.spawn(async move {

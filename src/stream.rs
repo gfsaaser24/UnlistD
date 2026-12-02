@@ -368,8 +368,18 @@ pub fn forget_session_copies(folder: &Path) {
 }
 
 /// The private copy of the session's cookies that one signed lookup hands to
-/// yt-dlp. It is deleted when the lookup ends, however it ends.
-struct CookieCopy(PathBuf);
+/// yt-dlp. It is deleted when it is dropped: by the blocking task that runs
+/// yt-dlp once both runs have ended, or with the lookup if that is dropped
+/// before it starts. yt-dlp writes its cookie jar back to this file as it
+/// exits, so it must never be deleted while yt-dlp may still be running.
+pub struct CookieCopy(PathBuf);
+
+impl CookieCopy {
+    /// Takes charge of the copy written at `path`.
+    pub fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+}
 
 impl Drop for CookieCopy {
     fn drop(&mut self) {
@@ -384,28 +394,32 @@ impl Drop for CookieCopy {
 /// Resolves a video as the signed-in user, after YouTube refused the
 /// anonymous lookup. `cookies` is a private copy of the session's cookies
 /// (see `YouTube::write_session_cookies`); yt-dlp reads it, and it is deleted
-/// before this returns.
+/// once the last yt-dlp has exited, even when this lookup is dropped first.
 ///
 /// Only a video the user opened is resolved this way: never a hover, a
 /// prefetch or a download. It never answers [`NoStream::BotCheck`], so the
 /// caller cannot be sent round again.
-pub async fn resolve_signed(id: &str, max_height: u32, known_live: bool, cookies: PathBuf) -> Result<Resolved, NoStream> {
+pub async fn resolve_signed(id: &str, max_height: u32, known_live: bool, cookies: CookieCopy) -> Result<Resolved, NoStream> {
     let started = Instant::now();
-    let copy = CookieCopy(cookies);
     let max_height = max_height.max(1);
     let request = id.to_string();
-    let file = copy.0.clone();
-    // One blocking task for both yt-dlp runs, so the copy outlives them: the
-    // playlist first, and a single-file stream for a video that has none.
-    let found = tokio::task::spawn_blocking(move || match signed_manifest(&request, &file) {
-        Ok(master) => Ok(Signed::Playlist(master)),
-        Err(_) => signed_direct(&request, max_height, &file).map(Signed::Direct),
+    // One blocking task for both yt-dlp runs, and it owns the copy: if this
+    // lookup is dropped midway the task still runs to its end, so the copy is
+    // never deleted under a running yt-dlp that would write it back. The
+    // playlist first, and a single-file stream for a video that has none; a
+    // refusal with the bot check is not asked a second time.
+    let found = tokio::task::spawn_blocking(move || {
+        let copy = cookies;
+        match signed_manifest(&request, &copy.0) {
+            Ok(master) => Ok(Signed::Playlist(master)),
+            Err(err) if says_bot_check(&err) => Err(err),
+            Err(_) => signed_direct(&request, max_height, &copy.0).map(Signed::Direct),
+        }
     })
     .await
     .unwrap_or_else(|err| Err(format!("Stream resolution failed: {err}")));
-    drop(copy);
     log_timing("signed stream resolution", started);
-    let resolved = match found.map_err(NoStream::Failed)? {
+    let resolved = match found.map_err(signed_failure)? {
         Signed::Playlist(master) => {
             let playlist = http_text(&master).await.map_err(NoStream::Failed)?;
             resolved_from_playlist(&master, &playlist, max_height)
@@ -413,6 +427,19 @@ pub async fn resolve_signed(id: &str, max_height: u32, known_live: bool, cookies
         Signed::Direct(direct) => direct,
     };
     Ok(Resolved { live: known_live, ..resolved })
+}
+
+/// What the user reads when YouTube refused even the signed lookup with the
+/// bot check. yt-dlp's own text says to pass cookies, which was done.
+pub const SIGNED_BOT_CHECK: &str = "YouTube refused this video even with your account. Try again later.";
+
+/// Why a signed lookup failed, in words the user can act on.
+fn signed_failure(message: String) -> NoStream {
+    if says_bot_check(&message) {
+        NoStream::Failed(SIGNED_BOT_CHECK.to_string())
+    } else {
+        NoStream::Failed(message)
+    }
 }
 
 /// What a signed lookup found.
@@ -1739,6 +1766,28 @@ https://host/avc1-1440p30/index.m3u8
         // A folder that is not there is nothing to do.
         forget_session_copies(&folder.join("missing"));
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// A lookup that is dropped before it runs, as when the app closes at
+    /// once, still deletes the copy it was handed.
+    #[test]
+    fn a_signed_lookup_dropped_before_it_runs_deletes_the_copy() {
+        let path = std::env::temp_dir().join(format!("rusttube-stream-unpolled-{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(&path, "cookies").unwrap();
+        let lookup = resolve_signed("dQw4w9WgXcQ", 720, false, CookieCopy::new(path.clone()));
+        assert!(path.exists());
+        drop(lookup);
+        assert!(!path.exists());
+    }
+
+    /// yt-dlp's text after a refused signed lookup says to pass cookies;
+    /// they were passed, so the user reads something they can act on.
+    #[test]
+    fn a_signed_lookup_refused_with_the_bot_check_says_so_plainly() {
+        let said = "ERROR: [youtube] abc: Sign in to confirm you\u{2019}re not a bot. Use --cookies";
+        assert_eq!(signed_failure(said.to_string()), NoStream::Failed(SIGNED_BOT_CHECK.to_string()));
+        let other = "ERROR: [youtube] abc: Video unavailable";
+        assert_eq!(signed_failure(other.to_string()), NoStream::Failed(other.to_string()));
     }
 
     #[test]
