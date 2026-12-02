@@ -21,6 +21,8 @@ use app::App;
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
+    // Before anything else, and before any thread: see `mend_path`.
+    tools::mend_path();
     // Draw the app into the titlebar area: the top bar becomes the window
     // chrome. The macOS traffic lights start hidden and are revealed when the
     // pointer comes near them; on Windows the OS cannot hide just the caption

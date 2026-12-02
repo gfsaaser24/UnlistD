@@ -1,9 +1,72 @@
 //! One home for the helper programs RustTube starts: where each is found, and
 //! how a started one is ended together with everything it started.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
+
+/// Rewrites this process's PATH so that no folder on it is reached through a
+/// link. Call it once, first thing in `main`, before any thread exists: every
+/// helper program started later inherits the result, and so does the yt-dlp
+/// that libmpv starts by itself inside this process.
+///
+/// yt-dlp looks through every folder on PATH for programs it can use. Windows
+/// can refuse to let it walk through a junction ("the path cannot be traversed
+/// because it contains an untrusted mount point", error 448), and yt-dlp then
+/// fails the video instead of skipping the folder. The folder that showed this
+/// belonged to an unrelated program whose installer had put a junction on
+/// PATH. Naming the folder the link leads to keeps whatever is in it usable.
+pub fn mend_path() {
+    let Some(path) = std::env::var_os("PATH") else { return };
+    let mended = mended_path(std::env::split_paths(&path), through_a_link, resolved);
+    match std::env::join_paths(mended) {
+        Ok(joined) if joined != path => std::env::set_var("PATH", joined),
+        Ok(_) => {}
+        // A folder name that cannot be written back: leave PATH as it was.
+        Err(err) => eprintln!("[tools] PATH was left as it is: {err}"),
+    }
+}
+
+/// The folders of a PATH with each one that `linked` says is reached through
+/// a link replaced by what `resolve` makes of it, or left out when it makes
+/// nothing. The order, and every other folder, stays as it was.
+fn mended_path(
+    dirs: impl Iterator<Item = PathBuf>,
+    linked: impl Fn(&Path) -> bool,
+    resolve: impl Fn(&Path) -> Option<PathBuf>,
+) -> Vec<PathBuf> {
+    dirs.filter_map(|dir| if linked(&dir) { resolve(&dir) } else { Some(dir) }).collect()
+}
+
+/// Whether the folder, or a folder above it, is a symbolic link or a junction.
+/// A folder that cannot be looked at counts as one, so that it is resolved or
+/// left out rather than handed to a helper program as it is.
+fn through_a_link(dir: &Path) -> bool {
+    if !dir.is_absolute() {
+        return false;
+    }
+    dir.ancestors().filter(|part| part.parent().is_some()).any(|part| match std::fs::symlink_metadata(part) {
+        Ok(meta) => meta.file_type().is_symlink(),
+        // A folder that is not there is harmless on PATH.
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    })
+}
+
+/// The folder a linked folder leads to, in the plain form PATH takes.
+fn resolved(dir: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(dir).ok().map(plain)
+}
+
+/// A path without the `\\?\` that Windows puts in front of a resolved one:
+/// programs that search PATH do not all understand it. A network path keeps
+/// its long form, which has no plain equivalent that is safe to rebuild here.
+fn plain(path: PathBuf) -> PathBuf {
+    let Some(text) = path.to_str() else { return path };
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path,
+    }
+}
 
 /// Where a helper program is, as an absolute path: the copy shipped next to
 /// the app (inside the macOS bundle and the Windows zip) first, then the first
@@ -243,6 +306,70 @@ mod tests {
     /// and that folder is not one the user chose to run programs from. Tests
     /// run in the package folder, so its `Cargo.toml` is the file a relative
     /// search would find.
+    #[test]
+    fn a_linked_folder_on_path_is_replaced_by_where_it_leads() {
+        let dirs = ["/bin", "/apps/current/bin", "/usr/bin"].map(PathBuf::from);
+        let mended = mended_path(
+            dirs.into_iter(),
+            |dir| dir.starts_with("/apps/current"),
+            |_| Some(PathBuf::from("/apps/1.2.3/bin")),
+        );
+        assert_eq!(mended, ["/bin", "/apps/1.2.3/bin", "/usr/bin"].map(PathBuf::from));
+    }
+
+    #[test]
+    fn a_linked_folder_that_leads_nowhere_is_left_out() {
+        let dirs = ["/bin", "/broken"].map(PathBuf::from);
+        let mended = mended_path(dirs.into_iter(), |dir| dir == Path::new("/broken"), |_| None);
+        assert_eq!(mended, [PathBuf::from("/bin")]);
+    }
+
+    #[test]
+    fn a_path_without_links_is_not_resolved_at_all() {
+        let dirs = ["/bin", "/usr/bin"].map(PathBuf::from);
+        let mended = mended_path(dirs.clone().into_iter(), |_| false, |_| panic!("nothing to resolve"));
+        assert_eq!(mended, dirs);
+    }
+
+    #[test]
+    fn a_resolved_drive_path_loses_its_long_prefix_and_a_network_path_keeps_it() {
+        assert_eq!(plain(PathBuf::from(r"\\?\C:\Tools\bin")), PathBuf::from(r"C:\Tools\bin"));
+        assert_eq!(plain(PathBuf::from(r"\\?\UNC\server\share")), PathBuf::from(r"\\?\UNC\server\share"));
+        assert_eq!(plain(PathBuf::from(r"C:\Tools\bin")), PathBuf::from(r"C:\Tools\bin"));
+    }
+
+    #[test]
+    fn a_plain_folder_and_a_missing_one_are_not_links_and_a_relative_one_is_left_alone() {
+        let dir = scratch("plain");
+        assert!(!through_a_link(&dir));
+        assert!(!through_a_link(&dir.join("not-there")));
+        assert!(!through_a_link(Path::new("relative/bin")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The case from the field: a folder on PATH that is a junction.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_under_a_junction_is_found_and_resolved_to_the_real_folder() {
+        let dir = scratch("junction");
+        let real = dir.join("app-1.2.3");
+        std::fs::create_dir_all(real.join("bin")).unwrap();
+        let link = dir.join("current");
+        let made = Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&real).output().unwrap();
+        assert!(made.status.success(), "mklink failed: {}", String::from_utf8_lossy(&made.stderr));
+
+        let on_path = link.join("bin");
+        assert!(through_a_link(&on_path));
+        let leads_to = resolved(&on_path).expect("the junction resolves");
+        assert!(!through_a_link(&leads_to));
+        assert_eq!(leads_to, plain(std::fs::canonicalize(real.join("bin")).unwrap()));
+        assert!(!leads_to.to_string_lossy().starts_with(r"\\?\"));
+
+        // Removing the junction itself, not what it leads to.
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_relative_folder_is_never_searched() {
         let here = std::env::current_dir().unwrap();
