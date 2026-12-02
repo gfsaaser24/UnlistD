@@ -820,6 +820,9 @@ struct RunningDownload {
     cancelling: bool,
 }
 
+/// How long the pointer rests over a fullscreen video before it hides.
+const CURSOR_HIDE_AFTER: Duration = Duration::from_millis(1500);
+
 /// The player's controls show the volume rail beside the mute button from
 /// this width; narrower, the clock needs the room.
 const HUD_VOLUME_WIDTH: f32 = 420.0;
@@ -3875,7 +3878,14 @@ impl App {
     /// Auto-sync runs in the background every few minutes, so a second device
     /// catches up without anyone pressing anything.
     fn auto_sync_tick(&mut self) {
-        if self.sync_busy || self.last_auto_sync.elapsed() < Duration::from_secs(300) {
+        const EVERY: Duration = Duration::from_secs(300);
+        if self.sync_busy {
+            return;
+        }
+        let since = self.last_auto_sync.elapsed();
+        if since < EVERY {
+            // An idle window is not drawn, so wake for the next one.
+            self.ctx.request_repaint_after(EVERY - since);
             return;
         }
         self.adopt_rclone_if_needed();
@@ -5867,6 +5877,12 @@ impl App {
         // it moves, like a normal video player.
         let idle = self.last_pointer_move.elapsed().as_secs_f32();
         let hint = (1.0 - (idle - 2.0).max(0.0) / 0.8).clamp(0.0, 1.0);
+        // A paused picture draws nothing by itself: wake for the fade.
+        if idle < 2.0 {
+            ui.ctx().request_repaint_after(Duration::from_secs_f32(2.0 - idle));
+        } else if hint > 0.0 {
+            ui.ctx().request_repaint();
+        }
         if hint > 0.0 {
             ui.painter().text(
                 egui::pos2(screen.center().x, screen.top() + 16.0),
@@ -9264,10 +9280,14 @@ impl App {
                 egui::ScrollArea::vertical().max_height(190.0).show(ui, |ui| {
                     for chapter in &chapters {
                         ui.horizontal(|ui| {
-                            if ui
-                                .link(t::format_clock(chapter.seconds as f64))
-                                .clicked()
-                            {
+                            // One column for the times, so the titles share
+                            // a left edge however long the video.
+                            let time = ui.allocate_ui_with_layout(
+                                Vec2::new(CHAPTER_TIME_WIDTH, 18.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| ui.link(t::format_clock(chapter.seconds as f64)).clicked(),
+                            );
+                            if time.inner {
                                 seek = Some(chapter.seconds);
                             }
                             ui.add(
@@ -9476,7 +9496,7 @@ impl App {
 
     fn watch_description(&mut self, ui: &mut Ui, id: &str, meta: &str) {
         let mut retry = false;
-        t::panel_frame().inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+        t::panel_frame().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             if !meta.is_empty() {
                 ui.label(RichText::new(meta).font(t::medium(12.0)).color(t::dim()));
@@ -9484,7 +9504,10 @@ impl App {
             match &self.description {
                 Load::Ready(text) if !text.is_empty() => {
                     let expand = ui.id().with(("description-expanded", id));
-                    let expanded = ui.data(|data| data.get_temp::<bool>(expand)).unwrap_or(false);
+                    // `RUSTTUBE_SHOT_MENU=description` shows it open, for a capture.
+                    let expanded = ui.data(|data| data.get_temp::<bool>(expand)).unwrap_or(false)
+                        || (self.shot_path.is_some()
+                            && std::env::var("RUSTTUBE_SHOT_MENU").is_ok_and(|menu| menu == "description"));
                     let mut job = egui::text::LayoutJob::simple(
                         text.clone(), t::regular(13.0), t::text(), ui.available_width(),
                     );
@@ -13315,10 +13338,14 @@ impl eframe::App for App {
         self.show_away_picture(ctx);
         if self.scrubbing {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-        } else if self.fullscreen && !self.bookmark_menu_open && !self.playback_menu_open
-            && self.last_pointer_move.elapsed() > Duration::from_millis(1500)
-        {
-            ctx.set_cursor_icon(egui::CursorIcon::None);
+        } else if self.fullscreen && !self.bookmark_menu_open && !self.playback_menu_open {
+            let still = self.last_pointer_move.elapsed();
+            if still > CURSOR_HIDE_AFTER {
+                ctx.set_cursor_icon(egui::CursorIcon::None);
+            } else {
+                // Nothing else may draw the next frame of a paused picture.
+                ctx.request_repaint_after(CURSOR_HIDE_AFTER - still);
+            }
         }
         self.sync_hover_preview();
         self.tick_note(ctx);
@@ -13631,6 +13658,8 @@ fn gated_button(ui: &mut Ui, label: &str, reason: Option<&str>) -> bool {
     }
 }
 
+/// The column a chapter's start time takes, wide enough for "10:00:00".
+const CHAPTER_TIME_WIDTH: f32 = 56.0;
 /// The room the Save settings button needs at the end of the tab row.
 const SAVE_BUTTON_ROOM: f32 = 132.0;
 /// The widest the Settings column grows, so its lines stay readable.

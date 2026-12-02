@@ -71,6 +71,8 @@ const MPV_FORMAT_DOUBLE: c_int = 5;
 
 const MPV_EVENT_END_FILE: c_int = 7;
 const MPV_EVENT_FILE_LOADED: c_int = 8;
+/// What `mpv_wait_event` returns when its wait ran out with nothing to report.
+const MPV_EVENT_NONE: c_int = 0;
 const MPV_EVENT_SHUTDOWN: c_int = 1;
 const MPV_EVENT_PROPERTY_CHANGE: c_int = 22;
 
@@ -855,7 +857,12 @@ impl Inner {
                 MPV_EVENT_SHUTDOWN => return,
                 _ => {}
             }
-            self.ctx.request_repaint();
+            // The wait times out five times a second with nothing to say;
+            // drawing the window for each of those kept a still page
+            // repainting forever.
+            if event.event_id != MPV_EVENT_NONE {
+                self.ctx.request_repaint();
+            }
             self.check_stall();
         }
     }
