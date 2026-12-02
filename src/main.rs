@@ -26,7 +26,7 @@ fn main() -> eframe::Result<()> {
     // pointer comes near them; on Windows the OS cannot hide just the caption
     // buttons, so the frame is dropped and the bar draws its own.
     let viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1200.0, 740.0])
+        .with_inner_size(window_size())
         .with_min_inner_size([900.0, 560.0])
         .with_title("RustTube")
         .with_app_id("rusttube")
@@ -79,6 +79,19 @@ fn round_window_corners(cc: &eframe::CreationContext<'_>) {
             std::mem::size_of_val(&preference) as u32,
         );
     }
+}
+
+/// The window's first size: 1200 by 740, or for a capture the size
+/// `RUSTTUBE_WINDOW=<width>x<height>` names, so a frame can be taken at the
+/// smallest and at a large size. The minimum size still applies.
+fn window_size() -> [f32; 2] {
+    std::env::var_os("RUSTTUBE_SHOT")
+        .and_then(|_| std::env::var("RUSTTUBE_WINDOW").ok())
+        .and_then(|value| {
+            let (width, height) = value.trim().split_once('x')?;
+            Some([width.parse().ok()?, height.parse().ok()?])
+        })
+        .unwrap_or([1200.0, 740.0])
 }
 
 /// Embed the generated icon so bundled builds do not depend on the working

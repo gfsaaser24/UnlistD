@@ -12,6 +12,8 @@ fn popout_id() -> egui::ViewportId {
 }
 
 /// The pop-out window's size the first time it opens.
+/// How far below its place the mini player starts as it arrives, in points.
+const MINI_RISE: f32 = 12.0;
 const POPOUT_SIZE: Vec2 = Vec2::new(480.0, 270.0);
 /// How long the controls stay up after the pointer last moved.
 const CONTROLS_LINGER: Duration = Duration::from_millis(2200);
@@ -249,7 +251,9 @@ impl App {
         match picture {
             Picture::MiniPlayer => self.mini_player(ctx),
             Picture::PopOut => self.pop_out_window(ctx),
-            Picture::Nowhere | Picture::WatchPage | Picture::SoundOnly => {}
+            Picture::Nowhere | Picture::WatchPage | Picture::SoundOnly => {
+                self.mini_arrival(ctx, false);
+            }
         }
         if picture != Picture::PopOut && self.away.popout.shown {
             self.away.popout.shown = false;
@@ -314,18 +318,29 @@ impl App {
 
     // ------------------------------------------------------------ mini player
 
+    /// How far the mini player has arrived, 0 to 1. It rises into place on
+    /// the drawer curve; while it is not shown the value drops at once, so
+    /// the next time it appears it arrives again instead of popping in.
+    /// The app's animation speed sets the pace.
+    fn mini_arrival(&self, ctx: &egui::Context, shown: bool) -> f32 {
+        let seconds = if shown { t::PANEL_SECONDS * self.anim_scale() } else { 0.0 };
+        ctx.animate_bool_with_time_and_easing(egui::Id::new("mini-player-arrival"), shown, seconds, t::ease_drawer)
+    }
+
     fn mini_player(&mut self, ctx: &egui::Context) {
         let screen = ctx.screen_rect();
         let rect = pip::mini_rect(screen, t::TOP_BAR_HEIGHT, self.away.mini_offset);
         self.away.mini_rect = Some(rect);
         let snapshot = self.player.snapshot();
         let forced = self.away.aids.hover == Some(HoverAid::Mini);
+        let arrived = self.mini_arrival(ctx, true);
         let mut action = None;
         egui::Area::new(egui::Id::new("mini-player"))
             .order(egui::Order::Middle)
-            .fixed_pos(rect.min)
+            .fixed_pos(rect.min + Vec2::new(0.0, MINI_RISE * (1.0 - arrived)))
             .constrain(false)
             .show(ctx, |ui| {
+                ui.set_opacity(arrived);
                 action = self.mini_player_ui(ui, rect, screen, snapshot, forced);
             });
         if let Some(action) = action {
@@ -343,27 +358,19 @@ impl App {
     ) -> Option<Action> {
         let (rect, surface) = ui.allocate_exact_size(rect.size(), Sense::click_and_drag());
         let id = self.player.now().map(|now| now.video_id.as_str()).unwrap_or_default();
-        let radius = CornerRadius::same(t::RADIUS);
-        ui.painter().add(
-            egui::epaint::Shadow {
-                offset: [0, 6],
-                blur: 22,
-                spread: 0,
-                color: Color32::from_black_alpha(150),
-            }
-            .as_shape(rect, radius),
-        );
-        ui.painter().rect_filled(rect, radius, Color32::BLACK);
+        let radius = CornerRadius::same(t::RADIUS_FLOAT);
+        ui.painter().add(t::float_shadow().as_shape(rect, radius));
+        ui.painter().rect_filled(rect, radius, t::scrim(255));
         self.paint_poster(ui, rect, id);
         if snapshot.started {
-            self.player.paint(ui, rect);
+            self.player.paint_with_radius(ui, rect, f32::from(t::RADIUS_FLOAT));
         }
         // A letterboxed picture is black at its sides, like the page under it;
         // the edge keeps the player's outline.
         ui.painter().rect_stroke(
             rect,
             radius,
-            Stroke::new(1.0_f32, Color32::from_white_alpha(26)),
+            Stroke::new(1.0_f32, t::media_line()),
             egui::StrokeKind::Outside,
         );
 
@@ -392,7 +399,7 @@ impl App {
             return action;
         }
         ui.painter()
-            .rect_filled(rect, radius, Color32::from_black_alpha((90.0 * alpha) as u8));
+            .rect_filled(rect, radius, t::scrim((90.0 * alpha) as u8));
         let mut controls = ui.new_child(egui::UiBuilder::new().id_salt("mini-controls").max_rect(rect));
         controls.set_opacity(alpha);
 
@@ -432,7 +439,7 @@ impl App {
             );
             let fraction = (snapshot.position / duration).clamp(0.0, 1.0) as f32;
             let painter = controls.painter();
-            painter.rect_filled(track, CornerRadius::same(2), Color32::from_white_alpha(60));
+            painter.rect_filled(track, CornerRadius::same(2), t::media_line());
             painter.rect_filled(
                 Rect::from_min_size(track.min, Vec2::new(track.width() * fraction, track.height())),
                 CornerRadius::same(2),
@@ -510,7 +517,7 @@ impl App {
         }
         let snapshot = self.player.snapshot();
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(Color32::BLACK))
+            .frame(egui::Frame::NONE.fill(t::scrim(255)))
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 let surface = ui.interact(rect, egui::Id::new("popout-surface"), Sense::click_and_drag());
@@ -623,7 +630,7 @@ impl App {
         );
         let mut seek = controls.new_child(egui::UiBuilder::new().max_rect(bar));
         let fraction = if duration > 0.0 { (snapshot.position / duration) as f32 } else { 0.0 };
-        let (_, _, target) = t::progress(&mut seek, bar.width(), fraction, 4.0, Color32::WHITE);
+        let (_, _, target) = t::progress(&mut seek, bar.width(), fraction, 4.0, t::accent());
         if let (Some(target), true) = (target, duration > 0.0) {
             actions.push(Action::SeekTo(target as f64 * duration));
         }
@@ -648,14 +655,14 @@ impl App {
         } else {
             t::format_clock(snapshot.position)
         };
-        bottom.add(egui::Label::new(RichText::new(clock).font(t::medium(12.0)).color(t::text())).selectable(false));
+        t::steady_text(&mut bottom, &clock, t::medium(12.0), t::ON_MEDIA);
         bottom.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             let volume = self.player.volume();
             let muted = self.player.muted;
             if rect.width() >= 320.0 {
                 let shown = if muted { 0.0 } else { volume as f32 / 130.0 };
-                let (slider, _, target) = t::progress(ui, 72.0, shown, 3.0, Color32::WHITE);
+                let (slider, _, target) = t::progress(ui, 72.0, shown, 3.0, t::ON_MEDIA);
                 slider.on_hover_text(format!("Volume {volume}% (Up / Down)"));
                 if let Some(target) = target {
                     actions.push(Action::Volume((target * 130.0).round() as i32));
@@ -770,7 +777,7 @@ impl App {
     pub(super) fn popped_out_poster(&mut self, ui: &mut Ui, poster: Rect, id: &str) {
         self.paint_poster(ui, poster, id);
         ui.painter()
-            .rect_filled(poster, CornerRadius::same(t::RADIUS), Color32::from_black_alpha(165));
+            .rect_filled(poster, CornerRadius::same(t::RADIUS_CARD), t::scrim(165));
         let center = poster.center();
         t::paint_icon(
             ui.painter(),
@@ -787,16 +794,7 @@ impl App {
         );
         let button = Rect::from_center_size(egui::pos2(center.x, center.y + 30.0), Vec2::new(132.0, 32.0));
         // A child, so the button does not move the page's own layout.
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(button));
-        let clicked = child
-            .add_sized(
-                button.size(),
-                egui::Button::new(RichText::new("Bring it back").font(t::medium(12.5)).color(t::on_accent()))
-                    .fill(t::accent())
-                    .corner_radius(CornerRadius::same(t::RADIUS)),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked();
+        let clicked = t::button_at(ui, button, t::Kind::Accent, "Bring it back", 13.0).clicked();
         if clicked {
             self.away.detached = Detached::Follow;
         }
@@ -816,34 +814,50 @@ impl App {
         let forced = self.away.aids.hover == Some(HoverAid::NowPlaying);
         let hovered = forced || ui.rect_contains_pointer(rect);
         let painter = ui.painter();
-        painter.rect_filled(
-            rect,
-            CornerRadius::same(t::RADIUS),
-            if hovered { t::panel_3() } else { t::panel_2() },
-        );
+        let radius = CornerRadius::same(t::RADIUS);
+        if hovered {
+            painter.rect_filled(rect, radius, t::tint(t::TINT_HOVER));
+        }
+        painter.rect_stroke(rect, radius, Stroke::new(1.0_f32, t::line()), egui::StrokeKind::Inside);
+        if snapshot.duration > 0.0 {
+            let fraction = (snapshot.position / snapshot.duration).clamp(0.0, 1.0) as f32;
+            let foot = Rect::from_min_size(
+                egui::pos2(rect.left() + t::SPACE_3, rect.bottom() - 3.0),
+                Vec2::new((rect.width() - 2.0 * t::SPACE_3) * fraction, 2.0),
+            );
+            painter.rect_filled(foot, CornerRadius::same(1), t::accent());
+        }
 
         let icon_rect = Rect::from_center_size(egui::pos2(rect.left() + 26.0, rect.center().y), Vec2::splat(32.0));
         let toggle = ui
             .interact(icon_rect, ui.id().with("now-playing-toggle"), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let held = toggle.is_pointer_button_down_on();
         let (glyph, color, fill) = if hovered {
             let (glyph, _) = transport_icon(snapshot.paused);
-            let fill = if toggle.hovered() { Color32::from_white_alpha(40) } else { Color32::from_white_alpha(18) };
+            let fill = if held {
+                t::TINT_HELD + 10
+            } else if toggle.hovered() {
+                t::TINT_HELD
+            } else {
+                t::TINT_HOVER
+            };
             (glyph, t::text(), fill)
         } else if snapshot.paused {
-            (t::Icon::Pause, t::dim(), Color32::from_white_alpha(10))
+            (t::Icon::Pause, t::dim(), t::TINT_HOVER)
         } else {
-            (t::Icon::Volume, t::accent(), t::accent().gamma_multiply(0.16))
+            (t::Icon::Volume, t::text(), t::TINT_SELECTED)
         };
-        painter.circle_filled(icon_rect.center(), 16.0, fill);
-        t::paint_icon(painter, Rect::from_center_size(icon_rect.center(), Vec2::splat(17.0)), &glyph, color);
+        painter.circle_filled(icon_rect.center(), 16.0, t::tint(fill));
+        let glyph_size = if held { 16.0 } else { 17.0 };
+        t::paint_icon(painter, Rect::from_center_size(icon_rect.center(), Vec2::splat(glyph_size)), &glyph, color);
 
         let stop_rect = Rect::from_center_size(egui::pos2(rect.right() - 18.0, rect.center().y), Vec2::splat(24.0));
         let text_left = icon_rect.right() + 10.0;
         let text_right = if hovered { stop_rect.left() - 6.0 } else { rect.right() - 12.0 };
         let text_width = (text_right - text_left).max(0.0);
         let title_color = if snapshot.paused && !hovered { t::dim() } else { t::text() };
-        let title = elided(painter, &now.title, t::medium(12.5), title_color, text_width);
+        let title = elided(painter, &now.title, t::medium(13.0), title_color, text_width);
         let channel = elided(painter, &now.channel_name, t::regular(11.0), t::dim_2(), text_width);
         let gap = 3.0;
         let block = title.size().y + gap + channel.size().y;
@@ -858,15 +872,9 @@ impl App {
                 .interact(stop_rect, ui.id().with("now-playing-stop"), Sense::click())
                 .on_hover_text("Stop")
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if response.hovered() {
-                painter.circle_filled(stop_rect.center(), 12.0, Color32::from_white_alpha(24));
-            }
-            t::paint_icon(
-                painter,
-                Rect::from_center_size(stop_rect.center(), Vec2::splat(14.0)),
-                &t::Icon::Close,
-                if response.hovered() { t::text() } else { t::dim() },
-            );
+            t::paint_chrome_button(ui, stop_rect, &response, true, |painter, rect, color| {
+                t::paint_icon(painter, Rect::from_center_size(rect.center(), rect.size() * 0.58), &t::Icon::Close, color);
+            });
             stop = Some(response);
         }
         let toggle_hint = if snapshot.paused { "Play" } else { "Pause" };
@@ -899,8 +907,11 @@ impl App {
         }
         let mut choice = self.away.picture;
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = t::SPACE_1;
             for option in AwayPicture::ALL {
-                ui.selectable_value(&mut choice, option, option.label());
+                if t::chip(ui, choice == option, option.label(), 13.0, 30.0).clicked() {
+                    choice = option;
+                }
             }
         });
         if choice != self.away.picture {
@@ -912,11 +923,11 @@ impl App {
             }
         }
         let mut on_top = self.away.on_top;
-        if ui.checkbox(&mut on_top, "Keep the pop-out window on top").changed() && self.store_away_flag("popout_on_top", on_top) {
+        if t::checkbox(ui, &mut on_top, "Keep the pop-out window on top").changed() && self.store_away_flag("popout_on_top", on_top) {
             self.away.on_top = on_top;
         }
         let mut borderless = self.away.borderless;
-        if ui.checkbox(&mut borderless, "Pop-out window without a border").changed()
+        if t::checkbox(ui, &mut borderless, "Pop-out window without a border").changed()
             && self.store_away_flag("popout_borderless", borderless)
         {
             self.away.borderless = borderless;
@@ -953,26 +964,27 @@ fn overlay_button(ui: &Ui, rect: Rect, id: &str, icon: t::Icon, hint: &str) -> e
     toggle_button(ui, rect, id, icon, false, hint)
 }
 
-/// `overlay_button` for a switch: while it is on, the disc is the accent.
+/// `overlay_button` for a switch. While it is on the disc is white with a
+/// dark glyph, the way a chosen chip is a neutral fill: the accent is kept
+/// for the action and the focus.
 fn toggle_button(ui: &Ui, rect: Rect, id: &str, icon: t::Icon, on: bool, hint: &str) -> egui::Response {
     let response = ui
         .interact(rect, ui.id().with(id), Sense::click())
         .on_hover_text(hint)
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    let fill = match (on, response.hovered()) {
-        (true, false) => t::accent(),
-        (true, true) => t::accent().gamma_multiply(0.85),
-        (false, true) => Color32::from_black_alpha(220),
-        (false, false) => Color32::from_black_alpha(150),
+    let held = response.is_pointer_button_down_on();
+    let fill = match (on, held, response.hovered()) {
+        (true, true, _) => t::dim(),
+        (true, false, true) => t::ON_MEDIA,
+        (true, false, false) => t::text(),
+        (false, true, _) => t::scrim(250),
+        (false, false, true) => t::scrim(220),
+        (false, false, false) => t::scrim(150),
     };
-    let color = if on { t::on_accent() } else { t::text() };
+    let color = if on { t::bg() } else { t::ON_MEDIA };
     ui.painter().circle_filled(rect.center(), rect.width() * 0.5, fill);
-    t::paint_icon(
-        ui.painter(),
-        Rect::from_center_size(rect.center(), Vec2::splat(rect.width() * 0.56)),
-        &icon,
-        color,
-    );
+    let glyph = rect.width() * if held { 0.52 } else { 0.56 };
+    t::paint_icon(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(glyph)), &icon, color);
     response
 }
 
@@ -986,7 +998,7 @@ fn elided(painter: &egui::Painter, text: &str, font: FontId, color: Color32, wid
 /// A shade that fades out from one edge of `rect`, so controls read over a
 /// bright picture without darkening all of it.
 fn scrim(painter: &egui::Painter, rect: Rect, from_top: bool, alpha: u8) {
-    let dark = Color32::from_black_alpha(alpha);
+    let dark = t::scrim(alpha);
     let (top, bottom) = if from_top {
         (dark, Color32::TRANSPARENT)
     } else {

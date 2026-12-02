@@ -587,11 +587,11 @@ impl Player {
         }
     }
 
-    /// Paint the current video frame into `rect` with the app's rounded
-    /// corners. Must be called from the UI thread; the GL work happens in
+    /// Paint the current video frame into `rect` with the corners of a
+    /// picture. Must be called from the UI thread; the GL work happens in
     /// egui's paint callback.
     pub fn paint(&self, ui: &egui::Ui, rect: egui::Rect) {
-        self.paint_with_radius(ui, rect, 8.0);
+        self.paint_with_radius(ui, rect, f32::from(crate::theme::RADIUS_CARD));
     }
 
     /// Paint the frame with corners of `radius` points. Any window's painter

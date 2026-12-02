@@ -820,6 +820,10 @@ struct RunningDownload {
     cancelling: bool,
 }
 
+/// The player's controls show the volume rail beside the mute button from
+/// this width; narrower, the clock needs the room.
+const HUD_VOLUME_WIDTH: f32 = 420.0;
+
 /// How quickly the top bar slides in and out. It is chrome rather than a page,
 /// so it moves faster than the sidebar slide.
 const CHROME_DURATION: f32 = 0.16;
@@ -2077,6 +2081,12 @@ impl App {
                 }
             }
         }
+        // Debug aid for captures: RUSTTUBE_TOAST="Saved" raises that toast.
+        if app.shot_path.is_some() {
+            if let Ok(message) = std::env::var("RUSTTUBE_TOAST") {
+                app.toast(message);
+            }
+        }
         // Warm the public YouTube visitor context alongside the first screen,
         // so the first play request does not pay for it.
         app.rt.spawn(crate::stream::warm_visitor_data());
@@ -2454,8 +2464,7 @@ impl App {
     /// or is not installed, so it is stored at once and is not synced.
     fn streamlink_setting(&mut self, ui: &mut Ui) {
         let mut enabled = self.streamlink_enabled;
-        if ui
-            .checkbox(&mut enabled, "Use Streamlink for live streams when installed")
+        if t::checkbox(ui, &mut enabled, "Use Streamlink for live streams when installed")
             .changed()
         {
             let value = if enabled { "1" } else { "0" };
@@ -2639,7 +2648,7 @@ impl App {
     fn download_entry(&mut self, ui: &mut Ui, card: &VideoCard, upcoming: bool) {
         let blocked = downloads::blocked(card.live, upcoming, self.ffmpeg().is_some());
         let clicked = ui
-            .add_enabled_ui(blocked.is_none(), |ui| t::quiet_button(ui, "Download"))
+            .add_enabled_ui(blocked.is_none(), |ui| t::menu_item(ui, "Download"))
             .inner
             .clicked();
         if let Some(reason) = blocked {
@@ -5226,21 +5235,9 @@ impl App {
                     } else {
                         back
                     };
-                    let back_tint = if !can_go_back {
-                        t::dim_2().gamma_multiply(0.6)
-                    } else if back.hovered() {
-                        t::text()
-                    } else {
-                        t::dim()
-                    };
-                    if can_go_back && back.hovered() {
-                        ui.painter().rect_filled(
-                            back_rect,
-                            CornerRadius::same(t::RADIUS),
-                            t::panel_2(),
-                        );
-                    }
-                    t::paint_icon(ui.painter(), back_rect, &t::Icon::Back, back_tint);
+                    t::paint_chrome_button(ui, back_rect, &back, can_go_back, |painter, rect, color| {
+                        t::paint_icon(painter, rect, &t::Icon::Back, color);
+                    });
                     if can_go_back && back.clicked() {
                         self.back();
                     }
@@ -5251,6 +5248,9 @@ impl App {
                         .desired_width(field_width - 20.0)
                         .margin(Vec2::new(10.0, 8.0));
                     let response = ui.add(field);
+                    if focus_aid("search") {
+                        response.request_focus();
+                    }
                     self.search_rect = Some(response.rect);
                     self.search_focused = response.has_focus();
                     if response.changed() {
@@ -5288,26 +5288,9 @@ impl App {
                     } else {
                         forward_button
                     };
-                    let forward_tint = if !can_go_forward {
-                        t::dim_2().gamma_multiply(0.6)
-                    } else if forward_button.hovered() {
-                        t::text()
-                    } else {
-                        t::dim()
-                    };
-                    if can_go_forward && forward_button.hovered() {
-                        ui.painter().rect_filled(
-                            forward_rect,
-                            CornerRadius::same(t::RADIUS),
-                            t::panel_2(),
-                        );
-                    }
-                    t::paint_icon(
-                        ui.painter(),
-                        forward_rect,
-                        &t::Icon::Forward,
-                        forward_tint,
-                    );
+                    t::paint_chrome_button(ui, forward_rect, &forward_button, can_go_forward, |painter, rect, color| {
+                        t::paint_icon(painter, rect, &t::Icon::Forward, color);
+                    });
                     if can_go_forward && forward_button.clicked() {
                         self.forward();
                     }
@@ -5326,17 +5309,13 @@ impl App {
                     let response = ui
                         .interact(pill, ui.id().with("update-pill"), Sense::click())
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    ui.painter().rect_filled(
-                        pill,
-                        CornerRadius::same(t::RADIUS),
-                        if response.hovered() { t::panel_3() } else { t::panel_2() },
-                    );
+                    t::paint_row_fill(ui.painter(), pill, &response, true);
                     ui.painter().text(
                         pill.center(),
                         Align2::CENTER_CENTER,
                         "Update",
-                        t::semibold(12.0),
-                        t::accent(),
+                        t::medium(12.0),
+                        t::accent_soft(),
                     );
                     if response.clicked() {
                         self.open_settings(SettingsLink::Update);
@@ -5346,6 +5325,7 @@ impl App {
 
                 // The update pill owns this corner when there is one, so the
                 // sync chip only draws when it cannot collide with it.
+                let group_right = center + group_width / 2.0;
                 if self.update.installable().is_none() {
                     let chip = Rect::from_min_size(
                         egui::pos2(
@@ -5354,7 +5334,10 @@ impl App {
                         ),
                         Vec2::new(118.0, 26.0),
                     );
-                    self.sync_chip(ui, chip);
+                    // In a narrow window it would sit on the search field.
+                    if chip.left() >= group_right + t::SPACE_2 {
+                        self.sync_chip(ui, chip);
+                    }
                 }
 
                 // Keep the toggle out of the centered navigation: reveal it
@@ -5383,19 +5366,9 @@ impl App {
                             Sense::click(),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if toggle.hovered() {
-                        ui.painter().rect_filled(
-                            toggle_rect,
-                            CornerRadius::same(t::RADIUS),
-                            t::panel_2(),
-                        );
-                    }
-                    t::paint_icon(
-                        ui.painter(),
-                        toggle_rect,
-                        &t::Icon::Sidebar,
-                        if toggle.hovered() { t::text() } else { t::dim() },
-                    );
+                    t::paint_chrome_button(ui, toggle_rect, &toggle, true, |painter, rect, color| {
+                        t::paint_icon(painter, rect, &t::Icon::Sidebar, color);
+                    });
                     if toggle.clicked() {
                         self.sidebar_visible = !self.sidebar_visible;
                         let visible = self.sidebar_visible;
@@ -5514,7 +5487,7 @@ impl App {
             travel_duration(CHROME_DURATION * self.anim_scale(), self.topbar_from, target);
         let progress = (self.topbar_started.elapsed().as_secs_f32() / duration).clamp(0.0, 1.0);
         self.topbar_reveal =
-            self.topbar_from + (self.topbar_to - self.topbar_from) * t::smoothstep(progress);
+            self.topbar_from + (self.topbar_to - self.topbar_from) * t::ease_drawer(progress);
         if progress < 1.0 {
             ctx.request_repaint();
         }
@@ -5555,22 +5528,26 @@ impl App {
             let response = ui
                 .interact(rect, ui.id().with(("caption", index)), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if response.hovered() {
-                ui.painter().rect_filled(
-                    rect.shrink2(Vec2::new(1.0, 3.0)),
-                    CornerRadius::same(t::RADIUS_SMALL),
-                    if close { t::DANGER } else { t::panel_2() },
-                );
+            let held = response.is_pointer_button_down_on();
+            let plate = rect.shrink2(Vec2::new(1.0, 3.0));
+            if close && (response.hovered() || held) {
+                let fill = if held { t::DANGER_FILL.gamma_multiply(0.85) } else { t::DANGER_FILL };
+                ui.painter().rect_filled(plate, CornerRadius::same(t::RADIUS), fill);
+            } else {
+                t::paint_row_fill(ui.painter(), plate, &response, false);
             }
+            let glyph_color = if close && (response.hovered() || held) {
+                t::ON_MEDIA
+            } else if response.hovered() || held {
+                t::text()
+            } else {
+                t::dim()
+            };
             t::paint_window_glyph(
                 ui.painter(),
-                Rect::from_center_size(rect.center(), Vec2::splat(12.0)),
+                Rect::from_center_size(rect.center(), Vec2::splat(if held { 11.0 } else { 12.0 })),
                 glyph,
-                if response.hovered() {
-                    Color32::WHITE
-                } else {
-                    t::dim()
-                },
+                glyph_color,
             );
             if response.clicked() {
                 match index {
@@ -5715,8 +5692,10 @@ impl App {
         // open, which read as a pop instead of a slide.
         let duration = travel_duration(SIDEBAR_DURATION * self.anim_scale(), self.sidebar_from, target);
         let t = (self.sidebar_started.elapsed().as_secs_f32() / duration).clamp(0.0, 1.0);
+        // The drawer curve leaves at once and settles slowly. Time-based,
+        // so the first frame moves only its share of the way.
         self.sidebar_reveal =
-            self.sidebar_from + (self.sidebar_to - self.sidebar_from) * t::smoothstep(t);
+            self.sidebar_from + (self.sidebar_to - self.sidebar_from) * t::ease_drawer(t);
         if t < 1.0 {
             ctx.request_repaint();
         }
@@ -5869,7 +5848,7 @@ impl App {
             width = height * aspect;
         }
         let poster = Rect::from_center_size(screen.center(), Vec2::new(width, height));
-        ui.painter().rect_filled(screen, 0.0, Color32::BLACK);
+        ui.painter().rect_filled(screen, 0.0, t::scrim(255));
         // Same still underlay as the watch page, so a dropped frame is never a
         // black rectangle.
         self.paint_poster(ui, poster, &id);
@@ -6050,8 +6029,8 @@ impl App {
         let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("opening-card"));
         ctx.layer_painter(layer).rect_filled(
             rect.translate(Vec2::new(0.0, 8.0)),
-            CornerRadius::same(t::RADIUS),
-            Color32::from_black_alpha(110),
+            CornerRadius::same(t::RADIUS_CARD),
+            t::scrim(110),
         );
         paint_rounded_image(
             ctx,
@@ -6059,7 +6038,7 @@ impl App {
             egui::Id::new("opening-image"),
             rect,
             &texture,
-            t::RADIUS,
+            t::RADIUS_CARD,
         );
         ctx.request_repaint();
     }
@@ -6083,8 +6062,8 @@ impl App {
             let rect = t::lerp_rect(close.from, close.to, t::smoothstep(t));
             painter.rect_filled(
                 rect.translate(Vec2::new(0.0, 6.0)),
-                CornerRadius::same(t::RADIUS),
-                Color32::from_black_alpha(90),
+                CornerRadius::same(t::RADIUS_CARD),
+                t::scrim(90),
             );
             paint_rounded_image(
                 ctx,
@@ -6092,7 +6071,7 @@ impl App {
                 egui::Id::new("closing-image"),
                 rect,
                 &texture,
-                t::RADIUS,
+                t::RADIUS_CARD,
             );
         }
         ctx.request_repaint();
@@ -6137,8 +6116,8 @@ impl App {
         ))
         .rect_filled(
             rect,
-            CornerRadius::same(2),
-            t::accent().gamma_multiply(if hovered { 0.95 } else { 0.35 }),
+            CornerRadius::same(t::RADIUS_SMALL),
+            if hovered { t::text() } else { t::dim_2() },
         );
     }
 
@@ -6194,17 +6173,13 @@ impl App {
             .show(ctx, |ui| {
                 egui::Frame::NONE
                     .fill(t::panel())
-                    .shadow(egui::epaint::Shadow {
-                        offset: [3, 0],
-                        blur: 24,
-                        spread: 0,
-                        color: Color32::from_black_alpha(150),
-                    })
+                    .stroke(Stroke::new(1.0_f32, t::line()))
+                    .shadow(egui::epaint::Shadow { offset: [16, 0], ..t::float_shadow() })
                     .corner_radius(CornerRadius {
                         nw: 0,
-                        ne: t::RADIUS,
+                        ne: t::RADIUS_FLOAT,
                         sw: 0,
-                        se: t::RADIUS,
+                        se: t::RADIUS_FLOAT,
                     })
                     .inner_margin(Margin::symmetric(12, 12))
                     .show(ui, |ui| {
@@ -6256,9 +6231,11 @@ impl App {
                         top: 0,
                         bottom: 0,
                     })
-                    .show(ui, |ui| t::section(ui, "Subscriptions"));
+                    .show(ui, |ui| {
+                        ui.add_space(t::SPACE_2);
+                        t::caption(ui, "Subscriptions");
+                    });
 
-                let subs = self.subs.clone();
                 // Now playing sits under the list, so it shows however long
                 // the list is.
                 let now_playing = if self.player.is_active() {
@@ -6266,50 +6243,61 @@ impl App {
                 } else {
                     0.0
                 };
-                let height = (ui.available_height() - 16.0 - now_playing).max(60.0);
+                let height = (ui.available_height() - t::SPACE_2 - now_playing).max(0.0);
+                let mut open: Option<String> = None;
                 egui::ScrollArea::vertical()
                     .id_salt("subs")
                     .max_height(height)
+                    .min_scrolled_height(0.0)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        if subs.is_empty() {
+                        if self.subs.is_empty() {
                             ui.label(
                                 RichText::new("Channels you subscribe to appear here and sync across devices.")
                                     .size(12.0)
                                     .color(t::dim_2()),
                             );
                         }
-                        for sub in subs {
+                        let shown = match &self.route {
+                            Route::Channel(id) => Some(id.clone()),
+                            _ => None,
+                        };
+                        for sub in &self.subs {
                             let label = if sub.channel_name.is_empty() {
-                                sub.channel_id.clone()
+                                sub.channel_id.as_str()
                             } else {
-                                sub.channel_name.clone()
+                                sub.channel_name.as_str()
                             };
-                            let row = ui
-                                .horizontal(|ui| {
-                                ui.add_space(SUB_ROW_INDENT as f32);
-                                self.paint_avatar(ui, &label, &sub.channel_avatar, 22.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&label).size(13.0).color(t::dim()),
-                                    )
-                                    .truncate(),
-                                );
-                            })
-                            .response;
-                            // The whole row, avatar included, opens the channel.
-                            // Before this only the text label was clickable, so
-                            // clicking the round icon did nothing.
-                            if row
-                                .interact(egui::Sense::click())
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                self.navigate(Route::Channel(sub.channel_id.clone()));
+                            // The whole row, avatar included, opens the
+                            // channel, and answers like a navigation row.
+                            let width = ui.available_width();
+                            let (row, response) =
+                                ui.allocate_exact_size(Vec2::new(width, t::ROW_HEIGHT), Sense::click());
+                            let active = shown.as_deref() == Some(sub.channel_id.as_str());
+                            t::paint_row_fill(ui.painter(), row, &response, active);
+                            let avatar = Rect::from_min_size(
+                                egui::pos2(row.left() + SUB_ROW_INDENT as f32, row.center().y - 11.0),
+                                Vec2::splat(22.0),
+                            );
+                            let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(avatar));
+                            self.paint_avatar(&mut cell, label, &sub.channel_avatar, 22.0);
+                            let text_left = avatar.right() + 10.0;
+                            let painter = ui.painter().with_clip_rect(Rect::from_min_max(
+                                egui::pos2(text_left, row.top()),
+                                egui::pos2(row.right() - t::SPACE_2, row.bottom()),
+                            ));
+                            let color = if active || response.hovered() { t::text() } else { t::dim() };
+                            let name = elided(&painter, label, t::medium(13.0), color, row.right() - t::SPACE_2 - text_left, 1);
+                            let name_top = row.center().y - name.size().y * 0.5;
+                            painter.galley(egui::pos2(text_left, name_top), name, color);
+                            if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                open = Some(sub.channel_id.clone());
                             }
-                            ui.add_space(4.0);
                         }
                     });
+                if let Some(id) = open {
+                    self.navigate(Route::Channel(id));
+                }
                 if now_playing > 0.0 {
                     ui.add_space(8.0);
                     self.now_playing(ui);
@@ -6322,7 +6310,7 @@ impl App {
         match self.thumbs.get(&self.ctx, &key, url) {
             Some(texture) => {
                 egui::Image::from_texture(egui::load::SizedTexture::from_handle(&texture))
-                    .corner_radius(CornerRadius::same(t::RADIUS))
+                    .corner_radius(CornerRadius::same(t::RADIUS_CARD))
                     .paint_at(ui, rect);
             }
             None => t::placeholder_thumbnail(ui.painter(), rect),
@@ -6338,7 +6326,7 @@ impl App {
         match self.thumbs.get(&self.ctx, &key, url) {
             Some(texture) => {
                 egui::Image::from_texture(egui::load::SizedTexture::from_handle(&texture))
-                    .corner_radius(CornerRadius::same(t::RADIUS))
+                    .corner_radius(CornerRadius::same(t::RADIUS_CARD))
                     .paint_at(ui, rect);
             }
             None => self.paint_thumb(ui, rect, video_id, "mq"),
@@ -6388,7 +6376,7 @@ impl App {
             return;
         }
         let Some(results) = self.search.ready().cloned() else {
-            ui.spinner();
+            t::spinner(ui);
             return;
         };
 
@@ -6420,7 +6408,7 @@ impl App {
                             .is_some_and(|pos| row.contains(pos));
                         if hovering {
                             ui.painter()
-                                .rect_filled(row, CornerRadius::same(t::RADIUS), t::panel_2());
+                                .rect_filled(row, CornerRadius::same(t::RADIUS), t::tint(t::TINT_HOVER));
                         }
                         let icon = Rect::from_min_size(
                             egui::pos2(row.left() + 8.0, row.center().y - 18.0),
@@ -6446,7 +6434,7 @@ impl App {
                             egui::pos2(icon.right() + 10.0, row.center().y - 8.0),
                             Align2::LEFT_CENTER,
                             &channel.name,
-                            t::medium(13.5),
+                            t::medium(14.0),
                             t::text(),
                         );
                         painter.text(
@@ -6457,31 +6445,21 @@ impl App {
                             } else {
                                 "Channel".to_string()
                             },
-                            t::regular(10.5),
+                            t::regular(11.0),
                             t::dim_2(),
                         );
                         if hovering {
                             let subscribed = self
                                 .with_db(|conn| db::is_subscribed(conn, &channel.id))
                                 .unwrap_or(false);
-                            let (label, fill, stroke, text_color) = if subscribed {
-                                ("Subscribed", Color32::TRANSPARENT, t::line(), t::text())
+                            // One row shows it at a time, so the accent
+                            // marks one action on the page.
+                            let (label, kind) = if subscribed {
+                                ("Subscribed", t::Kind::Quiet)
                             } else {
-                                ("Subscribe", t::accent(), Color32::TRANSPARENT, t::on_accent())
+                                ("Subscribe", t::Kind::Accent)
                             };
-                            let button = ui
-                                .put(
-                                    button_rect,
-                                    egui::Button::new(
-                                        RichText::new(label)
-                                            .font(t::medium(10.5))
-                                            .color(text_color),
-                                    )
-                                    .fill(fill)
-                                    .stroke(Stroke::new(1.0_f32, stroke))
-                                    .corner_radius(CornerRadius::same(t::RADIUS)),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let button = t::button_at(ui, button_rect, kind, label, 12.0);
                             if button.clicked() {
                                 self.toggle_subscription(
                                     &channel.id,
@@ -6531,7 +6509,7 @@ impl App {
                                     egui::Image::from_texture(
                                         egui::load::SizedTexture::from_handle(&texture),
                                     )
-                                    .corner_radius(CornerRadius::same(t::RADIUS))
+                                    .corner_radius(CornerRadius::same(t::RADIUS_CARD))
                                     .paint_at(ui, thumb);
                                 }
                                 None => {
@@ -6553,7 +6531,7 @@ impl App {
                                 ui.set_width((width - 150.0).max(120.0));
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(&playlist.title).size(13.5),
+                                        RichText::new(&playlist.title).size(14.0),
                                     )
                                     .truncate(),
                                 );
@@ -6563,7 +6541,7 @@ impl App {
                                         playlist.channel_name,
                                         playlist.video_count
                                     ))
-                                    .size(11.5)
+                                    .size(12.0)
                                     .color(t::dim_2()),
                                 );
                             });
@@ -6602,8 +6580,8 @@ impl App {
         if self.search_more_loading {
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(RichText::new("Loading more…").size(11.5).color(t::dim_2()));
+                t::spinner(ui);
+                ui.label(RichText::new("Loading more…").size(12.0).color(t::dim_2()));
             });
         } else if let (true, Some(token)) = (
             wants_more_page(
@@ -6686,12 +6664,12 @@ impl App {
         let mut refresh = false;
         ui.horizontal(|ui| {
             if self.podcast_refreshing {
-                ui.spinner();
-                ui.label(RichText::new("Refreshing…").size(11.5).color(t::dim_2()));
+                t::spinner(ui);
+                ui.label(RichText::new("Refreshing…").size(12.0).color(t::dim_2()));
             } else {
                 refresh = t::quiet_button(ui, "Refresh").clicked();
                 if let Some(note) = &self.podcast_note {
-                    ui.label(RichText::new(note).size(11.5).color(t::dim_2()));
+                    ui.label(RichText::new(note).size(12.0).color(t::dim_2()));
                 }
             }
         });
@@ -6739,7 +6717,7 @@ impl App {
             let (row, response) = ui.allocate_exact_size(Vec2::new(width, 76.0), Sense::click());
             let hovering = ui.ctx().pointer_hover_pos().is_some_and(|pos| row.contains(pos));
             if hovering {
-                ui.painter().rect_filled(row, CornerRadius::same(t::RADIUS), t::panel_2());
+                ui.painter().rect_filled(row, CornerRadius::same(t::RADIUS), t::tint(t::TINT_HOVER));
             }
             let cover = Rect::from_min_size(egui::pos2(row.left() + 8.0, row.top() + 8.0), Vec2::splat(60.0));
             self.paint_cover(ui, cover, &podcast.playlist_id, &podcast.cover);
@@ -6758,19 +6736,8 @@ impl App {
             let channel = elided(&painter, &podcast.channel_name, t::regular(12.0), t::dim(), text_width, 1);
             painter.galley(egui::pos2(text_left, row.center().y + 3.0), channel, t::dim());
             let label = if armed { "Click again to unfollow" } else { "Unfollow" };
-            let unfollow = put_button(
-                ui,
-                button,
-                egui::Button::new(RichText::new(label).font(t::medium(11.0)).color(if armed {
-                    t::DANGER
-                } else {
-                    t::text()
-                }))
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::new(1.0_f32, if armed { t::DANGER } else { t::line() }))
-                .corner_radius(CornerRadius::same(t::RADIUS)),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let kind = if armed { t::Kind::Danger } else { t::Kind::Quiet };
+            let unfollow = t::button_at(ui, button, kind, label, 12.0);
             if unfollow.clicked() {
                 press = Some(podcast.playlist_id.clone());
             } else if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -6816,13 +6783,13 @@ impl App {
 
         let search = &self.podcast_search;
         if search.loading {
-            ui.spinner();
+            t::spinner(ui);
             return;
         }
         if search.query.is_empty() {
             ui.label(
                 RichText::new("Find shows by name or topic. Only podcasts are listed, not other playlists.")
-                    .size(12.5)
+                    .size(13.0)
                     .color(t::dim()),
             );
             return;
@@ -6830,9 +6797,9 @@ impl App {
         if search.results.is_empty() {
             match search.failed.clone() {
                 Some(error) => {
-                    ui.label(RichText::new("Something went wrong").size(16.0).strong());
+                    ui.label(RichText::new("Something went wrong").font(t::semibold(16.0)));
                     ui.add_space(4.0);
-                    ui.label(RichText::new(error).size(12.5).color(t::dim()));
+                    ui.label(RichText::new(error).size(13.0).color(t::dim()));
                     ui.add_space(10.0);
                     if t::quiet_button(ui, "Try again").clicked() {
                         self.podcast_search.input = self.podcast_search.query.clone();
@@ -6867,12 +6834,12 @@ impl App {
         let search = &self.podcast_search;
         if search.more_loading {
             ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(RichText::new("Loading more…").size(11.5).color(t::dim_2()));
+                t::spinner(ui);
+                ui.label(RichText::new("Loading more…").size(12.0).color(t::dim_2()));
             });
         } else if search.next.is_some() {
             if let Some(error) = &search.failed {
-                ui.label(RichText::new(format!("More results could not be loaded: {error}")).size(11.5).color(t::dim_2()));
+                ui.label(RichText::new(format!("More results could not be loaded: {error}")).size(12.0).color(t::dim_2()));
                 ui.add_space(6.0);
             }
             if t::quiet_button(ui, "Load more").clicked() {
@@ -6917,7 +6884,7 @@ impl App {
                     let painter = ui.painter().with_clip_rect(tile);
                     // Two lines of title at most, whatever its length; the
                     // lines under it follow it up.
-                    let title = elided(&painter, &card.title, t::medium(13.5), t::text(), width, 2);
+                    let title = elided(&painter, &card.title, t::medium(14.0), t::text(), width, 2);
                     let mut y = cover.bottom() + 8.0;
                     let title_height = title.size().y;
                     painter.galley(egui::pos2(tile.left(), y), title, t::text());
@@ -6928,7 +6895,7 @@ impl App {
                     painter.galley(egui::pos2(tile.left(), y), byline, t::dim());
                     y += byline_height + 1.0;
                     if card.episode_count > 0 {
-                        let count = elided(&painter, &episode_count_text(card.episode_count), t::regular(11.5), t::dim_2(), width, 1);
+                        let count = elided(&painter, &episode_count_text(card.episode_count), t::regular(12.0), t::dim_2(), width, 1);
                         painter.galley(egui::pos2(tile.left(), y), count, t::dim_2());
                     }
                     let followed = self.podcast_ids.contains(&card.id);
@@ -6936,20 +6903,8 @@ impl App {
                         egui::pos2(tile.left(), tile.bottom() - 28.0),
                         Vec2::new(if followed { 92.0 } else { 74.0 }, 28.0),
                     );
-                    let (label, fill, stroke, text) = if followed {
-                        ("Following", Color32::TRANSPARENT, t::line(), t::text())
-                    } else {
-                        ("Follow", t::accent(), Color32::TRANSPARENT, t::on_accent())
-                    };
-                    let button = put_button(
-                        ui,
-                        button_rect,
-                        egui::Button::new(RichText::new(label).font(t::medium(11.0)).color(text))
-                            .fill(fill)
-                            .stroke(Stroke::new(1.0_f32, stroke))
-                            .corner_radius(CornerRadius::same(t::RADIUS)),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let label = if followed { "Following" } else { "Follow" };
+                    let button = t::button_at(ui, button_rect, t::Kind::Quiet, label, 12.0);
                     if button.clicked() {
                         toggle = Some(card.clone());
                     } else if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -6981,7 +6936,7 @@ impl App {
             ui.add_space(18.0);
             ui.vertical(|ui| {
                 ui.add_space(4.0);
-                ui.label(RichText::new("PODCAST").size(10.5).color(t::dim_2()).strong());
+                t::caption(ui, "Podcast");
                 ui.add(egui::Label::new(RichText::new(&playlist.title).font(t::semibold(24.0))).wrap());
                 if !playlist.channel_name.is_empty() {
                     let link = ui
@@ -6998,32 +6953,19 @@ impl App {
                         "{} · {watched} watched · newest first · from YouTube",
                         episode_count_text(episodes)
                     ))
-                    .size(11.5)
+                    .size(12.0)
                     .color(t::dim_2()),
                 );
                 ui.add_space(8.0);
-                let (label, fill, stroke, text) = if followed {
-                    ("Following", Color32::TRANSPARENT, t::line(), t::text())
-                } else {
-                    ("Follow", t::accent(), Color32::TRANSPARENT, t::on_accent())
-                };
-                toggle = ui
-                    .add(
-                        egui::Button::new(RichText::new(label).font(t::medium(12.0)).color(text))
-                            .fill(fill)
-                            .stroke(Stroke::new(1.0_f32, stroke))
-                            .corner_radius(CornerRadius::same(t::RADIUS))
-                            .min_size(Vec2::new(96.0, 30.0)),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked();
+                let (label, kind) = if followed { ("Following", t::Kind::Quiet) } else { ("Follow", t::Kind::Accent) };
+                toggle = t::button(ui, kind, label, 13.0, Vec2::new(96.0, 30.0)).clicked();
             });
         });
         if !info.description.is_empty() {
             ui.add_space(12.0);
             let width = ui.available_width().min(760.0);
             ui.allocate_ui(Vec2::new(width, 0.0), |ui| {
-                ui.label(RichText::new(short_description(&info.description)).size(12.5).color(t::dim()));
+                ui.label(RichText::new(short_description(&info.description)).size(13.0).color(t::dim()));
             });
         }
         if back {
@@ -7069,10 +7011,10 @@ impl App {
         let mut retry = false;
         match &self.channel_podcasts {
             Load::Idle | Load::Loading => {
-                ui.spinner();
+                t::spinner(ui);
             }
             Load::Failed(error) => {
-                ui.label(RichText::new(error).size(12.5).color(t::dim()));
+                ui.label(RichText::new(error).size(13.0).color(t::dim()));
                 ui.add_space(8.0);
                 retry = t::quiet_button(ui, "Try again").clicked();
             }
@@ -7101,11 +7043,11 @@ impl App {
                 let [width, height] = texture.size();
                 egui::Image::from_texture(egui::load::SizedTexture::from_handle(&texture))
                     .uv(cover_uv(width as f32, height as f32, rect.aspect_ratio()))
-                    .corner_radius(CornerRadius::same(t::RADIUS))
+                    .corner_radius(CornerRadius::same(t::RADIUS_CARD))
                     .paint_at(ui, rect);
             }
             None => {
-                ui.painter().rect_filled(rect, CornerRadius::same(t::RADIUS), t::panel_2());
+                ui.painter().rect_filled(rect, CornerRadius::same(t::RADIUS_CARD), t::panel_2());
                 t::paint_icon(
                     ui.painter(),
                     Rect::from_center_size(rect.center(), Vec2::splat((rect.width() * 0.3).min(32.0))),
@@ -7162,8 +7104,11 @@ impl App {
         if !resume.is_empty() {
             t::section(ui, "Continue watching");
             let mut open: Option<(VideoCard, Rect)> = None;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
+            // Top-aligned: `horizontal_wrapped` centres each card on the row
+            // so far, which dropped the second card half a card lower.
+            let shelf = Layout::left_to_right(Align::Min).with_main_wrap(true);
+            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 0.0), shelf, |ui| {
+                ui.spacing_mut().item_spacing.x = t::SPACE_4;
                 for entry in resume.iter().take(6) {
                     if let Some(thumb) = self.continue_card(ui, entry, 230.0) {
                         open = Some((Self::history_card(entry), thumb));
@@ -7207,12 +7152,12 @@ impl App {
         let mut refresh = false;
         ui.horizontal(|ui| {
             if self.feed_refreshing {
-                ui.spinner();
-                ui.label(RichText::new("Refreshing…").size(11.5).color(t::dim_2()));
+                t::spinner(ui);
+                ui.label(RichText::new("Refreshing…").size(12.0).color(t::dim_2()));
             } else {
                 refresh = t::quiet_button(ui, "Refresh").clicked();
                 if let Some(note) = &self.feed_note {
-                    ui.label(RichText::new(note).size(11.5).color(t::dim_2()));
+                    ui.label(RichText::new(note).size(12.0).color(t::dim_2()));
                 }
             }
         });
@@ -7283,12 +7228,12 @@ impl App {
                     hidden => Some(format!("{hidden} channels hidden")),
                 };
                 if let Some(note) = note {
-                    ui.label(RichText::new(note).size(11.5).color(t::dim_2()));
+                    ui.label(RichText::new(note).size(12.0).color(t::dim_2()));
                 }
             }
         });
         if let Some(error) = self.new_tab.as_ref().and_then(|field| field.error.as_deref()) {
-            ui.label(RichText::new(error).size(11.5).color(t::DANGER));
+            ui.label(RichText::new(error).size(12.0).color(t::DANGER));
         }
 
         if let Some(tab) = select {
@@ -7430,10 +7375,10 @@ impl App {
 
         t::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            card_field_visuals(ui);
+            t::sunken_fields(ui);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                ui.label(RichText::new("Name").size(12.5).color(t::dim()));
+                ui.label(RichText::new("Name").size(13.0).color(t::dim()));
                 let (enter, _) = tab_name_input(ui, &mut editor.rename, "Tab name", 220.0);
                 let changed = editor.rename.text.trim() != current_name;
                 let clicked = |ui: &mut Ui, enabled: bool, label: &str| {
@@ -7454,7 +7399,7 @@ impl App {
                 }
             });
             if let Some(error) = &editor.rename.error {
-                ui.label(RichText::new(error).size(11.5).color(t::DANGER));
+                ui.label(RichText::new(error).size(12.0).color(t::DANGER));
             }
             ui.add_space(10.0);
             ui.separator();
@@ -7550,8 +7495,8 @@ impl App {
         let mut toggled = Vec::new();
         let inside = rows.iter().filter(|row| row.inside).count();
         ui.horizontal(|ui| {
-            ui.label(RichText::new(heading).size(13.0).strong());
-            ui.label(RichText::new(format!("{inside} of {}", rows.len())).size(11.5).color(t::dim_2()));
+            ui.label(RichText::new(heading).font(t::semibold(13.0)));
+            ui.label(RichText::new(format!("{inside} of {}", rows.len())).size(12.0).color(t::dim_2()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let field = ui.add(
                     egui::TextEdit::singleline(filter)
@@ -7606,7 +7551,7 @@ impl App {
         let mut toggled: Vec<usize> = Vec::new();
         t::card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            card_field_visuals(ui);
+            t::sunken_fields(ui);
             toggled = self.channel_picker(
                 ui,
                 "all-picker",
@@ -7681,7 +7626,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.set_height(TAB_PICKER_ROW - ui.spacing().item_spacing.y);
             let mut inside = row.inside;
-            clicked |= ui.checkbox(&mut inside, "").changed();
+            clicked |= t::checkbox(ui, &mut inside, "").changed();
             self.paint_avatar(ui, &row.name, &row.avatar, 22.0);
             let note_width = if row.subscribed { 0.0 } else { 104.0 };
             let name_width = (ui.available_width() - note_width).max(40.0);
@@ -7740,8 +7685,8 @@ impl App {
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 ui.set_min_width(230.0);
-                card_field_visuals(ui);
-                ui.label(RichText::new("Subscriptions tabs").size(12.5).strong());
+                t::sunken_fields(ui);
+                ui.label(RichText::new("Subscriptions tabs").font(t::semibold(13.0)));
                 ui.add_space(4.0);
                 if self.feed_tabs.is_empty() {
                     ui.label(RichText::new("No tabs yet.").size(12.0).color(t::dim_2()));
@@ -7749,7 +7694,7 @@ impl App {
                 let member = self.channel_tabs.as_ref().map(|(_, tabs)| tabs);
                 for tab in &self.feed_tabs {
                     let mut inside = member.is_some_and(|tabs| tabs.contains(&tab.tab_id));
-                    if ui.checkbox(&mut inside, &tab.name).changed() {
+                    if t::checkbox(ui, &mut inside, &tab.name).changed() {
                         toggle = Some((tab.tab_id.clone(), inside));
                     }
                 }
@@ -7762,7 +7707,7 @@ impl App {
                             create = enter || t::accent_button(ui, "Add").clicked();
                         });
                         if let Some(error) = &field.error {
-                            ui.label(RichText::new(error).size(11.5).color(t::DANGER));
+                            ui.label(RichText::new(error).size(12.0).color(t::DANGER));
                         }
                     }
                     None => {
@@ -7835,7 +7780,7 @@ impl App {
             if let Some(err) = failure {
                 self.error_block(ui, &err, Which::Channel);
             } else {
-                ui.spinner();
+                t::spinner(ui);
             }
             return;
         };
@@ -7856,12 +7801,12 @@ impl App {
             ) {
                 Some(texture) => {
                     egui::Image::from_texture(egui::load::SizedTexture::from_handle(&texture))
-                        .corner_radius(CornerRadius::same(t::RADIUS))
+                        .corner_radius(CornerRadius::same(t::RADIUS_CARD))
                         .paint_at(ui, banner);
                 }
                 None => {
                     ui.painter()
-                        .rect_filled(banner, CornerRadius::same(t::RADIUS), t::panel_2());
+                        .rect_filled(banner, CornerRadius::same(t::RADIUS_CARD), t::panel_2());
                 }
             }
             ui.add_space(10.0);
@@ -7907,7 +7852,7 @@ impl App {
 
         if !channel.description.is_empty() {
             ui.add_space(8.0);
-            ui.label(RichText::new(&channel.description).size(12.5).color(t::dim()));
+            ui.label(RichText::new(&channel.description).size(13.0).color(t::dim()));
         }
 
         // YouTube gives a channel a Podcasts tab only when it has podcasts,
@@ -7941,8 +7886,8 @@ impl App {
             if self.channel_more_loading {
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(RichText::new("Loading more…").size(11.5).color(t::dim_2()));
+                    t::spinner(ui);
+                    ui.label(RichText::new("Loading more…").size(12.0).color(t::dim_2()));
                 });
             } else if let (true, Some(token)) = (
                 wants_more_page(
@@ -8024,8 +7969,9 @@ impl App {
             return None;
         }
         // A floating transport panel keeps controls legible without shading the whole picture.
-        ui.painter().rect_filled(rect, CornerRadius::same(18), Color32::from_black_alpha((207.0 * alpha) as u8));
-        ui.painter().rect_stroke(rect, CornerRadius::same(18), egui::Stroke::new(1.0_f32, Color32::from_white_alpha((46.0 * alpha) as u8)), egui::StrokeKind::Inside);
+        let radius = CornerRadius::same(t::RADIUS_FLOAT);
+        ui.painter().rect_filled(rect, radius, t::scrim((207.0 * alpha) as u8));
+        ui.painter().rect_stroke(rect, radius, Stroke::new(1.0_f32, t::media_line().gamma_multiply(alpha)), egui::StrokeKind::Inside);
 
         let mut hud = ui.new_child(
             egui::UiBuilder::new()
@@ -8053,7 +7999,7 @@ impl App {
         };
 
         let (seek_response, seek_line, target) =
-            t::progress(&mut hud, rect.width() - 28.0, fraction, 4.0, Color32::WHITE);
+            t::progress(&mut hud, rect.width() - 28.0, fraction, 4.0, t::accent());
         self.scrubbing = seek_response.dragged();
         if let Some(target) = target {
             if duration > 0.0 {
@@ -8067,7 +8013,7 @@ impl App {
                 let label = t::format_clock(target * duration);
                 let galley = hud.painter().layout_no_wrap(
                     label,
-                    t::semibold(11.5),
+                    t::semibold(12.0),
                     t::text(),
                 );
                 let padding = Vec2::new(7.0, 3.0);
@@ -8078,11 +8024,7 @@ impl App {
                     egui::pos2(x, seek_line.top() - size.y - 6.0),
                     size,
                 );
-                hud.painter().rect_filled(
-                    tooltip,
-                    CornerRadius::same(6),
-                    Color32::from_black_alpha(230),
-                );
+                hud.painter().rect_filled(tooltip, CornerRadius::same(t::RADIUS), t::scrim(230));
                 hud.painter()
                     .galley(tooltip.min + padding, galley, t::text());
             }
@@ -8102,11 +8044,7 @@ impl App {
                 }
                 let x = seek_line.left()
                     + seek_line.width() * (seconds as f32 / duration as f32).clamp(0.0, 1.0);
-                hud.painter().circle_filled(
-                    egui::pos2(x, seek_line.center().y),
-                    2.6,
-                    t::accent(),
-                );
+                hud.painter().circle_filled(egui::pos2(x, seek_line.center().y), 2.6, t::ON_MEDIA);
             }
         }
 
@@ -8149,7 +8087,7 @@ impl App {
                 &if live { "LIVE".to_string() } else { t::format_clock(snapshot.position) },
                 0.0,
                 egui::TextFormat {
-                    font_id: t::semibold(12.5),
+                    font_id: t::semibold(13.0),
                     color: t::text(),
                     ..Default::default()
                 },
@@ -8159,7 +8097,7 @@ impl App {
                     " / ",
                     0.0,
                     egui::TextFormat {
-                        font_id: t::medium(10.5),
+                        font_id: t::medium(11.0),
                         color: t::dim_2(),
                         ..Default::default()
                     },
@@ -8177,8 +8115,12 @@ impl App {
             // The right-hand controls take a Pop out button more outside
             // fullscreen.
             let right = if self.fullscreen { 0.0 } else { 36.0 };
+            // A narrow player gives up the volume rail before the clock: the
+            // mute button stays, and the time keeps room to be read.
+            let volume_rail = hud_width >= HUD_VOLUME_WIDTH;
+            let fixed = if hud_width >= 380.0 { 272.0 } else { 200.0 } - if volume_rail { 0.0 } else { 74.0 };
             ui.allocate_ui_with_layout(
-                Vec2::new((hud_width - right - if hud_width >= 380.0 { 272.0 } else { 200.0 }).clamp(24.0, 112.0), 38.0),
+                Vec2::new((hud_width - right - fixed).clamp(24.0, 112.0), 38.0),
                 Layout::left_to_right(Align::Center),
                 |ui| { ui.add(egui::Label::new(time).truncate().selectable(false)); },
             );
@@ -8210,19 +8152,7 @@ impl App {
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .align(egui::RectAlign::TOP_END)
                     .gap(34.0)
-                    .frame(
-                        egui::Frame::NONE
-                            .fill(Color32::from_rgb(0x17, 0x1a, 0x1f))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(20)))
-                            .corner_radius(CornerRadius::same(12))
-                            .inner_margin(egui::Margin::same(14))
-                            .shadow(egui::epaint::Shadow {
-                                offset: [0, 8],
-                                blur: 24,
-                                spread: 0,
-                                color: Color32::from_black_alpha(120),
-                            }),
-                    );
+                    .frame(t::float_frame(t::RADIUS_FLOAT).inner_margin(Margin::same(16)));
                 // `RUSTTUBE_SHOT_MENU=bookmark` opens the bookmark's menu instead,
                 // and `card:<video id>` a card's.
                 if self.shot_path.is_some()
@@ -8233,8 +8163,8 @@ impl App {
                 }
                 let menu = popup.show(|ui| {
                     ui.set_width(250.0);
-                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
-                    ui.spacing_mut().button_padding = Vec2::new(6.0, 4.0);
+                    ui.spacing_mut().item_spacing = Vec2::new(t::SPACE_1, t::SPACE_1);
+                    ui.spacing_mut().button_padding = Vec2::new(t::SPACE_2, t::SPACE_1);
                     ui.label(
                         RichText::new("Playback settings")
                             .font(t::semibold(14.0))
@@ -8243,11 +8173,7 @@ impl App {
                     ui.add_space(2.0);
 
                     let volume = self.player.volume();
-                    ui.label(
-                        RichText::new("VOLUME")
-                            .font(t::semibold(10.0))
-                            .color(t::dim_2()),
-                    );
+                    t::caption(ui, "Volume");
                     ui.horizontal(|ui| {
                         let rail = (ui.available_width() - 42.0).max(80.0);
                         ui.allocate_ui_with_layout(
@@ -8255,25 +8181,17 @@ impl App {
                             Layout::left_to_right(Align::Center),
                             |ui| {
                                 let (_, _, target) =
-                                    t::progress(ui, rail, volume as f32 / 130.0, 3.0, Color32::WHITE);
+                                    t::progress(ui, rail, volume as f32 / 130.0, 3.0, t::text());
                                 if let Some(target) = target {
                                     self.set_volume((target * 130.0).round() as i32);
                                 }
                             },
                         );
-                        ui.label(
-                            RichText::new(format!("{volume}%"))
-                                .font(t::medium(11.5))
-                                .color(t::dim()),
-                        );
+                        t::steady_text(ui, &format!("{volume}%"), t::medium(12.0), t::dim());
                     });
 
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new("QUALITY")
-                            .font(t::semibold(10.0))
-                            .color(t::dim_2()),
-                    );
+                    ui.add_space(t::SPACE_2);
+                    t::caption(ui, "Quality");
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                         for option in Quality::ALL {
@@ -8290,12 +8208,8 @@ impl App {
                         }
                     });
 
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new("SPEED")
-                            .font(t::semibold(10.0))
-                            .color(t::dim_2()),
-                    );
+                    ui.add_space(t::SPACE_2);
+                    t::caption(ui, "Speed");
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                         for (preset, label) in [
@@ -8318,12 +8232,8 @@ impl App {
                         }
                     });
 
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new("SLEEP TIMER")
-                            .font(t::semibold(10.0))
-                            .color(t::dim_2()),
-                    );
+                    ui.add_space(t::SPACE_2);
+                    t::caption(ui, "Sleep timer");
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                         let active = self.sleep_end || self.sleep_minutes.is_some();
@@ -8342,12 +8252,8 @@ impl App {
                     });
 
                     if self.settings.sponsor_enabled {
-                        ui.add_space(2.0);
-                        ui.label(
-                            RichText::new("SPONSORBLOCK")
-                                .font(t::semibold(10.0))
-                                .color(t::dim_2()),
-                        );
+                        ui.add_space(t::SPACE_2);
+                        t::caption(ui, "SponsorBlock");
                         let segments = self
                             .sponsor
                             .get(&card.id)
@@ -8357,7 +8263,7 @@ impl App {
                         if segments.is_empty() {
                             ui.label(
                                 RichText::new("No skip segments for this video.")
-                                    .font(t::medium(10.5))
+                                    .font(t::medium(11.0))
                                     .color(t::dim_2()),
                             );
                         } else {
@@ -8369,7 +8275,7 @@ impl App {
                                         t::format_clock(segment.start),
                                         t::format_clock(segment.end)
                                     ))
-                                    .font(t::medium(10.5))
+                                    .font(t::medium(11.0))
                                     .color(t::dim()),
                                 );
                             }
@@ -8396,10 +8302,12 @@ impl App {
                 // Dragging it while muted unmutes, as `set_volume` does.
                 let volume = self.player.volume();
                 let shown = if muted { 0.0 } else { volume as f32 / 130.0 };
-                let (slider, _, target) = t::progress(ui, 72.0, shown, 3.0, Color32::WHITE);
-                slider.on_hover_text(format!("Volume {volume}% (Up / Down)"));
-                if let Some(target) = target {
-                    self.set_volume((target * 130.0).round() as i32);
+                if volume_rail {
+                    let (slider, _, target) = t::progress(ui, 72.0, shown, 3.0, t::ON_MEDIA);
+                    slider.on_hover_text(format!("Volume {volume}% (Up / Down)"));
+                    if let Some(target) = target {
+                        self.set_volume((target * 130.0).round() as i32);
+                    }
                 }
             });
         });
@@ -8479,21 +8387,21 @@ impl App {
             ui.set_width(BOOKMARK_MENU_WIDTH);
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
             ui.spacing_mut().button_padding = Vec2::new(14.0, 9.0);
-            card_field_visuals(ui);
+            t::sunken_fields(ui);
             ui.label(RichText::new("Save video").font(t::semibold(15.0)));
             ui.add(egui::Label::new(RichText::new(&card.title).size(12.0).color(t::dim())).truncate());
             ui.add_space(4.0);
             let saved = self.saved_ids.contains(&card.id);
             let upcoming = self.detail_upcoming && self.detail_id == card.id;
             // Rows as wide as the menu, so each is an easy target.
-            ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
-                if t::quiet_button(ui, if saved { "Remove from Saved" } else { "Save for later" }).clicked()
-                    && self.set_saved(card, !saved)
-                {
-                    ui.close();
-                }
-                self.download_entry(ui, card, upcoming);
-            });
+            ui.spacing_mut().item_spacing.y = t::SPACE_1;
+            if t::menu_item(ui, if saved { "Remove from Saved" } else { "Save for later" }).clicked()
+                && self.set_saved(card, !saved)
+            {
+                ui.close();
+            }
+            self.download_entry(ui, card, upcoming);
+            ui.spacing_mut().item_spacing.y = t::SPACE_2;
             ui.add_space(4.0);
             ui.separator();
             ui.add_space(2.0);
@@ -8527,27 +8435,13 @@ impl App {
         let visible = saved || card_hovered || response.hovered() || response.has_focus() || menu_open;
         if visible {
             let hot = response.hovered() || response.has_focus();
-            ui.painter().rect_filled(
-                rect,
-                CornerRadius::same(t::RADIUS_SMALL),
-                Color32::from_black_alpha(if hot { 235 } else { 190 }),
-            );
-            if response.has_focus() {
-                ui.painter().rect_stroke(
-                    rect,
-                    CornerRadius::same(t::RADIUS_SMALL),
-                    Stroke::new(1.5_f32, t::accent()),
-                    egui::StrokeKind::Inside,
-                );
-            }
+            let held = response.is_pointer_button_down_on();
+            let strength = if held { 250 } else if hot { 235 } else { 190 };
+            ui.painter().rect_filled(rect, CornerRadius::same(t::RADIUS), t::scrim(strength));
             let icon = if saved { t::Icon::BookmarkCheck } else { t::Icon::Bookmark };
-            let color = if saved { t::accent_soft() } else { t::text() };
-            t::paint_icon(
-                ui.painter(),
-                Rect::from_center_size(rect.center(), Vec2::splat(rect.width() * 0.62)),
-                &icon,
-                color,
-            );
+            let color = if saved { t::accent_soft() } else { t::ON_MEDIA };
+            let glyph = rect.width() * if held { 0.56 } else { 0.62 };
+            t::paint_icon(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(glyph)), &icon, color);
         }
         let response = response.on_hover_text(if saved {
             "Saved · click to remove, right-click for playlists"
@@ -8595,10 +8489,10 @@ impl App {
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 ui.set_width(330.0);
-                ui.label(RichText::new("Play queue").size(12.5).strong());
+                ui.label(RichText::new("Play queue").font(t::semibold(13.0)));
                 ui.label(
                     RichText::new("Play all or Queue on a playlist fills this list.")
-                        .size(10.8)
+                        .size(11.0)
                         .color(t::dim_2()),
                 );
                 ui.add_space(6.0);
@@ -8614,7 +8508,7 @@ impl App {
                             ui.horizontal(|ui| {
                                 let title = ui.add(
                                     egui::Label::new(
-                                        RichText::new(&queued.title).size(11.5),
+                                        RichText::new(&queued.title).size(12.0),
                                     )
                                     .truncate()
                                     .sense(Sense::click()),
@@ -8638,8 +8532,7 @@ impl App {
                 }
                 ui.add_space(6.0);
                 let mut autoplay = self.autoplay_next;
-                if ui
-                    .checkbox(&mut autoplay, "Autoplay queued videos")
+                if t::checkbox(ui, &mut autoplay, "Autoplay queued videos")
                     .changed()
                 {
                     self.autoplay_next = autoplay;
@@ -8698,10 +8591,10 @@ impl App {
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 ui.set_width(350.0);
-                ui.label(RichText::new("Timestamped notes").size(12.5).strong());
+                ui.label(RichText::new("Timestamped notes").font(t::semibold(13.0)));
                 ui.label(
                     RichText::new("Local to this machine. Click a time to jump there.")
-                        .size(10.8)
+                        .size(11.0)
                         .color(t::dim_2()),
                 );
                 ui.add_space(6.0);
@@ -8736,7 +8629,7 @@ impl App {
                                 }
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(&note.note).size(11.5),
+                                        RichText::new(&note.note).size(12.0),
                                     )
                                     .truncate(),
                                 );
@@ -8955,15 +8848,15 @@ impl App {
                     note.view = NoteView::Edit;
                     note.focus = true;
                 }
-                if ui.link(RichText::new("All notes").size(12.5).color(ui.visuals().hyperlink_color)).clicked() {
+                if ui.link(RichText::new("All notes").size(13.0).color(ui.visuals().hyperlink_color)).clicked() {
                     all_notes = true;
                 }
             });
         } else {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Notes").font(t::bold(17.0)));
+                ui.label(RichText::new("Notes").font(t::semibold(17.0)));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.link(RichText::new("All notes").size(12.5).color(ui.visuals().hyperlink_color)).clicked() {
+                    if ui.link(RichText::new("All notes").size(13.0).color(ui.visuals().hyperlink_color)).clicked() {
                         all_notes = true;
                     }
                 });
@@ -9052,11 +8945,11 @@ impl App {
         ui.add_space(14.0);
         match &self.notes_page.rows {
             Load::Idle | Load::Loading => {
-                ui.spinner();
+                t::spinner(ui);
                 return;
             }
             Load::Failed(err) => {
-                ui.label(RichText::new(err).size(12.5).color(t::DANGER));
+                ui.label(RichText::new(err).size(13.0).color(t::DANGER));
                 return;
             }
             Load::Ready(rows) if rows.is_empty() && self.notes_page.selected_video.is_none() => {
@@ -9107,7 +9000,7 @@ impl App {
                             None => {
                                 t::panel_frame().show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.label(RichText::new("Pick a video").size(14.5).strong());
+                                    ui.label(RichText::new("Pick a video").font(t::semibold(15.0)));
                                     ui.label(
                                         RichText::new("Its Markdown note, tags and moments open here.")
                                             .size(12.0)
@@ -9168,12 +9061,12 @@ impl App {
         };
         let shown = &self.notes_page.shown;
         if shown.is_empty() {
-            ui.label(RichText::new("No notes match.").size(12.5).color(t::dim()));
+            ui.label(RichText::new("No notes match.").size(13.0).color(t::dim()));
             return;
         }
         ui.label(
             RichText::new(if shown.len() == 1 { "1 video".to_string() } else { format!("{} videos", shown.len()) })
-                .size(11.5)
+                .size(12.0)
                 .color(t::dim_2()),
         );
         ui.add_space(4.0);
@@ -9229,7 +9122,7 @@ impl App {
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(text).layout(Layout::top_down(Align::Min)));
         child.spacing_mut().item_spacing.y = 3.0;
         let title = if row.item.video.title.is_empty() { &row.item.video.video_id } else { &row.item.video.title };
-        child.add(egui::Label::new(RichText::new(title).size(13.5).color(t::text())).truncate().selectable(false));
+        child.add(egui::Label::new(RichText::new(title).size(14.0).color(t::text())).truncate().selectable(false));
         child.add(egui::Label::new(RichText::new(&row.meta).size(11.3).color(t::dim_2())).truncate().selectable(false));
         if !row.excerpt.is_empty() {
             child.add(egui::Label::new(RichText::new(&row.excerpt).size(12.0).color(t::dim())).truncate().selectable(false));
@@ -9263,9 +9156,9 @@ impl App {
         t::panel_frame().inner_margin(Margin::same(18)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let title = if video.title.is_empty() { video.video_id.as_str() } else { video.title.as_str() };
-            ui.add(egui::Label::new(RichText::new(title).font(t::bold(18.0))).wrap());
+            ui.add(egui::Label::new(RichText::new(title).font(t::semibold(18.0))).wrap());
             if !video.channel_name.is_empty() {
-                ui.label(RichText::new(&video.channel_name).size(12.5).color(t::dim()));
+                ui.label(RichText::new(&video.channel_name).size(13.0).color(t::dim()));
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
@@ -9289,10 +9182,10 @@ impl App {
             }
             ui.add_space(18.0);
             if moments.is_empty() {
-                ui.label(RichText::new("Moments").font(t::semibold(13.5)));
+                ui.label(RichText::new("Moments").font(t::semibold(14.0)));
                 ui.label(
                     RichText::new("None yet. On the video's page, the Notes button pins a line to the current moment.")
-                        .size(11.8)
+                        .size(12.0)
                         .color(t::dim_2()),
                 );
             } else {
@@ -9429,7 +9322,7 @@ impl App {
                 self.open_summary(card, ready.is_some());
             }
             if loading {
-                ui.spinner();
+                t::spinner(ui);
                 ui.label(
                     RichText::new("Reading the captions…")
                         .size(11.0)
@@ -9448,7 +9341,7 @@ impl App {
             if !self.settings.ai_enabled {
                 ui.label(
                     RichText::new("Off · enable in Settings → AI summaries")
-                        .size(10.8)
+                        .size(11.0)
                         .color(t::dim_2()),
                 );
             }
@@ -9456,7 +9349,7 @@ impl App {
 
         if let Some(err) = failed {
             ui.add_space(6.0);
-            ui.label(RichText::new(err).size(11.5).color(t::DANGER));
+            ui.label(RichText::new(err).size(12.0).color(t::DANGER));
             if t::quiet_button(ui, "Open AI settings").clicked() {
                 self.open_settings(SettingsLink::AiSummaries);
             }
@@ -9490,11 +9383,11 @@ impl App {
         t::section(ui, "Comments");
         let Some(comments) = &self.comments else {
             let note = if self.comments_changed { rusttube_youtube::parse::CHANGED } else { "Comments are turned off" };
-            ui.label(RichText::new(note).size(12.5).color(t::dim()));
+            ui.label(RichText::new(note).size(13.0).color(t::dim()));
             return;
         };
         if comments.items.is_empty() && comments.next.is_none() {
-            ui.label(RichText::new("No comments yet").size(12.5).color(t::dim()));
+            ui.label(RichText::new("No comments yet").size(13.0).color(t::dim()));
         }
         // What the user asked for in this frame: the replies of a comment,
         // and the list that should load its next page.
@@ -9586,7 +9479,7 @@ impl App {
         t::panel_frame().inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             if !meta.is_empty() {
-                ui.label(RichText::new(meta).font(t::medium(11.5)).color(t::dim()));
+                ui.label(RichText::new(meta).font(t::medium(12.0)).color(t::dim()));
             }
             match &self.description {
                 Load::Ready(text) if !text.is_empty() => {
@@ -9636,7 +9529,7 @@ impl App {
             if let Some(err) = failure {
                 self.error_block(ui, &err, Which::Detail);
             } else {
-                ui.spinner();
+                t::spinner(ui);
             }
             return;
         };
@@ -9729,8 +9622,8 @@ impl App {
                         if playing_this {
                             ui.painter().rect_filled(
                                 poster,
-                                CornerRadius::same(t::RADIUS),
-                                Color32::from_black_alpha(155),
+                                CornerRadius::same(t::RADIUS_CARD),
+                                t::scrim(155),
                             );
                             let center = poster.center();
                             ui.painter().text(
@@ -9744,20 +9637,20 @@ impl App {
                                 egui::pos2(center.x, center.y + 24.0),
                                 Align2::CENTER_CENTER,
                                 "Use the mpv window for playback controls",
-                                t::regular(11.5),
+                                t::regular(12.0),
                                 t::dim(),
                             );
                         } else {
                             ui.painter().rect_filled(
                                 poster,
-                                CornerRadius::same(t::RADIUS),
-                                Color32::from_black_alpha(70),
+                                CornerRadius::same(t::RADIUS_CARD),
+                                t::scrim(70),
                             );
                             let center = poster.center();
                             ui.painter().circle_filled(
                                 center,
                                 30.0,
-                                Color32::from_black_alpha(190),
+                                t::scrim(190),
                             );
                             t::paint_icon(
                                 ui.painter(),
@@ -9788,7 +9681,7 @@ impl App {
                             ui.painter().circle_filled(
                                 center,
                                 26.0,
-                                Color32::from_black_alpha(170),
+                                t::scrim(170),
                             );
                             t::paint_icon(
                                 ui.painter(),
@@ -9804,21 +9697,21 @@ impl App {
                         self.paint_poster(ui, poster, &id);
                         ui.painter().rect_filled(
                             poster,
-                            CornerRadius::same(t::RADIUS),
-                            Color32::from_black_alpha(96),
+                            CornerRadius::same(t::RADIUS_CARD),
+                            t::scrim(96),
                         );
                         let center = poster.center();
                         let pill = Rect::from_center_size(center, Vec2::new(104.0, 30.0));
                         ui.painter().rect_filled(
                             pill,
                             CornerRadius::same(15),
-                            Color32::from_black_alpha(190),
+                            t::scrim(190),
                         );
                         ui.painter().text(
                             center,
                             Align2::CENTER_CENTER,
                             "Starting…",
-                            t::medium(11.5),
+                            t::medium(12.0),
                             t::text(),
                         );
                     } else if upcoming {
@@ -9828,8 +9721,8 @@ impl App {
                         self.paint_poster(ui, poster, &id);
                         ui.painter().rect_filled(
                             poster,
-                            CornerRadius::same(t::RADIUS),
-                            Color32::from_black_alpha(155),
+                            CornerRadius::same(t::RADIUS_CARD),
+                            t::scrim(155),
                         );
                         let center = poster.center();
                         ui.painter().text(
@@ -9843,14 +9736,14 @@ impl App {
                             egui::pos2(center.x, center.y + 24.0),
                             Align2::CENTER_CENTER,
                             &card.published,
-                            t::regular(11.5),
+                            t::regular(12.0),
                             t::dim(),
                         );
                     } else {
                         self.paint_poster(ui, poster, &id);
                         let center = poster.center();
                         ui.painter()
-                            .circle_filled(center, 30.0, Color32::from_black_alpha(190));
+                            .circle_filled(center, 30.0, t::scrim(190));
                         t::paint_icon(
                             ui.painter(),
                             Rect::from_center_size(center, Vec2::splat(34.0)),
@@ -9880,7 +9773,7 @@ impl App {
 
                     ui.add_space(14.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(&card.title).font(t::bold(20.0)));
+                        ui.label(RichText::new(&card.title).font(t::semibold(20.0)));
                         if let Some(next) = &next_episode {
                             let short: String = next.title.chars().take(42).collect();
                             let label = if next.title.chars().count() > 42 {
@@ -9906,14 +9799,19 @@ impl App {
                         && Self::has_player_hud(poster);
                     ui.horizontal_wrapped(|ui| {
                         self.paint_avatar(ui, &card.channel_name, &card.channel_avatar, 34.0);
-                        let name = RichText::new(&card.channel_name).font(t::semibold(13.5));
+                        let name = RichText::new(&card.channel_name).font(t::semibold(14.0));
                         if !card.channel_id.is_empty() {
                             if ui.link(name).on_hover_text("Open channel").clicked() {
                                 self.navigate(Route::Channel(card.channel_id.clone()));
                             }
                             let subscribed = self.with_db(|conn| db::is_subscribed(conn, &card.channel_id))
                                 .unwrap_or(false);
-                            if t::quiet_button(ui, if subscribed { "Subscribed" } else { "Subscribe" }).clicked() {
+                            let follow = if subscribed {
+                                t::quiet_button(ui, "Subscribed")
+                            } else {
+                                t::accent_button(ui, "Subscribe")
+                            };
+                            if follow.clicked() {
                                 self.toggle_subscription(&card.channel_id, &card.channel_name, &card.channel_avatar);
                             }
                         } else if !card.channel_name.is_empty() {
@@ -9951,7 +9849,7 @@ impl App {
                     } else if !meta.is_empty() {
                         // The views, likes and date lived in the description
                         // box; they stay as a line of their own.
-                        ui.label(RichText::new(meta).font(t::medium(11.5)).color(t::dim()));
+                        ui.label(RichText::new(meta).font(t::medium(12.0)).color(t::dim()));
                         ui.add_space(10.0);
                     }
                     if !self.chapters.is_empty() {
@@ -10029,7 +9927,7 @@ impl App {
                         ui.set_width((width - 142.0).max(80.0));
                         let title = ui
                             .add(
-                                egui::Label::new(RichText::new(&video.title).size(12.5))
+                                egui::Label::new(RichText::new(&video.title).size(13.0))
                                     .truncate()
                                     .sense(Sense::click()),
                             )
@@ -10046,7 +9944,7 @@ impl App {
                                 t::format_compact(video.views),
                                 video.published
                             ))
-                            .size(10.5)
+                            .size(11.0)
                             .color(t::dim_2()),
                         );
                     });
@@ -10107,7 +10005,7 @@ impl App {
 
         match &self.history {
             Load::Loading | Load::Idle => {
-                ui.spinner();
+                t::spinner(ui);
             }
             Load::Failed(err) => {
                 let message = err.clone();
@@ -10167,7 +10065,7 @@ impl App {
                                                 } else {
                                                     &item.title
                                                 })
-                                                .size(13.5),
+                                                .size(14.0),
                                             )
                                             .truncate()
                                             .sense(Sense::click()),
@@ -10181,7 +10079,7 @@ impl App {
                                             item.channel_name,
                                             t::format_relative(item.watched_at)
                                         ))
-                                        .size(11.5)
+                                        .size(12.0)
                                         .color(t::dim_2()),
                                     );
                                     if item.position > 30 {
@@ -10196,7 +10094,7 @@ impl App {
                                     }
                                 });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if t::danger_button(ui, "Remove").clicked() {
+                                    if t::quiet_button(ui, "Remove").clicked() {
                                         remove = Some(item.video_id.clone());
                                     }
                                 });
@@ -10261,7 +10159,7 @@ impl App {
         if !ffmpeg {
             t::card_frame().show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(downloads::FFMPEG_NOTICE).size(12.5).color(t::DANGER));
+                    ui.label(RichText::new(downloads::FFMPEG_NOTICE).size(13.0).color(t::DANGER));
                     if t::quiet_button(ui, "Check again").clicked() {
                         self.ffmpeg = None;
                     }
@@ -10293,12 +10191,12 @@ impl App {
                     ui.vertical(|ui| {
                         ui.set_width((width - 450.0).max(160.0));
                         let title = if row.title.is_empty() { "Untitled" } else { &row.title };
-                        ui.add(egui::Label::new(RichText::new(title).size(13.5)).truncate());
+                        ui.add(egui::Label::new(RichText::new(title).size(14.0)).truncate());
                         let (status, color) = download_status(row, cancelling);
                         ui.add(
                             egui::Label::new(
                                 RichText::new(format!("{} · {status}", row.channel_name))
-                                    .size(11.5)
+                                    .size(12.0)
                                     .color(color),
                             )
                             .truncate(),
@@ -10315,7 +10213,7 @@ impl App {
                                 Sense::hover(),
                             );
                             let radius = CornerRadius::same(2);
-                            ui.painter().rect_filled(bar, radius, Color32::from_white_alpha(46));
+                            ui.painter().rect_filled(bar, radius, t::panel_3());
                             ui.painter().rect_filled(
                                 Rect::from_min_size(bar.min, Vec2::new(bar.width() * fraction, bar.height())),
                                 radius,
@@ -10482,7 +10380,7 @@ impl App {
                             toggle = Some((playlist.playlist_id.clone(), inside));
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add(egui::Label::new(RichText::new(&playlist.name).size(13.5)).truncate());
+                            ui.add(egui::Label::new(RichText::new(&playlist.name).size(14.0)).truncate());
                         });
                     });
                 });
@@ -10570,7 +10468,7 @@ impl App {
                         let title = if title.is_empty() { "Untitled" } else { title };
                         let title = ui
                             .add(
-                                egui::Label::new(RichText::new(title).size(13.5))
+                                egui::Label::new(RichText::new(title).size(14.0))
                                     .truncate()
                                     .sense(Sense::click()),
                             )
@@ -10583,7 +10481,7 @@ impl App {
                             } else {
                                 channel
                             })
-                            .size(11.5)
+                            .size(12.0)
                             .color(t::dim_2()),
                         );
                     });
@@ -10620,10 +10518,10 @@ impl App {
         ui.add_space(14.0);
         match &self.saved {
             Load::Idle | Load::Loading => {
-                ui.spinner();
+                t::spinner(ui);
             }
             Load::Failed(err) => {
-                ui.label(RichText::new(err).size(12.5).color(t::dim()));
+                ui.label(RichText::new(err).size(13.0).color(t::dim()));
             }
             Load::Ready(items) => {
                 let items = items.clone();
@@ -10717,11 +10615,11 @@ impl App {
         ui.add_space(16.0);
         let playlists = match &self.playlists {
             Load::Idle | Load::Loading => {
-                ui.spinner();
+                t::spinner(ui);
                 return;
             }
             Load::Failed(err) => {
-                ui.label(RichText::new(err).size(12.5).color(t::dim()));
+                ui.label(RichText::new(err).size(13.0).color(t::dim()));
                 return;
             }
             Load::Ready(list) => list.clone(),
@@ -10784,7 +10682,7 @@ impl App {
                             if playlist.item_count == 1 { "" } else { "s" },
                             playlist.watched_count
                         ))
-                        .size(11.5)
+                        .size(12.0)
                         .color(t::dim_2()),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -10836,11 +10734,11 @@ impl App {
 
         let items = match &self.playlist_items {
             Load::Idle | Load::Loading => {
-                ui.spinner();
+                t::spinner(ui);
                 return;
             }
             Load::Failed(err) => {
-                ui.label(RichText::new(err).size(12.5).color(t::dim()));
+                ui.label(RichText::new(err).size(13.0).color(t::dim()));
                 return;
             }
             Load::Ready(items) => items.clone(),
@@ -10864,7 +10762,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(format!("{} of {} watched", done, items.len()))
-                    .size(11.5)
+                    .size(12.0)
                     .color(t::dim()),
             );
             let width = ui.available_width().min(280.0);
@@ -10982,12 +10880,12 @@ impl App {
 
         let playlist = match &self.remote_playlist {
             Load::Idle | Load::Loading => {
-                ui.spinner();
+                t::spinner(ui);
                 return;
             }
             Load::Failed(err) => {
                 let message = err.clone();
-                ui.label(RichText::new(message).size(12.5).color(t::dim()));
+                ui.label(RichText::new(message).size(13.0).color(t::dim()));
                 if t::quiet_button(ui, "Try again").clicked() {
                     self.remote_playlist = Load::Idle;
                     self.ensure_loaded();
@@ -11081,8 +10979,8 @@ impl App {
             ui.add_space(10.0);
             if self.remote_playlist_more_loading {
                 ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(RichText::new("Loading more episodes…").size(11.5).color(t::dim_2()));
+                    t::spinner(ui);
+                    ui.label(RichText::new("Loading more episodes…").size(12.0).color(t::dim_2()));
                 });
             } else if t::quiet_button(ui, "Load more episodes").clicked() {
                 self.more_podcast_episodes();
@@ -11133,7 +11031,7 @@ impl App {
                 return;
             }
             _ => {
-                ui.spinner();
+                t::spinner(ui);
                 return;
             }
         };
@@ -11145,8 +11043,8 @@ impl App {
             ("Day streak", stats.streak_days.to_string(), if stats.streak_days > 0 { "Keep it going".to_string() } else { "Watch something today".to_string() }),
         ];
 
-        ui.horizontal(|ui| {
-            let gap = 12.0;
+        ui.horizontal_top(|ui| {
+            let gap = t::SPACE_3;
             let width = (ui.available_width() - gap * 3.0) / 4.0;
             // The horizontal layout adds its own item spacing as well; use the
             // explicit gap so four cards fit without the last one clipping.
@@ -11158,9 +11056,10 @@ impl App {
                     Layout::top_down(Align::Min),
                     |ui| {
                         t::card_frame().show(ui, |ui| {
-                            ui.set_width(width - 32.0);
-                            ui.label(RichText::new(label.to_uppercase()).size(10.5).color(t::dim_2()).strong());
-                            ui.label(RichText::new(value).size(24.0).strong());
+                            // The margin is 16 a side and the hairline 1.
+                            ui.set_width(width - 34.0);
+                            t::caption(ui, label);
+                            ui.label(RichText::new(value).font(t::semibold(24.0)).extra_letter_spacing(-0.3));
                             ui.label(RichText::new(hint).size(11.0).color(t::dim_2()));
                         });
                     },
@@ -11200,25 +11099,21 @@ impl App {
                     ),
                     Vec2::new((step - 4.0).max(2.0), bar_height.max(3.0)),
                 );
-                let color = if day.seconds > 0 {
-                    t::accent()
-                } else {
-                    t::panel_3()
-                };
-                painter.rect_filled(bar, CornerRadius::same(t::RADIUS), color);
+                let color = if day.seconds > 0 { t::dim() } else { t::panel_3() };
+                painter.rect_filled(bar, CornerRadius::same(t::RADIUS_SMALL), color);
             }
             painter.text(
                 egui::pos2(rect.left(), rect.bottom()),
                 Align2::LEFT_BOTTOM,
                 stats.daily.first().map(|d| d.day.clone()).unwrap_or_default(),
-                FontId::proportional(10.0),
+                t::regular(11.0),
                 t::dim_2(),
             );
             painter.text(
                 egui::pos2(rect.right(), rect.bottom()),
                 Align2::RIGHT_BOTTOM,
                 stats.daily.last().map(|d| d.day.clone()).unwrap_or_default(),
-                FontId::proportional(10.0),
+                t::regular(11.0),
                 t::dim_2(),
             );
 
@@ -11247,24 +11142,16 @@ impl App {
                     let gap = 8.0;
                     let value_width = 64.0;
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.add_sized(
-                        [170.0, 16.0],
-                        egui::Label::new(
-                            RichText::new(if channel.channel_name.is_empty() {
-                                &channel.channel_id
-                            } else {
-                                &channel.channel_name
-                            })
-                            .size(12.5),
-                        )
-                        .truncate(),
-                    );
+                    ui.allocate_ui_with_layout(Vec2::new(170.0, 16.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.set_width(170.0);
+                        let name = if channel.channel_name.is_empty() { &channel.channel_id } else { &channel.channel_name };
+                        ui.add(egui::Label::new(RichText::new(name).size(13.0)).truncate());
+                    });
                     ui.add_space(gap);
                     let width = (ui.available_width() - value_width - gap * 2.0)
                         .max(40.0);
                     let (bar, _) = ui.allocate_exact_size(Vec2::new(width, 8.0), Sense::hover());
-                    ui.painter()
-                        .rect_filled(bar, CornerRadius::same(t::RADIUS), t::panel_3());
+                    ui.painter().rect_filled(bar, CornerRadius::same(t::RADIUS_SMALL), t::panel_3());
                     let fill = Rect::from_min_size(
                         bar.min,
                         Vec2::new(
@@ -11272,8 +11159,7 @@ impl App {
                             8.0,
                         ),
                     );
-                    ui.painter()
-                        .rect_filled(fill, CornerRadius::same(t::RADIUS), t::accent());
+                    ui.painter().rect_filled(fill, CornerRadius::same(t::RADIUS_SMALL), t::dim());
                     ui.add_space(gap);
                     ui.allocate_ui_with_layout(
                         Vec2::new(value_width, 16.0),
@@ -11281,7 +11167,7 @@ impl App {
                         |ui| {
                             ui.label(
                                 RichText::new(t::format_long(channel.seconds))
-                                    .size(11.5)
+                                    .size(12.0)
                                     .color(t::dim()),
                             );
                         },
@@ -11342,12 +11228,12 @@ impl App {
                 ui.add_space(SETTINGS_GAP);
             }
             settings_card(ui, |ui| {
-                ui.label(RichText::new(card.title).size(14.5).strong());
-                ui.label(RichText::new(card.help).size(11.8).color(t::dim_2()));
+                ui.label(RichText::new(card.title).font(t::semibold(15.0)));
+                ui.label(RichText::new(card.help).size(12.0).color(t::dim_2()));
                 ui.add_space(10.0);
                 for &switch in card.switches {
                     let mut on = self.views.shows(switch);
-                    if ui.checkbox(&mut on, switch.label()).changed() {
+                    if t::checkbox(ui, &mut on, switch.label()).changed() {
                         self.set_view(switch, on);
                     }
                 }
@@ -11373,28 +11259,50 @@ impl App {
         let note_width =
             ui.fonts(|fonts| fonts.layout_no_wrap(NOTE.to_string(), t::regular(11.0), t::dim_2()).size().x);
         let mut note_below = false;
+        let mut save_below = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             for tab in SettingsTab::ALL {
-                if settings_tab_chip(ui, self.settings_tab == tab, tab.label()).clicked() {
+                let chip = settings_tab_chip(ui, self.settings_tab == tab, tab.label());
+                if tab == SettingsTab::Interface && focus_aid("settings-tab") {
+                    chip.request_focus();
+                }
+                if chip.clicked() {
                     self.settings_tab = tab;
                 }
             }
-            if self.settings_tab.shows_save() {
+            // In a narrow window the tabs leave no room for Save at the
+            // row's end; it moves under the row, still at the right.
+            if self.settings_tab.shows_save() && ui.available_width() >= SAVE_BUTTON_ROOM {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.spacing_mut().item_spacing.x = t::SPACE_3;
                     if t::accent_button(ui, "Save settings").clicked() {
                         self.save_settings();
                     }
-                    if ui.available_width() >= note_width + 12.0 {
+                    if ui.available_width() >= note_width + t::SPACE_3 {
                         ui.label(note());
                     } else {
                         note_below = true;
                     }
                 });
+            } else if self.settings_tab.shows_save() {
+                save_below = true;
             }
         });
-        if note_below {
+        if save_below {
+            ui.add_space(t::SPACE_1);
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), t::CONTROL_HEIGHT),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = t::SPACE_3;
+                    if t::accent_button(ui, "Save settings").clicked() {
+                        self.save_settings();
+                    }
+                    ui.label(note());
+                },
+            );
+        } else if note_below {
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| ui.label(note()));
         }
     }
@@ -11402,30 +11310,26 @@ impl App {
     /// The Playback card.
     fn playback_card(&mut self, ui: &mut Ui) {
         settings_card(ui, |ui| {
-            ui.label(RichText::new("Playback").size(14.5).strong());
+            ui.label(RichText::new("Playback").font(t::semibold(15.0)));
             ui.label(
                 RichText::new(
                     "Choose whether video is drawn inside RustTube or opened in a separate mpv window.",
                 )
-                .size(11.8)
+                .size(12.0)
                 .color(t::dim_2()),
             );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                ui.selectable_value(
-                    &mut self.settings.playback,
-                    "embedded".to_string(),
-                    "Inside RustTube",
-                );
-                ui.selectable_value(
-                    &mut self.settings.playback,
-                    "mpv".to_string(),
-                    "Separate MPV window",
-                );
+                ui.spacing_mut().item_spacing.x = t::SPACE_1;
+                for (value, label) in [("embedded", "Inside RustTube"), ("mpv", "Separate MPV window")] {
+                    if settings_tab_chip(ui, self.settings.playback == value, label).clicked() {
+                        self.settings.playback = value.to_string();
+                    }
+                }
             });
             if self.settings.playback == "embedded" {
                 ui.add_space(8.0);
-                ui.checkbox(
+                t::checkbox(ui, 
                     &mut self.settings.wide_player,
                     "Full-width player (hide Up next)",
                 );
@@ -11444,7 +11348,7 @@ impl App {
             // up to the handle is filled with the accent.
             let changed = ui
                 .scope(|ui| {
-                    ui.visuals_mut().selection.bg_fill = t::accent();
+                    t::slider_style(ui);
                     ui.spacing_mut().slider_width = 260.0;
                     ui.add(
                         egui::Slider::new(&mut speed, 0.25..=4.0)
@@ -11480,7 +11384,7 @@ impl App {
                 self.settings.quality = quality.setting().to_string();
             });
             ui.add_space(8.0);
-            ui.checkbox(
+            t::checkbox(ui, 
                 &mut self.settings.previews,
                 "Enable thumbnail previews",
             );
@@ -11502,7 +11406,7 @@ impl App {
                 ui.label(RichText::new("mpv executable").size(12.0).color(t::dim()));
                 let width = ui.available_width();
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.settings.mpv_path)
+                    egui::TextEdit::singleline(&mut self.settings.mpv_path).margin(t::FIELD_MARGIN)
                         .hint_text("Automatic (recommended)")
                         .desired_width(width),
                 );
@@ -11520,14 +11424,14 @@ impl App {
     /// The Interface card.
     fn interface_card(&mut self, ui: &mut Ui) {
         settings_card(ui, |ui| {
-            ui.label(RichText::new("Interface").size(14.5).strong());
+            ui.label(RichText::new("Interface").font(t::semibold(15.0)));
             ui.label(
                 RichText::new("Small behaviours that change how the app feels.")
-                    .size(11.8)
+                    .size(12.0)
                     .color(t::dim_2()),
             );
             ui.add_space(10.0);
-            ui.checkbox(
+            t::checkbox(ui, 
                 &mut self.settings.gamepad_enabled,
                 "Enable gamepad controls",
             );
@@ -11611,7 +11515,7 @@ impl App {
                 ui.add(
                     egui::Label::new(
                         RichText::new(format!("Folder: {path}"))
-                            .size(10.5)
+                            .size(11.0)
                             .color(t::dim_2()),
                     )
                     .truncate(),
@@ -11627,7 +11531,7 @@ impl App {
             );
             ui.add_space(12.0);
             let mut hover = self.settings.sidebar_hover;
-            if ui.checkbox(&mut hover, "Reveal the sidebar on hover").changed() {
+            if t::checkbox(ui, &mut hover, "Reveal the sidebar on hover").changed() {
                 self.settings.sidebar_hover = hover;
                 self.sidebar_hover = hover;
                 if !hover {
@@ -11646,8 +11550,7 @@ impl App {
             );
             ui.add_space(8.0);
             let mut pinned = self.settings.top_bar_pinned;
-            if ui
-                .checkbox(&mut pinned, "Keep the top bar and window buttons pinned")
+            if t::checkbox(ui, &mut pinned, "Keep the top bar and window buttons pinned")
                 .changed()
             {
                 self.settings.top_bar_pinned = pinned;
@@ -11665,8 +11568,7 @@ impl App {
             );
             ui.add_space(8.0);
             let mut zoom = self.settings.watch_zoom;
-            if ui
-                .checkbox(&mut zoom, "Expand the thumbnail into the player")
+            if t::checkbox(ui, &mut zoom, "Expand the thumbnail into the player")
                 .changed()
             {
                 self.settings.watch_zoom = zoom;
@@ -11693,7 +11595,7 @@ impl App {
                     [("slow", "Slow"), ("normal", "Normal"), ("fast", "Fast")]
                 {
                     let selected = self.settings.anim_speed == preset;
-                    if ui.selectable_label(selected, label).clicked() && !selected {
+                    if settings_tab_chip(ui, selected, label).clicked() && !selected {
                         self.set_anim_speed(preset);
                     }
                 }
@@ -11716,9 +11618,9 @@ impl App {
     /// The Watch history card.
     fn watch_history_card(&mut self, ui: &mut Ui) {
         settings_card(ui, |ui| {
-            ui.label(RichText::new("Watch history").size(14.5).strong());
+            ui.label(RichText::new("Watch history").font(t::semibold(15.0)));
             ui.add_space(10.0);
-            ui.checkbox(
+            t::checkbox(ui, 
                 &mut self.settings.history_enabled,
                 "Record history and watch time",
             );
@@ -11728,16 +11630,16 @@ impl App {
     /// The SponsorBlock card.
     fn sponsorblock_card(&mut self, ui: &mut Ui) {
         settings_card(ui, |ui| {
-            ui.label(RichText::new("SponsorBlock").size(14.5).strong());
+            ui.label(RichText::new("SponsorBlock").font(t::semibold(15.0)));
             ui.label(
                 RichText::new(
                     "On unless you turn it off. RustTube asks SponsorBlock (sponsor.ajay.app) which parts of the current video are sponsor segments and jumps over them. The request carries the chosen categories and four characters of a hash of the video ID, not the ID itself — no account, history or watch position.",
                 )
-                .size(11.8)
+                .size(12.0)
                 .color(t::dim_2()),
             );
             ui.add_space(10.0);
-            ui.checkbox(
+            t::checkbox(ui, 
                 &mut self.settings.sponsor_enabled,
                 "Skip sponsor segments automatically",
             );
@@ -11748,7 +11650,7 @@ impl App {
                     .color(t::dim()),
             );
             ui.add(
-                egui::TextEdit::singleline(&mut self.settings.sponsor_categories)
+                egui::TextEdit::singleline(&mut self.settings.sponsor_categories).margin(t::FIELD_MARGIN)
                     .hint_text("sponsor,selfpromo,intro,outro")
                     .desired_width(ui.available_width()),
             );
@@ -11765,16 +11667,16 @@ impl App {
     /// The AI summaries card.
     fn ai_card(&mut self, ui: &mut Ui) {
         settings_card(ui, |ui| {
-            ui.label(RichText::new("AI summaries").size(14.5).strong());
+            ui.label(RichText::new("AI summaries").font(t::semibold(15.0)));
             ui.label(
                 RichText::new(
                     "Off by default. When you press Summarize, RustTube sends the video's caption text, title and channel name to the provider below. Nothing is sent automatically, and summaries are cached locally.",
                 )
-                .size(11.8)
+                .size(12.0)
                 .color(t::dim_2()),
             );
             ui.add_space(10.0);
-            ui.checkbox(&mut self.settings.ai_enabled, "Enable AI summaries");
+            t::checkbox(ui, &mut self.settings.ai_enabled, "Enable AI summaries");
             ui.add_space(8.0);
             let provider = self.settings.ai_provider;
             ui.label(RichText::new("Provider").size(12.0).color(t::dim()));
@@ -11796,12 +11698,12 @@ impl App {
             match provider.endpoint() {
                 // A named provider's address is fixed, so it is shown, not typed.
                 Some(endpoint) => {
-                    ui.label(RichText::new(endpoint).size(12.5).color(t::dim_2()));
+                    ui.label(RichText::new(endpoint).size(13.0).color(t::dim_2()));
                 }
                 None => {
                     let width = ui.available_width();
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.settings.ai_endpoint)
+                        egui::TextEdit::singleline(&mut self.settings.ai_endpoint).margin(t::FIELD_MARGIN)
                             .hint_text("http://localhost:11434/v1")
                             .desired_width(width),
                     );
@@ -11812,7 +11714,7 @@ impl App {
                 ui.vertical(|ui| {
                     ui.label(RichText::new("Model").size(12.0).color(t::dim()));
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.settings.ai_model)
+                        egui::TextEdit::singleline(&mut self.settings.ai_model).margin(t::FIELD_MARGIN)
                             .hint_text(provider.default_model())
                             .desired_width(220.0),
                     );
@@ -11820,7 +11722,7 @@ impl App {
                 ui.vertical(|ui| {
                     ui.label(RichText::new("API key").size(12.0).color(t::dim()));
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.settings.ai_key)
+                        egui::TextEdit::singleline(&mut self.settings.ai_key).margin(t::FIELD_MARGIN)
                             .password(true)
                             .hint_text(if self.settings.has_ai_key {
                                 "Stored — leave blank to keep"
@@ -11847,7 +11749,7 @@ impl App {
                         );
                     }
                     Load::Loading => {
-                        ui.spinner();
+                        t::spinner(ui);
                         ui.label(
                             RichText::new("Contacting the endpoint…")
                                 .size(11.0)
@@ -11874,17 +11776,18 @@ impl App {
     /// The Cross-device sync card.
     fn sync_card(&mut self, ui: &mut Ui) {
         settings_card(ui, |ui| {
-            ui.label(RichText::new("Cross-device sync").size(14.5).strong());
+            ui.label(RichText::new("Cross-device sync").font(t::semibold(15.0)));
             ui.label(
                 RichText::new(
                     "Subscriptions, history, watch time, saved videos, playlists and settings are written as one JSON snapshot into storage you control. No account, no server in the middle.",
                 )
-                .size(11.8)
+                .size(12.0)
                 .color(t::dim_2()),
             );
             ui.add_space(12.0);
 
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = t::SPACE_1;
                 for (value, label) in [
                     ("off", "Off"),
                     ("cloud", "Cloud account"),
@@ -11892,11 +11795,9 @@ impl App {
                     ("rclone", "rclone"),
                     ("webdav", "WebDAV"),
                 ] {
-                    ui.selectable_value(
-                        &mut self.settings.sync_mode,
-                        value.to_string(),
-                        label,
-                    );
+                    if settings_tab_chip(ui, self.settings.sync_mode == value, label).clicked() {
+                        self.settings.sync_mode = value.to_string();
+                    }
                 }
             });
             ui.add_space(10.0);
@@ -11911,7 +11812,7 @@ impl App {
                     RichText::new(
                         "RustTube writes into the folder a signed-in desktop client already syncs, so only installed clients can be picked here. Folder and WebDAV below work with anything else.",
                     )
-                    .size(11.8)
+                    .size(12.0)
                     .color(t::dim_2()),
                 );
                 ui.add_space(8.0);
@@ -11920,24 +11821,9 @@ impl App {
                     for (key, label) in sync::supported_clouds() {
                         let mount = clouds.iter().find(|cloud| cloud.key == key);
                         let active = self.settings.sync_cloud == key;
-                        let button = ui.add_enabled(
-                            mount.is_some(),
-                            egui::Button::new(
-                                RichText::new(label).size(11.5).color(if active {
-                                    t::text()
-                                } else if mount.is_some() {
-                                    t::dim()
-                                } else {
-                                    t::dim_2()
-                                }),
-                            )
-                            .fill(if active { t::panel_2() } else { Color32::TRANSPARENT })
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                if active { t::accent() } else { t::line() },
-                            ))
-                            .corner_radius(CornerRadius::same(t::RADIUS)),
-                        );
+                        let button = ui
+                            .add_enabled_ui(mount.is_some(), |ui| t::chip(ui, active, label, 12.0, 28.0))
+                            .inner;
                         let hint = match mount {
                             Some(cloud) => cloud.path.display().to_string(),
                             None => format!(
@@ -11977,7 +11863,7 @@ impl App {
                 );
                 let width = ui.available_width();
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.settings.sync_folder)
+                    egui::TextEdit::singleline(&mut self.settings.sync_folder).margin(t::FIELD_MARGIN)
                         .hint_text("~/Library/Mobile Documents/com~apple~CloudDocs/RustTube")
                         .desired_width(width),
                 );
@@ -11985,18 +11871,7 @@ impl App {
                 if !presets.is_empty() {
                     ui.horizontal_wrapped(|ui| {
                         for preset in presets {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(preset.label).size(11.5).color(t::dim()),
-                                    )
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::new(1.0_f32, t::line()))
-                                    .corner_radius(CornerRadius::same(t::RADIUS)),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
+                            if t::button(ui, t::Kind::Quiet, &preset.label, 12.0, Vec2::new(0.0, 28.0)).clicked() {
                                 self.settings.sync_folder = preset.path;
                             }
                         }
@@ -12008,7 +11883,7 @@ impl App {
                 ui.label(RichText::new("WebDAV address").size(12.0).color(t::dim()));
                 let width = ui.available_width();
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.settings.webdav_url)
+                    egui::TextEdit::singleline(&mut self.settings.webdav_url).margin(t::FIELD_MARGIN)
                         .hint_text("https://cloud.example.com/remote.php/dav/files/you/RustTube")
                         .desired_width(width),
                 );
@@ -12017,14 +11892,14 @@ impl App {
                     ui.vertical(|ui| {
                         ui.label(RichText::new("Username").size(12.0).color(t::dim()));
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.settings.webdav_user)
+                            egui::TextEdit::singleline(&mut self.settings.webdav_user).margin(t::FIELD_MARGIN)
                                 .desired_width(240.0),
                         );
                     });
                     ui.vertical(|ui| {
                         ui.label(RichText::new("Password").size(12.0).color(t::dim()));
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.settings.webdav_pass)
+                            egui::TextEdit::singleline(&mut self.settings.webdav_pass).margin(t::FIELD_MARGIN)
                                 .password(true)
                                 .hint_text(if self.settings.has_password {
                                     "Stored — leave blank to keep"
@@ -12052,21 +11927,7 @@ impl App {
                         for name in remotes {
                             let path = format!("{name}:RustTube");
                             let active = current == path;
-                            let button = ui.add(
-                                egui::Button::new(
-                                    RichText::new(&name).size(11.5).color(if active {
-                                        t::text()
-                                    } else {
-                                        t::dim()
-                                    }),
-                                )
-                                .fill(if active { t::panel_2() } else { Color32::TRANSPARENT })
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    if active { t::accent() } else { t::line() },
-                                ))
-                                .corner_radius(CornerRadius::same(t::RADIUS)),
-                            );
+                            let button = t::chip(ui, active, &name, 12.0, 28.0);
                             if button
                                 .on_hover_text(format!("Keep the snapshot in {path}"))
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -12084,7 +11945,7 @@ impl App {
                 }
                 let width = ui.available_width();
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.settings.sync_rclone)
+                    egui::TextEdit::singleline(&mut self.settings.sync_rclone).margin(t::FIELD_MARGIN)
                         .hint_text("mega:RustTube")
                         .desired_width(width),
                 );
@@ -12125,7 +11986,7 @@ impl App {
             }
 
             ui.add_space(8.0);
-            ui.checkbox(&mut self.settings.sync_auto, "Sync automatically");
+            t::checkbox(ui, &mut self.settings.sync_auto, "Sync automatically");
 
             ui.add_space(6.0);
             let (state, color, tick) = self.sync_state();
@@ -12146,8 +12007,8 @@ impl App {
             };
             ui.horizontal_wrapped(|ui| {
                 Self::sync_state_icon(ui, tick, color);
-                ui.label(RichText::new(state).size(11.5).strong().color(color));
-                ui.label(RichText::new(detail).size(11.5).color(t::dim_2()));
+                ui.label(RichText::new(state).font(t::semibold(12.0)).color(color));
+                ui.label(RichText::new(detail).size(12.0).color(t::dim_2()));
             });
 
             ui.add_space(10.0);
@@ -12167,12 +12028,12 @@ impl App {
     /// "Save settings".
     fn library_card(&mut self, ui: &mut Ui) {
         settings_card(ui, |ui| {
-            ui.label(RichText::new("Library").size(14.5).strong());
+            ui.label(RichText::new("Library").font(t::semibold(15.0)));
             ui.label(
                 RichText::new(
                     "Bring your subscriptions over from YouTube: export “YouTube and YouTube Music” at takeout.google.com, then choose the zip or its subscriptions.csv. A library file holds your subscriptions, history, saved videos and playlists, to keep as a backup or move to another install.",
                 )
-                .size(11.8)
+                .size(12.0)
                 .color(t::dim_2()),
             );
             ui.add_space(10.0);
@@ -12195,7 +12056,7 @@ impl App {
                     Err(line) => (line, t::DANGER),
                 };
                 ui.add_space(6.0);
-                ui.label(RichText::new(line).size(11.5).color(color));
+                ui.label(RichText::new(line).size(12.0).color(color));
             }
             ui.add_space(8.0);
             ui.label(
@@ -12211,7 +12072,7 @@ impl App {
     /// The Local data card.
     fn local_data_card(&mut self, ui: &mut Ui) {
         settings_card(ui, |ui| {
-            ui.label(RichText::new("Local data").size(14.5).strong());
+            ui.label(RichText::new("Local data").font(t::semibold(15.0)));
             ui.add_space(6.0);
             for (label, value) in [
                 ("Database", self.db_path.display().to_string()),
@@ -12221,10 +12082,10 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.add_sized(
                         [110.0, 16.0],
-                        egui::Label::new(RichText::new(label).size(11.5).color(t::dim_2())),
+                        egui::Label::new(RichText::new(label).size(12.0).color(t::dim_2())),
                     );
                     ui.add(
-                        egui::Label::new(RichText::new(value).size(11.5).color(t::dim()))
+                        egui::Label::new(RichText::new(value).size(12.0).color(t::dim()))
                             .truncate(),
                     );
                 });
@@ -12250,7 +12111,7 @@ impl App {
                 ),
                 UpdateState::Failed { err, .. } => (err.clone(), t::DANGER),
             };
-            ui.label(RichText::new(status).size(11.5).color(color));
+            ui.label(RichText::new(status).size(12.0).color(color));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let busy = matches!(
@@ -12280,7 +12141,7 @@ impl App {
                 }
             });
             ui.add_space(6.0);
-            ui.checkbox(
+            t::checkbox(ui, 
                 &mut self.settings.auto_update,
                 "Check for updates automatically",
             );
@@ -12386,7 +12247,7 @@ impl App {
     fn preview_badge(&self, ui: &Ui, thumb: Rect) {
         let galley = ui.painter().layout(
             "Preview".to_string(),
-            t::semibold(9.5),
+            t::semibold(11.0),
             t::text(),
             120.0,
         );
@@ -12396,11 +12257,7 @@ impl App {
             egui::pos2(thumb.left() + 7.0, thumb.top() + 7.0),
             size,
         );
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(t::RADIUS_SMALL),
-            Color32::from_black_alpha(210),
-        );
+        ui.painter().rect_filled(rect, CornerRadius::same(t::RADIUS_SMALL), t::scrim(210));
         ui.painter()
             .galley(rect.min + padding, galley, t::text());
     }
@@ -12436,11 +12293,7 @@ impl App {
                         egui::pos2(thumb.left(), thumb.bottom() - 4.0),
                         Vec2::new(thumb.width(), 3.0),
                     );
-                    ui.painter().rect_filled(
-                        track,
-                        CornerRadius::same(1),
-                        Color32::from_black_alpha(150),
-                    );
+                    ui.painter().rect_filled(track, CornerRadius::same(1), t::scrim(150));
                     ui.painter().rect_filled(
                         Rect::from_min_size(
                             track.min,
@@ -12452,7 +12305,7 @@ impl App {
                 }
                 let title = ui
                     .add(
-                        egui::Label::new(RichText::new(&entry.title).size(12.5))
+                        egui::Label::new(RichText::new(&entry.title).size(13.0))
                             .truncate()
                             .sense(Sense::click()),
                     )
@@ -12472,7 +12325,7 @@ impl App {
                 };
                 ui.label(
                     RichText::new(format!("{} · {}", entry.channel_name, trailing))
-                        .size(10.5)
+                        .size(11.0)
                         .color(t::dim_2()),
                 );
             },
@@ -12500,7 +12353,7 @@ impl App {
             .is_some_and(|open| open.card.id == card.id);
         if lifted {
             ui.painter()
-                .rect_filled(thumb, CornerRadius::same(t::RADIUS), t::panel_2());
+                .rect_filled(thumb, CornerRadius::same(t::RADIUS_CARD), t::panel_2());
         } else {
             self.paint_thumb(ui, thumb, &card.id, "mq");
         }
@@ -12544,22 +12397,21 @@ impl App {
         if !badge.is_empty() {
             let galley =
                 ui.painter()
-                    .layout(badge, t::semibold(10.5), t::text(), 120.0);
+                    .layout(badge, t::semibold(11.0), t::text(), 120.0);
             let padding = Vec2::new(6.0, 2.0);
             let size = galley.size() + padding * 2.0;
             let rect = Rect::from_min_size(
                 egui::pos2(thumb.right() - size.x - 7.0, thumb.bottom() - size.y - 7.0),
                 size,
             );
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(t::RADIUS_SMALL), Color32::from_black_alpha(215));
+            ui.painter().rect_filled(rect, CornerRadius::same(t::RADIUS_SMALL), t::scrim(215));
             ui.painter().galley(rect.min + padding, galley, t::text());
         }
         ui.add_space(8.0);
         ui.set_max_width(width);
         let title = titled.then(|| {
             ui.add(
-                egui::Label::new(RichText::new(&card.title).font(t::medium(13.5)))
+                egui::Label::new(RichText::new(&card.title).font(t::medium(14.0)))
                     .truncate()
                     .sense(Sense::click()),
             )
@@ -12591,7 +12443,7 @@ impl App {
             },
             meta
         );
-        ui.add(egui::Label::new(RichText::new(subtitle).font(t::regular(12.5)).color(t::dim())).truncate());
+        ui.add(egui::Label::new(RichText::new(subtitle).font(t::regular(13.0)).color(t::dim())).truncate());
 
         let title_clicked = title.is_some_and(|title| title.clicked());
         if (response.clicked() && !over_save) || title_clicked {
@@ -12682,30 +12534,14 @@ impl App {
             .order(egui::Order::Foreground)
             .fixed_pos(egui::pos2(anchor.left(), anchor.bottom() + 6.0))
             .show(ctx, |ui| {
-                egui::Frame::NONE
-                    .fill(t::panel_3())
-                    .stroke(Stroke::new(1.0_f32, t::line()))
-                    .corner_radius(CornerRadius::same(t::RADIUS))
+                t::float_frame(t::RADIUS_CARD)
                     .inner_margin(Margin::same(6))
                     .show(ui, |ui| {
                         ui.set_width(row_width);
                         if showing_recent && !recommended.is_empty() {
-                            ui.label(
-                                RichText::new("Recommended for you")
-                                    .size(10.5)
-                                    .color(t::dim_2())
-                                    .strong(),
-                            );
+                            t::caption(ui, "Recommended for you");
                             for term in &recommended {
-                                let response = ui.add_sized(
-                                    Vec2::new(row_width, 30.0),
-                                    egui::Button::new(
-                                        RichText::new(term).size(12.5).color(t::text()),
-                                    )
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE)
-                                    .corner_radius(CornerRadius::same(t::RADIUS)),
-                                );
+                                let response = t::menu_item(ui, term);
                                 if response.clicked() {
                                     chosen_query = Some(term.clone());
                                 }
@@ -12716,14 +12552,9 @@ impl App {
                         }
                         if showing_recent && !recents.is_empty() {
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("Recent searches")
-                                        .size(10.5)
-                                        .color(t::dim_2())
-                                        .strong(),
-                                );
+                                t::caption(ui, "Recent searches");
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.small_button("Clear").clicked() {
+                                    if t::button(ui, t::Kind::Quiet, "Clear", 12.0, Vec2::new(0.0, 24.0)).clicked() {
                                         clear_recent = true;
                                     }
                                 });
@@ -12733,13 +12564,7 @@ impl App {
                                     .allocate_exact_size(Vec2::new(row_width, 34.0), Sense::click());
                                 let response =
                                     response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                                if response.hovered() {
-                                    ui.painter().rect_filled(
-                                        row,
-                                        CornerRadius::same(t::RADIUS),
-                                        t::panel_2(),
-                                    );
-                                }
+                                t::paint_row_fill(ui.painter(), row, &response, false);
                                 // A tiny clock: there is no icon slot for it and
                                 // it keeps recent rows distinct from results.
                                 let center = egui::pos2(row.left() + 17.0, row.center().y);
@@ -12756,7 +12581,7 @@ impl App {
                                     egui::pos2(row.left() + 34.0, row.center().y),
                                     Align2::LEFT_CENTER,
                                     &entry.query,
-                                    FontId::proportional(13.0),
+                                    t::regular(13.0),
                                     t::text(),
                                 );
                                 let close_rect = Rect::from_center_size(
@@ -12772,7 +12597,7 @@ impl App {
                                     close_rect.center(),
                                     Align2::CENTER_CENTER,
                                     "×",
-                                    FontId::proportional(14.0),
+                                    t::regular(14.0),
                                     if close.hovered() { t::text() } else { t::dim_2() },
                                 );
                                 if close.clicked() {
@@ -12787,13 +12612,7 @@ impl App {
                                 .allocate_exact_size(Vec2::new(row_width, 34.0), Sense::click());
                             let response =
                                 response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                            if response.hovered() {
-                                ui.painter().rect_filled(
-                                    row,
-                                    CornerRadius::same(t::RADIUS),
-                                    t::panel_2(),
-                                );
-                            }
+                            t::paint_row_fill(ui.painter(), row, &response, false);
                             let center = egui::pos2(row.left() + 17.0, row.center().y);
                             ui.painter().circle_stroke(
                                 center,
@@ -12811,7 +12630,7 @@ impl App {
                                 egui::pos2(row.left() + 34.0, row.center().y),
                                 Align2::LEFT_CENTER,
                                 term,
-                                FontId::proportional(13.0),
+                                t::regular(13.0),
                                 t::text(),
                             );
                             if response.clicked() {
@@ -12825,13 +12644,7 @@ impl App {
                             );
                             let response =
                                 response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                            if response.hovered() {
-                                ui.painter().rect_filled(
-                                    row,
-                                    CornerRadius::same(t::RADIUS),
-                                    t::panel_2(),
-                                );
-                            }
+                            t::paint_row_fill(ui.painter(), row, &response, false);
                             let icon = Rect::from_min_size(
                                 egui::pos2(row.left() + 8.0, row.center().y - 16.0),
                                 Vec2::splat(32.0),
@@ -12841,7 +12654,7 @@ impl App {
                                 egui::pos2(icon.right() + 10.0, row.center().y - 7.0),
                                 Align2::LEFT_CENTER,
                                 &channel.name,
-                                FontId::proportional(13.0),
+                                t::regular(13.0),
                                 t::text(),
                             );
                             if channel.subscribers > 0 {
@@ -12852,7 +12665,7 @@ impl App {
                                         "{} subscribers",
                                         t::format_compact(channel.subscribers)
                                     ),
-                                    FontId::proportional(10.5),
+                                    t::regular(11.0),
                                     t::dim_2(),
                                 );
                             }
@@ -12940,17 +12753,17 @@ impl App {
 
     fn empty_block(&mut self, ui: &mut Ui, title: &str, body: &str) {
         ui.add_space(40.0);
-        ui.label(RichText::new(title).size(17.0).strong());
-        ui.add_space(4.0);
-        ui.label(RichText::new(body).size(12.8).color(t::dim()));
+        ui.label(RichText::new(title).font(t::semibold(15.0)));
+        ui.add_space(t::SPACE_1);
+        ui.label(RichText::new(body).size(13.0).color(t::dim()));
     }
 
     fn error_block(&mut self, ui: &mut Ui, message: &str, which: Which) {
-        ui.add_space(20.0);
-        ui.label(RichText::new("Something went wrong").size(16.0).strong());
-        ui.add_space(4.0);
-        ui.label(RichText::new(message).size(12.5).color(t::dim()));
-        ui.add_space(10.0);
+        ui.add_space(40.0);
+        ui.label(RichText::new("Something went wrong").font(t::semibold(15.0)));
+        ui.add_space(t::SPACE_1);
+        ui.label(RichText::new(message).size(13.0).color(t::DANGER));
+        ui.add_space(t::SPACE_3);
         if t::quiet_button(ui, "Try again").clicked() {
             match which {
                 Which::Search => {
@@ -12976,25 +12789,23 @@ impl App {
         let Some((message, at)) = self.toast.clone() else {
             return;
         };
-        if at.elapsed() > Duration::from_secs(4) {
+        if at.elapsed().as_secs_f32() > TOAST_SECONDS {
             self.toast = None;
             return;
         }
+        let (shown, next) = toast_motion(at.elapsed().as_secs_f32(), t::PANEL_SECONDS * self.anim_scale());
         // Above the mini player, which shares the middle layers with windows.
         egui::Area::new(egui::Id::new("toast"))
             .order(egui::Order::Foreground)
-            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -110.0))
+            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -110.0 + 16.0 * (1.0 - shown)))
             .show(ctx, |ui| {
-                egui::Frame::NONE
-                    .fill(t::panel_3())
-                    .stroke(Stroke::new(1.0_f32, t::line()))
-                    .corner_radius(CornerRadius::same(t::RADIUS))
-                    .inner_margin(Margin::symmetric(18, 10))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(message).size(12.5));
-                    });
+                ui.set_opacity(shown);
+                t::float_frame(t::RADIUS_CARD).inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
+                    ui.label(RichText::new(message).font(t::medium(13.0)));
+                });
             });
-        ctx.request_repaint_after(Duration::from_millis(250));
+        // Every frame while it moves; asleep while it rests.
+        ctx.request_repaint_after(next);
     }
 }
 
@@ -13066,11 +12877,11 @@ impl App {
 
     fn account_card(&mut self, ui: &mut Ui) {
         let card = signin::account_card(self.account, cfg!(windows));
-        ui.label(RichText::new("Account").size(14.5).strong());
-        ui.label(RichText::new(card.mode).size(12.5).color(t::text()));
+        ui.label(RichText::new("Account").font(t::semibold(15.0)));
+        ui.label(RichText::new(card.mode).size(13.0).color(t::text()));
         ui.add_space(6.0);
         for line in &card.lines {
-            ui.label(RichText::new(*line).size(11.8).color(t::dim_2()));
+            ui.label(RichText::new(*line).size(12.0).color(t::dim_2()));
             ui.add_space(2.0);
         }
         if self.account == SessionState::SignedIn || self.account_import_last.is_some() {
@@ -13081,7 +12892,7 @@ impl App {
             };
             if let Some(status) = status {
                 ui.add_space(4.0);
-                ui.label(RichText::new(status).size(11.8).color(t::text()));
+                ui.label(RichText::new(status).size(12.0).color(t::text()));
             }
         }
         ui.add_space(8.0);
@@ -13108,7 +12919,7 @@ impl App {
                 Err(line) => (line, t::DANGER),
             };
             ui.add_space(6.0);
-            ui.label(RichText::new(line).size(11.5).color(color));
+            ui.label(RichText::new(line).size(12.0).color(color));
         }
         if open {
             match &self.session_folder {
@@ -13133,13 +12944,13 @@ impl App {
         let mut cancel = false;
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label(RichText::new("Sign in to YouTube").size(14.5).strong());
+                ui.label(RichText::new("Sign in to YouTube").font(t::semibold(15.0)));
                 let line = if finishing {
                     "Finishing sign-in…"
                 } else {
                     "RustTube reads the YouTube cookies from this view once you are signed in."
                 };
-                ui.label(RichText::new(line).size(11.8).color(t::dim_2()));
+                ui.label(RichText::new(line).size(12.0).color(t::dim_2()));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(20.0);
@@ -13398,7 +13209,7 @@ impl eframe::App for App {
         // Immersive mode owns the whole window: no inner margin, no page
         // background, just black so the video can go edge to edge.
         let frame = if immersive {
-            egui::Frame::NONE.fill(Color32::BLACK)
+            egui::Frame::NONE.fill(t::scrim(255))
         } else {
             egui::Frame::NONE.fill(t::bg()).inner_margin(Margin {
                 left: 24,
@@ -13513,6 +13324,14 @@ impl eframe::App for App {
         self.tick_note(ctx);
         self.suggestions_layer(ctx);
         self.toast_layer(ctx);
+        // Over everything else, so no layer drawn later covers it.
+        t::paint_focus_ring(ctx);
+        // Debug aid: RUSTTUBE_FRAME_LOG=1 prints every frame drawn and what
+        // asked for it, to check that a still page is not drawn again.
+        static FRAME_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *FRAME_LOG.get_or_init(|| std::env::var("RUSTTUBE_FRAME_LOG").is_ok_and(|value| value.trim() == "1")) {
+            eprintln!("[frame] {:.3} {:?}", ctx.input(|input| input.time), ctx.repaint_causes());
+        }
         self.drive_sign_in(ctx, window);
         if self.frames_drawn == 0 {
             // The launch import starts at the next frame.
@@ -13597,6 +13416,48 @@ fn travel_duration(base: f32, from: f32, to: f32) -> f32 {
     (base * (to - from).abs()).max(0.001)
 }
 
+/// Where a toast is, `elapsed` seconds after it was raised: how far it has
+/// arrived (0 to 1) and when to draw it next. It rises on the drawer curve
+/// over `travel` seconds, rests, and goes back down the way it came before
+/// `TOAST_SECONDS` are up; between the two it sleeps.
+fn toast_motion(elapsed: f32, travel: f32) -> (f32, Duration) {
+    let travel = travel.max(0.0);
+    let left = (TOAST_SECONDS - elapsed).max(0.0);
+    let arriving = travel > 0.0 && elapsed < travel;
+    let leaving = travel > 0.0 && left < travel;
+    let shown = if arriving {
+        t::ease_drawer(elapsed / travel)
+    } else if leaving {
+        t::ease_drawer(left / travel)
+    } else {
+        1.0
+    };
+    let next = if arriving || leaving {
+        Duration::from_millis(16)
+    } else {
+        // Wake when it starts to leave, or when it is gone.
+        Duration::from_secs_f32((left - travel).max(0.0).max(0.016))
+    };
+    (shown.clamp(0.0, 1.0), next)
+}
+
+/// How long a toast stays, arrival and leaving included.
+const TOAST_SECONDS: f32 = 4.0;
+
+/// Debug aid for captures, which cannot press Tab or click a field:
+/// `RUSTTUBE_FOCUS=search` keeps the search field focused and
+/// `settings-tab` the Interface tab of Settings, so the focus ring shows.
+/// Read once; only a launch that saves a frame honours it.
+fn focus_aid(name: &str) -> bool {
+    static AID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    AID.get_or_init(|| {
+        std::env::var_os("RUSTTUBE_SHOT")?;
+        std::env::var("RUSTTUBE_FOCUS").ok().map(|value| value.trim().to_string())
+    })
+    .as_deref()
+        == Some(name)
+}
+
 fn anim_preset(value: &str) -> &'static str {
     match value.trim() {
         "slow" => "slow",
@@ -13676,7 +13537,7 @@ fn top_bar_target(
 /// One comment: who wrote it, when, how many liked it, and what it says.
 fn comment_row(ui: &mut Ui, comment: &Comment) {
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(&comment.author).font(t::semibold(12.5)));
+        ui.label(RichText::new(&comment.author).font(t::semibold(13.0)));
         let mut meta = Vec::new();
         if !comment.published.is_empty() {
             meta.push(comment.published.clone());
@@ -13685,9 +13546,9 @@ fn comment_row(ui: &mut Ui, comment: &Comment) {
             let noun = if comment.likes == "1" { "like" } else { "likes" };
             meta.push(format!("{} {noun}", comment.likes));
         }
-        ui.label(RichText::new(meta.join(" · ")).size(11.5).color(t::dim_2()));
+        ui.label(RichText::new(meta.join(" · ")).size(12.0).color(t::dim_2()));
     });
-    ui.add(egui::Label::new(RichText::new(&comment.text).size(12.8)).wrap());
+    ui.add(egui::Label::new(RichText::new(&comment.text).size(13.0)).wrap());
     ui.add_space(4.0);
 }
 
@@ -13697,8 +13558,8 @@ fn comment_row(ui: &mut Ui, comment: &Comment) {
 fn comments_footer(ui: &mut Ui, list: &CommentList, loading: &str, more: &str) -> bool {
     if list.loading {
         ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(RichText::new(loading).size(11.5).color(t::dim_2()));
+            t::spinner(ui);
+            ui.label(RichText::new(loading).size(12.0).color(t::dim_2()));
         });
         return false;
     }
@@ -13770,6 +13631,8 @@ fn gated_button(ui: &mut Ui, label: &str, reason: Option<&str>) -> bool {
     }
 }
 
+/// The room the Save settings button needs at the end of the tab row.
+const SAVE_BUTTON_ROOM: f32 = 132.0;
 /// The widest the Settings column grows, so its lines stay readable.
 const SETTINGS_WIDTH: f32 = 820.0;
 /// The space between two cards of a Settings tab.
@@ -13778,7 +13641,7 @@ const SETTINGS_GAP: f32 = 12.0;
 /// A Settings card. Every card fills the column, so the cards of a tab share
 /// one width and their help lines wrap inside them.
 fn settings_card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    t::card_frame().show(ui, |ui| {
+    t::panel_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         add(ui);
     });
@@ -13788,7 +13651,7 @@ fn settings_card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 /// up to sit under a page heading. It is a button, so Tab reaches it and
 /// Enter or Space picks it, like the app's other chips.
 fn settings_tab_chip(ui: &mut Ui, selected: bool, label: &str) -> egui::Response {
-    t::chip(ui, selected, label, 13.0, 30.0)
+    t::chip(ui, selected, label, 13.0, t::CONTROL_HEIGHT)
 }
 
 /// The width from which the Notes page shows its list and the open note side
@@ -13797,9 +13660,6 @@ const NOTES_TWO_PANE_WIDTH: f32 = 860.0;
 /// The width from which a note can show its text and rendering side by side.
 const NOTE_SPLIT_MIN_WIDTH: f32 = 680.0;
 const NOTE_ROW_HEIGHT: f32 = 92.0;
-/// A rendered note's body text: a shade under the white of its headings and
-/// bold words, so those stand out.
-const NOTE_BODY_TEXT: Color32 = Color32::from_rgb(0xd0, 0xd5, 0xdc);
 const NOTE_HINT: &str = "Write in Markdown: # Heading, - list, - [ ] task, **bold**, [link](https://…), > quote, ``` code";
 
 /// Which face of a note the editor shows.
@@ -14079,7 +13939,7 @@ fn note_status(ui: &mut Ui, note: &NoteEditor) {
         NoteSave::Saved => ("Saved", t::dim_2()),
         NoteSave::Idle => return,
     };
-    ui.label(RichText::new(text).size(11.5).color(color));
+    ui.label(RichText::new(text).size(12.0).color(color));
 }
 
 /// The tag chips, each removed by a click, and a field that adds what is
@@ -14163,7 +14023,7 @@ fn note_preview(ui: &mut Ui, note: &mut NoteEditor) -> Option<String> {
     if note.body.trim().is_empty() {
         ui.label(
             RichText::new("Nothing written yet. Switch to Edit to start.")
-                .size(12.5)
+                .size(13.0)
                 .color(t::dim_2()),
         );
         return None;
@@ -14183,8 +14043,8 @@ fn show_markdown(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, text
         // and left links white. Here body text is a shade softer than strong
         // text and headings, and links take the link colour.
         visuals.override_text_color = None;
-        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, NOTE_BODY_TEXT);
-        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, t::prose());
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, t::text());
         // The code block's fill; on a panel the default is the panel itself.
         visuals.extreme_bg_color = t::bg();
         visuals.code_bg_color = t::panel_3();
@@ -14206,7 +14066,7 @@ fn show_markdown(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, text
         // them follow, or a link sits higher than its sentence.
         style.override_text_valign = Some(Align::Min);
         style.spacing.item_spacing.y = 7.0;
-        style.text_styles.insert(egui::TextStyle::Heading, t::bold(21.0));
+        style.text_styles.insert(egui::TextStyle::Heading, t::semibold(20.0));
         style.text_styles.insert(egui::TextStyle::Monospace, FontId::monospace(13.0));
         egui_commonmark::CommonMarkViewer::new().show(ui, cache, text);
     });
@@ -14225,26 +14085,17 @@ fn show_markdown(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, text
 
 /// A tag on a note being edited: a pill a click removes.
 fn tag_chip(ui: &mut Ui, tag: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(
-            RichText::new(format!("{tag}  ×")).font(t::medium(11.5)).color(t::text()),
-        )
-        .fill(t::panel_3())
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(11))
-        .min_size(Vec2::new(0.0, 24.0)),
-    )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    t::chip(ui, true, &format!("{tag}  ×"), 12.0, 24.0)
 }
 
 /// A tag shown on a row of the Notes page: read only.
 fn tag_label(ui: &mut Ui, tag: &str) {
     egui::Frame::NONE
-        .fill(Color32::from_white_alpha(10))
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(Margin::symmetric(7, 1))
+        .fill(t::tint(t::TINT_HOVER))
+        .corner_radius(CornerRadius::same(t::RADIUS_SMALL))
+        .inner_margin(Margin::symmetric(6, 1))
         .show(ui, |ui| {
-            ui.add(egui::Label::new(RichText::new(tag).size(10.8).color(t::dim())).selectable(false));
+            ui.add(egui::Label::new(RichText::new(tag).size(11.0).color(t::dim())).selectable(false));
         });
 }
 
@@ -14253,13 +14104,13 @@ fn tag_label(ui: &mut Ui, tag: &str) {
 fn moment_rows(ui: &mut Ui, moments: &[db::VideoNote]) -> (Option<f64>, Option<String>) {
     let mut seek = None;
     let mut delete = None;
-    ui.label(RichText::new("Moments").font(t::semibold(13.5)));
+    ui.label(RichText::new("Moments").font(t::semibold(14.0)));
     ui.add_space(4.0);
     let right = ui.max_rect().right();
     for moment in moments {
         ui.horizontal_top(|ui| {
             let time = RichText::new(t::format_clock(moment.seconds))
-                .font(t::semibold(12.5))
+                .font(t::semibold(13.0))
                 .color(ui.visuals().hyperlink_color);
             if ui.link(time).on_hover_text("Play from here").clicked() {
                 seek = Some(moment.seconds);
@@ -14269,11 +14120,16 @@ fn moment_rows(ui: &mut Ui, moments: &[db::VideoNote]) -> (Option<f64>, Option<S
             let top = ui.cursor().top();
             ui.allocate_ui_with_layout(Vec2::new(room, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_max_width(room);
-                ui.add(egui::Label::new(RichText::new(&moment.note).size(12.5)).wrap());
+                ui.add(egui::Label::new(RichText::new(&moment.note).size(13.0)).wrap());
             });
             let cross = Rect::from_min_size(egui::pos2(right - 22.0, top - 4.0), Vec2::new(22.0, 18.0));
-            let button = egui::Button::new(RichText::new("×").size(14.0).color(t::dim_2())).frame(false);
-            if ui.put(cross, button).on_hover_text("Delete this note").clicked() {
+            let response = ui
+                .interact(cross, ui.id().with(("moment-delete", &moment.id)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            t::paint_chrome_button(ui, cross, &response, true, |painter, rect, color| {
+                painter.text(rect.center(), Align2::CENTER_CENTER, "×", t::regular(14.0), color);
+            });
+            if response.on_hover_text("Delete this note").clicked() {
                 delete = Some(moment.id.clone());
             }
         });
@@ -14350,16 +14206,6 @@ fn filter_picker(rows: &[PickerRow], filter: &str) -> Vec<usize> {
         .collect()
 }
 
-/// Tick boxes and text fields rest in a card's own colour, so on a card they
-/// vanish. Inside one they take the line colour and fields the darker panel,
-/// as on the Settings page.
-fn card_field_visuals(ui: &mut Ui) {
-    let visuals = ui.visuals_mut();
-    visuals.widgets.inactive.bg_fill = t::line();
-    visuals.widgets.inactive.weak_bg_fill = t::line();
-    visuals.extreme_bg_color = t::panel();
-}
-
 /// A one-line field for a tab name. Returns whether Enter confirmed it and
 /// whether Escape left it.
 fn tab_name_input(ui: &mut Ui, field: &mut TabNameField, hint: &str, width: f32) -> (bool, bool) {
@@ -14411,7 +14257,8 @@ fn start_podcast_tab(value: &str) -> Option<PodcastTab> {
 
 /// The page `RUSTTUBE_START` names: `channel:<id>`, `channel-podcasts:<id>`
 /// (the channel's Podcasts tab), `playlist:<id>`,
-/// `podcast:<id>`, `video:<id>`, `settings:<tab>`, `feed:<tab name or place>`,
+/// `podcast:<id>`, `local-playlist:<id>`, `video:<id>`, `settings:<tab>`,
+/// `feed:<tab name or place>`,
 /// `feed-edit`, `podcasts[:<tab>]`, or one of the pages that need no id.
 /// Anything else is ignored.
 fn start_route(value: &str) -> Option<Route> {
@@ -14427,6 +14274,8 @@ fn start_route(value: &str) -> Option<Route> {
             Some(Route::RemotePlaylist(id.to_string()))
         }
         Some(("podcast", id)) if rusttube_youtube::is_playlist_id(id) => Some(Route::Podcast(id.to_string())),
+        // One of the user's own playlists, by its local id.
+        Some(("local-playlist", id)) if !id.trim().is_empty() => Some(Route::Playlist(id.trim().to_string())),
         Some(("video", id)) if rusttube_youtube::is_video_id(id) => Some(Route::Watch(id.to_string())),
         Some(("settings", tab)) if SettingsTab::from_id(tab).is_some() => Some(Route::Settings),
         Some(("notes", id)) if rusttube_youtube::is_video_id(id) => Some(Route::Notes),
@@ -14593,13 +14442,6 @@ fn short_description(text: &str) -> String {
     let cut: String = text.chars().take(LIMIT).collect();
     let end = cut.rfind(char::is_whitespace).unwrap_or(cut.len());
     format!("{}…", cut[..end].trim_end())
-}
-
-/// A button at `rect` that leaves the layout as it was. `Ui::put` moves the
-/// cursor to just after the widget, which in a hand-placed row or tile puts
-/// the next row on top of this one.
-fn put_button(ui: &mut Ui, rect: Rect, button: egui::Button) -> egui::Response {
-    ui.new_child(egui::UiBuilder::new().max_rect(rect)).put(rect, button)
 }
 
 /// A text laid out to `width`, at most `rows` lines, ending in "…" when it
@@ -14940,6 +14782,25 @@ mod tests {
         assert!(anim_scale("fast") < 1.0);
         assert_eq!(anim_preset("fast"), "fast");
         assert_eq!(anim_preset(" slow "), "slow");
+    }
+
+    #[test]
+    fn a_toast_rises_rests_and_leaves_the_way_it_came() {
+        let travel = 0.24;
+        let (start, next) = toast_motion(0.0, travel);
+        assert_eq!(start, 0.0);
+        assert_eq!(next, Duration::from_millis(16));
+        let (arriving, _) = toast_motion(0.06, travel);
+        assert!(arriving > 0.3 && arriving < 1.0);
+        // Resting, it sleeps until it has to leave.
+        let (resting, next) = toast_motion(1.0, travel);
+        assert_eq!(resting, 1.0);
+        assert!(next > Duration::from_secs(2));
+        let (leaving, next) = toast_motion(TOAST_SECONDS - 0.06, travel);
+        assert!((leaving - arriving).abs() < 1e-4, "it leaves along the path it came by");
+        assert_eq!(next, Duration::from_millis(16));
+        // With the motion off it simply appears and goes.
+        assert_eq!(toast_motion(0.0, 0.0).0, 1.0);
     }
 
     #[test]
