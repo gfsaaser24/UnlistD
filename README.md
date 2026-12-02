@@ -18,10 +18,19 @@ them (the caption text, title and channel to the endpoint you configure).
 
 ## Interface
 
-Red-on-black, native widgets, drawn by egui itself — no HTML, no CSS, no icon
-font. Player glyphs use bundled [Lucide 0.468.0](https://github.com/lucide-icons/lucide/tree/f12b0de177fbc2a6795e99be065887e72b237123) icons ([license](assets/lucide/LICENSE)). Layout follows the same shape as Spotifast: a sidebar with navigation and
-your subscriptions, a top bar with search and sync state, a scrolling content
-area, and a player bar pinned to the bottom once something is playing.
+Drawn by egui itself: no HTML, no CSS, no icon font. The default look is a
+quiet black workspace: the canvas and the sidebar are black, one raised plane
+holds cards, fields and menus, hairlines separate them, and a single blue marks
+the primary action, keyboard focus, links and the progress of what is playing.
+A chosen tab or chip is a neutral fill, so the blue always means "this is the
+action". Buttons change under the pointer and while held, and a control with
+keyboard focus shows a ring. Settings > Interface > Appearance also has
+**Classic** (the earlier blue-grey and red), **OLED black** and **YouTube
+dark**. Every colour, radius, type size and button lives in `src/theme.rs`.
+
+Icons are bundled [Lucide 0.468.0](https://github.com/lucide-icons/lucide/tree/f12b0de177fbc2a6795e99be065887e72b237123) glyphs ([license](assets/lucide/LICENSE)), and the type is Inter. The layout is a sidebar
+with navigation, your subscriptions and what is playing now; a top bar with
+search and sync state; and a scrolling content area.
 
 ### Icon skins
 
@@ -46,10 +55,12 @@ does not license the symbols; use Reel there.
 | Area | What it does |
 | --- | --- |
 | Search | Channels and videos, live suggestions as you type, and recommended searches from the channels you watch most |
-| Subscriptions | Latest uploads plus a Continue watching shelf with resume points |
-| Channel | Banner, avatar, subscriber count, subscribe toggle, full upload list |
+| Subscriptions | Latest uploads plus a Continue watching shelf with resume points; your own tabs of chosen channels; channels can be hidden from the main feed without unsubscribing |
+| Podcasts | A search that finds only podcasts, the podcasts you follow (apart from subscriptions), and their newest episodes |
+| Channel | Banner, avatar, subscriber count, subscribe toggle, full upload list, and a Podcasts tab when the channel has podcasts |
 | Watch | Player overlay, chapters, next-part button, notes, AI summary, and Up next |
-| Playlists | Local playlists with watched progress, YouTube playlist search, and a queue that survives restarts |
+| Saved and Playlists | A save button on every video; local playlists with watched progress, YouTube playlist search, and a queue that survives restarts |
+| Notes | A Markdown note and tags for any video, gathered on one page |
 | History | Resume points, per-item progress, remove and clear |
 | Statistics | Total/weekly watch time, videos opened, streak, 30-day chart, top channels |
 | Settings | Playback defaults, interface and gamepad, history, SponsorBlock, AI, cloud sync, local data |
@@ -63,6 +74,56 @@ Reset returns to it. The top bar and the window buttons hide until the pointer
 touches the top edge of the window; "Keep the top bar and window buttons pinned"
 in the same card keeps them shown. Channel pages load their next page as you approach the end
 of the grid, so there is no button to press.
+
+### Subscriptions tabs and hidden channels
+
+The Subscriptions page has a tab row: **All**, then tabs you make with **+**.
+A tab holds the channels you pick for it and shows only their newest videos;
+**Edit tab** renames it, moves it, deletes it and picks its channels. A channel
+does not have to be a subscription to be in a tab: **Add to tab** on any
+channel's page puts it in one, and such a channel stays out of **All**.
+
+A subscription can be left out of **All** without unsubscribing: untick it
+under **Edit feed**, or press **Hide from feed** on its page. It stays in the
+sidebar and in its tabs, and ticking it or **Show in feed** brings it back.
+Tabs and hidden channels are part of sync and of the library file.
+
+### Podcasts
+
+A podcast on YouTube is a playlist its owner marked as one. The Podcasts page
+has its own search, which lists podcasts only; **Follow** keeps one in
+**Following**, apart from your channel subscriptions, and **New episodes** shows
+the newest episodes of everything followed. Opening a podcast shows its cover,
+description and episodes, and its channel's name leads to the channel's
+Podcasts tab. Nothing is written to YouTube, and it works without signing in.
+
+### Keep playing while you browse
+
+A playing video keeps playing when you open another page. Settings > Playback >
+"When you browse away from a playing video" chooses where its picture goes:
+
+- **Mini player** (the default): a small picture in the corner of the window
+  that can be dragged, with play/pause, back to the video, pop out and close.
+- **Sound only**: no picture; the video is heard.
+- **Pop-out window**: the picture moves to its own window.
+
+The **Pop out** button of the player puts the picture in its own window at any
+time. That window shows its controls under the pointer, among them a pin that
+keeps it above every other window; Settings has switches for "on top" and for a
+window without a border, which is then moved by dragging the picture.
+
+**Now playing** sits at the bottom of the sidebar while something plays: the
+title and the channel, play/pause and stop under the pointer, and a click
+returns to the video.
+
+### AI summaries
+
+Off until you turn them on in Settings > AI summaries. **Summarize** on a video
+sends its caption text, title and channel name to the provider you chose:
+**OpenAI**, **OpenRouter**, **Groq**, or **Custom** for any other
+OpenAI-compatible endpoint, a local server included. Each provider keeps its
+own key and model, so choosing another provider never sends it a key that is
+not its own. Keys stay in the local database and are never synced.
 
 ## Playback
 
@@ -473,15 +534,17 @@ the library export carry it like everything else.
 
 ```
 src/main.rs    window bootstrap
-src/app.rs     the whole egui interface: routing, views, async message pump
-src/theme.rs   palette, painted icons, cards, progress bar, formatters
+src/app.rs     the egui interface: routing, views, async message pump
+src/app/away.rs the mini player, the pop-out window and Now playing
+src/pip.rs     where a playing video's picture goes away from its page
+src/theme.rs   palette and appearances, type, buttons, painted icons, formatters
 src/embed.rs   libmpv instance, OpenGL FBO renderer, egui paint callback
 src/player.rs  separate mpv process, IPC commands and playback snapshots
 src/stream.rs  InnerTube/yt-dlp stream resolution, memory cache, deduplicated prefetch
 crates/youtube direct YouTube client: search, watch pages, channels, playlists,
-               captions, chapters and next-part matching
+               podcasts, captions, chapters and next-part matching
 src/db.rs      SQLite schema, watch writes, continue-watching, merge logic
-src/summary.rs AI summaries through an OpenAI-compatible endpoint
+src/summary.rs AI summaries: OpenAI, OpenRouter, Groq or a custom endpoint
 src/sponsor.rs SponsorBlock segment lookup by hash prefix, and skipping
 src/sync.rs    folder + WebDAV backends, sync orchestration
 src/downloads.rs yt-dlp download arguments, progress parsing, queue order, workers
@@ -502,13 +565,15 @@ cookies. No other server sits in between.
 - No Google account features (likes, comments, subscribing on YouTube). Local
   playlists and the saved queue cover watching order; YouTube playlists can be
   searched and played but not edited.
-- SponsorBlock only works when the community has segments for that video. AI summaries need your own OpenAI-compatible endpoint and key.
+- SponsorBlock only works when the community has segments for that video. AI summaries need your own key for OpenAI, OpenRouter, Groq or another OpenAI-compatible endpoint.
 - Quality is capped at 1080p by default (`DEFAULT_MAX_HEIGHT` in
   `src/stream.rs`). 1440p and 2160p are available when selected explicitly.
 - Sync is a single snapshot file. Two devices writing at the same instant can
   lose the loser's newest record until the next sync; per-record merges make
   that window small and non-destructive.
 - Tombstones are kept forever; they are tiny.
+- Titles in Korean, Chinese or Japanese show as boxes: the bundled Inter font
+  has no glyphs for them, and no CJK font is embedded.
 - Pinned to egui/eframe 0.32 because eframe 0.36 changed the `App` trait to
   `ui(&mut Ui)`; upgrading is a mechanical port of `update` → `ui`.
 
