@@ -372,13 +372,17 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_path_with_nothing_linked_is_written_back_the_same() {
-        let path = std::ffi::OsString::from(r#"C:\Tools\;"C:\Odd;Name\bin";;C:\Wérkzeug\bin;relative"#);
+        let entries: Vec<PathBuf> = ["C:\\Tools\\", "C:\\Odd;Name\\bin", "", "C:\\W\u{e9}rkzeug\\bin", "relative"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        // The entry with a `;` in it is written in quotes.
+        let path = std::env::join_paths(&entries).expect("a PATH");
+        assert!(path.to_string_lossy().contains("\"C:\\Odd;Name\\bin\""));
         let mended = mended_path(std::env::split_paths(&path), |_| false, |_| None);
-        let joined = std::env::join_paths(mended).unwrap();
-        let again: Vec<PathBuf> = std::env::split_paths(&joined).collect();
-        let first: Vec<PathBuf> = std::env::split_paths(&path).collect();
-        assert_eq!(again, first);
-        assert_eq!(first[1], PathBuf::from(r"C:\Odd;Name\bin"));
+        assert_eq!(mended, entries);
+        let again = std::env::join_paths(&mended).expect("a PATH");
+        assert_eq!(again, path);
     }
 
     #[test]
