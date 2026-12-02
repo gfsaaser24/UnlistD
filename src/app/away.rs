@@ -11,9 +11,12 @@ fn popout_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("rusttube-popout")
 }
 
-/// The pop-out window's size the first time it opens.
 /// How far below its place the mini player starts as it arrives, in points.
 const MINI_RISE: f32 = 12.0;
+/// How long the mini player takes to leave at Normal speed: a touch quicker
+/// than its arrival, as a release is.
+const MINI_LEAVE_SECONDS: f32 = 0.2;
+/// The pop-out window's size the first time it opens.
 const POPOUT_SIZE: Vec2 = Vec2::new(480.0, 270.0);
 /// How long the controls stay up after the pointer last moved.
 const CONTROLS_LINGER: Duration = Duration::from_millis(2200);
@@ -32,9 +35,22 @@ pub(super) struct AwayState {
     /// Where the mini player sits, from the window's bottom-right corner.
     mini_offset: Vec2,
     /// The mini player's rect this frame, so cards under it start no preview.
+    /// None while it leaves: it no longer stands in the way.
     mini_rect: Option<Rect>,
+    /// How far the mini player is in its place: 0 gone, 1 in place. One
+    /// value both ways, so leaving retraces the arrival and either can turn
+    /// back from wherever it is.
+    mini_travel: f32,
+    /// Where the mini player last stood and what it showed, so it can leave
+    /// after the video has stopped or gone to another surface.
+    mini_last: Option<MiniLast>,
     popout: PopOutWindow,
     pub(super) aids: AwayAids,
+}
+
+struct MiniLast {
+    rect: Rect,
+    video_id: String,
 }
 
 #[derive(Default)]
@@ -86,6 +102,9 @@ pub(super) struct AwayAids {
     /// and every stream load, for a timed run.
     pub(super) log: bool,
     logged: Option<Instant>,
+    /// RUSTTUBE_MINI_HOLD=<0 to 1>: a leaving mini player stops that far in
+    /// its place, so a capture can show it on its way out.
+    mini_hold: Option<f32>,
 }
 
 impl AwayAids {
@@ -104,6 +123,10 @@ impl AwayAids {
             shot_popout: std::env::var("RUSTTUBE_SHOT_WINDOW").is_ok_and(|value| value.trim() == "popout"),
             log: flag("RUSTTUBE_AWAY_LOG"),
             logged: None,
+            mini_hold: std::env::var("RUSTTUBE_MINI_HOLD")
+                .ok()
+                .and_then(|value| value.trim().parse::<f32>().ok())
+                .map(|value| value.clamp(0.0, 1.0)),
         }
     }
 }
@@ -128,6 +151,8 @@ impl AwayState {
             detached: Detached::Follow,
             mini_offset: Vec2::splat(pip::MINI_MARGIN),
             mini_rect: None,
+            mini_travel: 0.0,
+            mini_last: None,
             popout: PopOutWindow::default(),
             aids: AwayAids::from_env(),
         }
@@ -248,11 +273,26 @@ impl App {
         self.run_away_aids();
         self.away.mini_rect = None;
         let picture = self.picture();
+        let wanted = picture == Picture::MiniPlayer;
+        let dt = ctx.input(|input| input.stable_dt).min(MAX_MINI_STEP);
+        let travel = mini_step(self.away.mini_travel, wanted, dt, self.anim_scale());
+        self.away.mini_travel = match self.away.aids.mini_hold {
+            Some(hold) if !wanted => travel.max(hold.min(self.away.mini_travel)),
+            _ => travel,
+        };
+        if self.away.mini_travel > 0.0 && self.away.mini_travel < 1.0 {
+            ctx.request_repaint();
+        }
         match picture {
             Picture::MiniPlayer => self.mini_player(ctx),
             Picture::PopOut => self.pop_out_window(ctx),
-            Picture::Nowhere | Picture::WatchPage | Picture::SoundOnly => {
-                self.mini_arrival(ctx, false);
+            Picture::Nowhere | Picture::WatchPage | Picture::SoundOnly => {}
+        }
+        if !wanted {
+            if self.away.mini_travel > 0.0 {
+                self.mini_leaving(ctx, picture);
+            } else {
+                self.away.mini_last = None;
             }
         }
         if picture != Picture::PopOut && self.away.popout.shown {
@@ -318,34 +358,73 @@ impl App {
 
     // ------------------------------------------------------------ mini player
 
-    /// How far the mini player has arrived, 0 to 1. It rises into place on
-    /// the drawer curve; while it is not shown the value drops at once, so
-    /// the next time it appears it arrives again instead of popping in.
-    /// The app's animation speed sets the pace.
-    fn mini_arrival(&self, ctx: &egui::Context, shown: bool) -> f32 {
-        let seconds = if shown { t::PANEL_SECONDS * self.anim_scale() } else { 0.0 };
-        ctx.animate_bool_with_time_and_easing(egui::Id::new("mini-player-arrival"), shown, seconds, t::ease_drawer)
-    }
-
     fn mini_player(&mut self, ctx: &egui::Context) {
         let screen = ctx.screen_rect();
         let rect = pip::mini_rect(screen, t::TOP_BAR_HEIGHT, self.away.mini_offset);
         self.away.mini_rect = Some(rect);
+        if let Some(now) = self.player.now() {
+            // The id is copied only when another video comes to the mini
+            // player, not on every frame.
+            match &mut self.away.mini_last {
+                Some(last) if last.video_id == now.video_id => last.rect = rect,
+                slot => *slot = Some(MiniLast { rect, video_id: now.video_id.clone() }),
+            }
+        }
         let snapshot = self.player.snapshot();
         let forced = self.away.aids.hover == Some(HoverAid::Mini);
-        let arrived = self.mini_arrival(ctx, true);
+        let shown = t::ease_drawer(self.away.mini_travel);
         let mut action = None;
         egui::Area::new(egui::Id::new("mini-player"))
             .order(egui::Order::Middle)
-            .fixed_pos(rect.min + Vec2::new(0.0, MINI_RISE * (1.0 - arrived)))
+            .fixed_pos(rect.min + Vec2::new(0.0, MINI_RISE * (1.0 - shown)))
             .constrain(false)
             .show(ctx, |ui| {
-                ui.set_opacity(arrived);
+                ui.set_opacity(shown);
                 action = self.mini_player_ui(ui, rect, screen, snapshot, forced);
             });
         if let Some(action) = action {
             self.act(action);
         }
+    }
+
+    /// The mini player on its way out, back down the path it came up and
+    /// drawn as it arrived, without its controls. It takes no clicks and
+    /// does not keep the cards under it from starting a preview, since it is
+    /// going. Whatever sent it away has already happened: a Close has
+    /// stopped playback, a pop-out shows the picture in its window.
+    fn mini_leaving(&self, ctx: &egui::Context, picture: Picture) {
+        let Some(last) = self.away.mini_last.as_ref() else {
+            return;
+        };
+        let shown = t::ease_drawer(self.away.mini_travel);
+        // The live picture while the same video still plays in this window,
+        // as on its way in; once it has stopped, or moved to the pop-out
+        // window and its own drawing, the poster stands in for it.
+        let live = picture != Picture::PopOut
+            && self.player.snapshot().started
+            && self.player.now().is_some_and(|now| now.video_id == last.video_id);
+        egui::Area::new(egui::Id::new("mini-player-leaving"))
+            .order(egui::Order::Middle)
+            .interactable(false)
+            .fixed_pos(last.rect.min + Vec2::new(0.0, MINI_RISE * (1.0 - shown)))
+            .constrain(false)
+            .show(ctx, |ui| {
+                ui.set_opacity(shown);
+                let (rect, _) = ui.allocate_exact_size(last.rect.size(), Sense::hover());
+                let radius = CornerRadius::same(t::RADIUS_FLOAT);
+                ui.painter().add(t::float_shadow().as_shape(rect, radius));
+                ui.painter().rect_filled(rect, radius, t::scrim(255));
+                self.paint_poster(ui, rect, &last.video_id);
+                if live {
+                    self.player.paint_with_radius(ui, rect, f32::from(t::RADIUS_FLOAT));
+                }
+                ui.painter().rect_stroke(
+                    rect,
+                    radius,
+                    Stroke::new(1.0_f32, t::media_line()),
+                    egui::StrokeKind::Outside,
+                );
+            });
     }
 
     fn mini_player_ui(
@@ -949,6 +1028,31 @@ pub(super) fn next_opens_its_page(route: &Route, ended: Option<&str>) -> bool {
     ended.is_some_and(|id| matches!(route, Route::Watch(shown) if shown == id))
 }
 
+/// The longest frame the mini player's motion counts, in seconds: after an
+/// idle stretch the first frame would otherwise carry the whole pause and
+/// jump to the end.
+const MAX_MINI_STEP: f32 = 0.05;
+
+/// The mini player's travel after a frame of `dt` seconds: toward 1 while it
+/// is `wanted`, toward 0 while it is not, at the pace of its arrival or its
+/// leaving times the app's animation speed `scale`. Where it is drawn is a
+/// function of this value alone, so leaving retraces the arrival and a turn
+/// mid-way continues from where it is. With the speed Off it is in place or
+/// gone at once.
+fn mini_step(travel: f32, wanted: bool, dt: f32, scale: f32) -> f32 {
+    let target = if wanted { 1.0 } else { 0.0 };
+    let seconds = if wanted { t::PANEL_SECONDS } else { MINI_LEAVE_SECONDS } * scale;
+    if seconds <= 0.0 {
+        return target;
+    }
+    let step = dt.max(0.0) / seconds;
+    if wanted {
+        (travel + step).min(target)
+    } else {
+        (travel - step).max(target)
+    }
+}
+
 /// The play or pause glyph for a state, with its hint.
 fn transport_icon(paused: bool) -> (t::Icon, &'static str) {
     if paused {
@@ -1033,6 +1137,50 @@ mod tests {
         assert!(!next_opens_its_page(&Route::Subscriptions, Some("jNQXAC9IVRw")));
         assert!(!next_opens_its_page(&Route::Watch("dQw4w9WgXcQ".to_string()), Some("jNQXAC9IVRw")));
         assert!(!next_opens_its_page(&watching, None));
+    }
+
+    /// Runs the mini player's motion for `seconds` in 60 Hz frames.
+    fn run_mini(mut travel: f32, wanted: bool, seconds: f32, scale: f32) -> f32 {
+        let frames = (seconds * 60.0).round() as usize;
+        for _ in 0..frames {
+            travel = mini_step(travel, wanted, 1.0 / 60.0, scale);
+        }
+        travel
+    }
+
+    #[test]
+    fn the_mini_player_leaves_within_a_fifth_of_a_second() {
+        assert_eq!(run_mini(0.0, true, t::PANEL_SECONDS + 0.02, 1.0), 1.0);
+        assert!(run_mini(1.0, false, 0.1, 1.0) > 0.0, "it is still on its way at 0.1 s");
+        assert_eq!(run_mini(1.0, false, MINI_LEAVE_SECONDS + 0.02, 1.0), 0.0);
+        // Slow speed stretches the leaving, as it does the arrival.
+        assert!(run_mini(1.0, false, MINI_LEAVE_SECONDS + 0.02, 1.65) > 0.0);
+    }
+
+    #[test]
+    fn a_leaving_mini_player_needed_again_turns_back_from_where_it_is() {
+        let half_out = run_mini(1.0, false, 0.1, 1.0);
+        assert!(half_out > 0.3 && half_out < 0.7, "{half_out}");
+        // One frame later it is a frame's step further in, not back at the
+        // start of an arrival or at its end.
+        let turned = mini_step(half_out, true, 1.0 / 60.0, 1.0);
+        assert!(turned > half_out && turned - half_out < 0.1, "{half_out} -> {turned}");
+        // Its place is a function of the travel alone, so the turn is
+        // continuous on screen too.
+        assert!((t::ease_drawer(turned) - t::ease_drawer(half_out)).abs() < 0.1);
+    }
+
+    #[test]
+    fn with_the_speed_off_the_mini_player_comes_and_goes_at_once() {
+        assert_eq!(mini_step(0.0, true, 1.0 / 60.0, 0.0), 1.0);
+        assert_eq!(mini_step(1.0, false, 1.0 / 60.0, 0.0), 0.0);
+        assert_eq!(mini_step(0.4, false, 0.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn the_mini_player_stays_where_it_is_once_there() {
+        assert_eq!(mini_step(1.0, true, 1.0 / 60.0, 1.0), 1.0);
+        assert_eq!(mini_step(0.0, false, 1.0 / 60.0, 1.0), 0.0);
     }
 
     #[test]

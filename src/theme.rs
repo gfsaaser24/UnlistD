@@ -168,6 +168,26 @@ pub fn tint(alpha: u8) -> Color32 {
     Color32::from_white_alpha(alpha)
 }
 
+/// How much of the accent selected text is laid on: 40 percent over the
+/// canvas or the raised plane. In every appearance white text keeps at
+/// least 9 to 1 on it, running text 6.7 to 1 and dim text 4.5 to 1, and the
+/// band stands out from the surface at about 1.5 to 1. More would take dim
+/// text under 4.5 to 1.
+const TEXT_SELECTION_ALPHA: f32 = 0.4;
+
+/// The highlight behind selected text: a tint of the accent, under text
+/// that keeps its own colour.
+pub fn text_selection() -> Color32 {
+    accent().gamma_multiply(TEXT_SELECTION_ALPHA)
+}
+
+/// Inside a combo box's list: its chosen entry gets the neutral fill of a
+/// chosen item, not the accent tint egui would take from the selection
+/// colour, which is kept for selected text.
+pub fn neutral_choices(ui: &mut Ui) {
+    ui.visuals_mut().selection.bg_fill = tint(TINT_HELD);
+}
+
 /// Fills of quiet rows and controls: under the pointer, a chosen one, held.
 pub const TINT_HOVER: u8 = 14;
 pub const TINT_SELECTED: u8 = 22;
@@ -365,11 +385,14 @@ fn visuals() -> egui::Visuals {
     v.faint_bg_color = panel_2();
     v.override_text_color = Some(text());
     v.hyperlink_color = accent_soft();
-    // A chosen item is a quiet white fill with full-strength text: the
-    // accent is kept for the action and for the focus. egui draws the text
-    // of a chosen item, and the ring of a focused field, in this stroke;
-    // the accent ring of a field comes from `paint_focus_ring`.
-    v.selection.bg_fill = tint(TINT_HELD);
+    // egui has one selection colour for selected text and for a chosen item
+    // it draws. Here it is the accent tint of selected text, in fields,
+    // notes and descriptions; the one kind of chosen item egui draws in
+    // this app, a combo box's entry, takes the neutral fill back where its
+    // list is drawn (`neutral_choices`). egui draws the text of a chosen
+    // item, and the ring of a focused field, in the stroke; the accent ring
+    // of a field comes from `paint_focus_ring`.
+    v.selection.bg_fill = text_selection();
     v.selection.stroke = Stroke::new(1.0_f32, text());
     v.text_cursor.stroke = Stroke::new(2.0_f32, text());
 
@@ -670,6 +693,49 @@ pub fn chip(ui: &mut Ui, selected: bool, label: &str, size: f32, height: f32) ->
     };
     let button = egui::Button::new(text).min_size(Vec2::new(0.0, height)).wrap_mode(egui::TextWrapMode::Extend);
     tinted_button(ui, button, fills, Stroke::NONE, RADIUS)
+}
+
+/// The choice chips `labels` set out across the width there is, in as many
+/// rows as they need, a whole chip at a time, every row one small gap below
+/// the last. `chip` draws the one at an index, with `choice_chip`.
+///
+/// The rows are broken here rather than by egui's wrapping layout: egui
+/// wraps a widget it lays out itself, but a chip is drawn in a scope of its
+/// own (so it can shrink while held), which goes wherever the cursor is, so
+/// a row of chips whose labels never wrap would run on past the edge.
+pub fn choice_chip_rows(ui: &mut Ui, labels: &[&str], mut chip: impl FnMut(&mut Ui, usize, &str)) {
+    let width = ui.available_width();
+    let padding = 2.0 * ui.spacing().button_padding.x;
+    let font = medium(CHOICE_CHIP_SIZE);
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(SPACE_1);
+        let mut start = 0;
+        while start < labels.len() {
+            let mut end = start;
+            let mut used = 0.0;
+            while let Some(label) = labels.get(end) {
+                let gap = if end > start { SPACE_1 } else { 0.0 };
+                let next = gap + label_width(ui, label, &font) + padding;
+                if end > start && used + next > width {
+                    break;
+                }
+                used += next;
+                end += 1;
+            }
+            ui.horizontal(|ui| {
+                for (index, label) in labels.iter().enumerate().take(end).skip(start) {
+                    chip(ui, index, label);
+                }
+            });
+            start = end;
+        }
+    });
+}
+
+/// How wide `label` is set in `font`, on one line, measured glyph by glyph
+/// so that nothing is laid out or allocated for it.
+fn label_width(ui: &Ui, label: &str, font: &FontId) -> f32 {
+    ui.fonts(|fonts| label.chars().map(|c| fonts.glyph_width(font, c)).sum())
 }
 
 /// A tick box that shows on the raised plane and on the canvas: its edge
@@ -1162,8 +1228,11 @@ pub fn player_icon_button(ui: &mut Ui, icon: Icon, size: f32) -> Response {
 
 /// Small chip used for the quality and speed choices in the playback menu.
 pub fn choice_chip(ui: &mut Ui, selected: bool, label: &str) -> Response {
-    chip(ui, selected, label, 12.0, 26.0)
+    chip(ui, selected, label, CHOICE_CHIP_SIZE, 26.0)
 }
+
+/// The type size of a choice chip's label.
+const CHOICE_CHIP_SIZE: f32 = 12.0;
 
 pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: &Icon, color: Color32) {
     let c = rect.center();
@@ -1576,6 +1645,99 @@ pub fn initials(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The WCAG contrast of two opaque colours.
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let luminance = |c: Color32| {
+            let channel = |v: u8| {
+                let v = f32::from(v) / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+        };
+        let (x, y) = (luminance(a), luminance(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    /// A premultiplied colour laid over an opaque one, as the painter blends.
+    fn over(top: Color32, under: Color32) -> Color32 {
+        let keep = 1.0 - f32::from(top.a()) / 255.0;
+        let mix = |t: u8, u: u8| (f32::from(t) + f32::from(u) * keep).round() as u8;
+        Color32::from_rgb(mix(top.r(), under.r()), mix(top.g(), under.g()), mix(top.b(), under.b()))
+    }
+
+    #[test]
+    fn selected_text_is_on_an_accent_tint_it_stays_readable_on() {
+        let before = APPEARANCE.get();
+        for appearance in Appearance::ALL {
+            APPEARANCE.set(appearance);
+            assert_eq!(visuals().selection.bg_fill, text_selection());
+            for surface in [bg(), panel_2()] {
+                let band = over(text_selection(), surface);
+                assert!(contrast(text(), band) >= 9.0, "text on the band");
+                assert!(contrast(prose(), band) >= 6.7, "running text on the band");
+                assert!(contrast(dim(), band) >= 4.5, "dim text on the band");
+                assert!(contrast(band, surface) >= 1.4, "the band shows on its surface");
+                // It is the accent's hue, not a grey.
+                assert!(band != over(tint(TINT_HELD), surface));
+            }
+        }
+        APPEARANCE.set(before);
+    }
+
+    #[test]
+    fn a_combo_boxs_chosen_entry_keeps_the_neutral_fill() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let mut fill = Color32::TRANSPARENT;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                neutral_choices(ui);
+                fill = ui.visuals().selection.bg_fill;
+            });
+        });
+        assert_eq!(fill, tint(TINT_HELD));
+    }
+
+    #[test]
+    fn a_row_of_chips_wraps_whole_chips_inside_its_width() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let labels = ["Auto (1080p)", "2160p", "1440p", "1080p", "720p", "480p", "360p"];
+        let mut rects = Vec::new();
+        let mut row = Rect::NOTHING;
+        // Twice: the fonts are ready from the second pass.
+        for _ in 0..2 {
+            rects.clear();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    // The playback menu's width.
+                    let menu = egui::Layout::top_down(egui::Align::Min);
+                    ui.allocate_ui_with_layout(Vec2::new(250.0, 400.0), menu, |ui| {
+                        row = ui.max_rect();
+                        choice_chip_rows(ui, &labels, |ui, _, label| {
+                            rects.push(choice_chip(ui, false, label).rect);
+                        });
+                    });
+                });
+            });
+        }
+        assert_eq!(rects.len(), labels.len());
+        let height = rects[0].height();
+        for rect in &rects {
+            assert!(rect.right() <= row.left() + 250.0 + 0.5, "{rect:?} runs past the menu");
+            // One height for all: no label went onto a second line.
+            assert_eq!(rect.height(), height, "{rects:?}");
+        }
+        let tops: Vec<f32> = rects.iter().map(|rect| rect.top()).collect();
+        assert!(tops.iter().any(|top| *top > tops[0]), "the chips take more than one row: {rects:?}");
+        // Rows are one chip and one gap apart.
+        let mut rows: Vec<f32> = tops.clone();
+        rows.dedup();
+        for pair in rows.windows(2) {
+            assert_eq!(pair[1] - pair[0], height + SPACE_1, "{rects:?}");
+        }
+    }
 
     #[test]
     fn timeline_keeps_pointing_hand_while_dragging_off_track() {

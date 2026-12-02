@@ -471,13 +471,66 @@ fn first_comments_due(show: bool, list: Option<&CommentList>) -> bool {
 /// grow before it scrolls.
 const BOOKMARK_MENU_WIDTH: f32 = 360.0;
 const BOOKMARK_PLAYLISTS_HEIGHT: f32 = 280.0;
-/// The least room the bookmark menu's list of playlists gets: one row.
-const BOOKMARK_PLAYLISTS_MIN_HEIGHT: f32 = 44.0;
 /// The height under that list: the new-playlist field and the space above it.
 const BOOKMARK_NEW_PLAYLIST_HEIGHT: f32 = 50.0;
-/// What the popup's own frame and the space egui keeps from the window's
-/// edge take from the room above the player's bookmark.
-const POPUP_EDGE_ALLOWANCE: f32 = 40.0;
+/// What egui's popup frame, its margin and hairline, adds around a menu's
+/// own content, in each direction together.
+const POPUP_FRAME_ALLOWANCE: f32 = 14.0;
+/// The bookmark's menu at its least: the heading, the video's title, the two
+/// rows, the Playlists heading, one playlist and the new-playlist field,
+/// popup frame included. Below this the title line goes first.
+const BOOKMARK_MENU_MIN_HEIGHT: f32 = 300.0;
+/// The menu's whole width on screen: its content, its margin and egui's frame.
+const BOOKMARK_MENU_OUTER_WIDTH: f32 = BOOKMARK_MENU_WIDTH + 34.0;
+/// The space a menu keeps from what it opens from: the control bar, the
+/// button or the point that was right-clicked.
+const MENU_CLEARANCE: f32 = 8.0;
+
+/// Where the bookmark's menu opens, and the most height it may take.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MenuPlace {
+    align: egui::RectAlign,
+    /// From the button to the menu's near edge.
+    gap: f32,
+    /// The height left for the menu's content, the popup frame taken off.
+    room: f32,
+}
+
+/// How tall the bookmark menu's list of playlists is drawn, given the height
+/// `left` under its heading once the field below has its share: never taller
+/// than its most and never more than is left, so the field under it stays on
+/// screen. The menu is placed so that a row fits; in a window too small for
+/// that the list scrolls in what there is.
+fn playlist_list_height(left: f32) -> f32 {
+    left.min(BOOKMARK_PLAYLISTS_HEIGHT).max(0.0)
+}
+
+/// Where the bookmark's menu goes inside `area`, the page below the top bar.
+/// It keeps clear of `clear_of` (the control bar, or the button itself, or
+/// the point right-clicked) and is aligned to `button`. It opens above when
+/// the menu at its least fits there, as from a player's bar at the bottom
+/// of a large window; otherwise on the side with more room, as from a short
+/// player at the top of a small one. Its right edge lines up with the
+/// button's unless that would take it past the page's left edge.
+fn bookmark_menu_place(area: Rect, clear_of: Rect, button: Rect) -> MenuPlace {
+    let above = clear_of.top() - area.top() - MENU_CLEARANCE;
+    let below = area.bottom() - clear_of.bottom() - MENU_CLEARANCE;
+    let up = above >= BOOKMARK_MENU_MIN_HEIGHT || above >= below;
+    let end = button.right() - BOOKMARK_MENU_OUTER_WIDTH >= area.left()
+        || button.left() + BOOKMARK_MENU_OUTER_WIDTH > area.right();
+    let align = match (up, end) {
+        (true, true) => egui::RectAlign::TOP_END,
+        (true, false) => egui::RectAlign::TOP_START,
+        (false, true) => egui::RectAlign::BOTTOM_END,
+        (false, false) => egui::RectAlign::BOTTOM_START,
+    };
+    let (gap, room) = if up {
+        (button.top() - clear_of.top() + MENU_CLEARANCE, above)
+    } else {
+        (clear_of.bottom() - button.bottom() + MENU_CLEARANCE, below)
+    };
+    MenuPlace { align, gap, room: (room - POPUP_FRAME_ALLOWANCE).max(0.0) }
+}
 
 /// The playlists listed in the bookmark's menu for one video, and whether
 /// the video is in each, with the pass they were last shown on.
@@ -2517,6 +2570,7 @@ impl App {
             egui::ComboBox::from_id_salt("settings-hardware-decoding")
                 .selected_text(choice.label())
                 .show_ui(ui, |ui| {
+                    t::neutral_choices(ui);
                     for option in [HardwareDecoding::Auto, HardwareDecoding::Off] {
                         ui.selectable_value(&mut choice, option, option.label());
                     }
@@ -5280,6 +5334,7 @@ impl App {
                     if focus_aid("search") {
                         response.request_focus();
                     }
+                    select_aid(ui.ctx(), &response, "search", &self.search_input);
                     self.search_rect = Some(response.rect);
                     self.search_focused = response.has_focus();
                     if response.changed() {
@@ -5921,20 +5976,14 @@ impl App {
     fn opening_progress(&self) -> f32 {
         self.opening
             .as_ref()
-            .map(|open| {
-                (open.started.elapsed().as_secs_f32()
-                    / (REVEAL_DURATION * self.anim_scale()))
-                    .clamp(0.0, 1.0)
-            })
+            .map(|open| motion_progress(open.started.elapsed().as_secs_f32(), REVEAL_DURATION * self.anim_scale()))
             .unwrap_or(0.0)
     }
 
     fn closing_progress(&self) -> f32 {
         self.closing
             .as_ref()
-            .map(|close| {
-                (close.started.elapsed().as_secs_f32() / self.close_duration()).clamp(0.0, 1.0)
-            })
+            .map(|close| motion_progress(close.started.elapsed().as_secs_f32(), self.close_duration()))
             .unwrap_or(0.0)
     }
 
@@ -8203,7 +8252,8 @@ impl App {
                 if self.shot_path.is_some()
                     && std::env::var("RUSTTUBE_SHOT_MENU")
                         .is_ok_and(|menu| {
-                            !matches!(menu.trim(), "bookmark" | "queue" | "description") && !menu.starts_with("card:")
+                            !matches!(menu.trim(), "bookmark" | "bookmark-title" | "queue" | "description")
+                                && !menu.starts_with("card:")
                         })
                 {
                     popup = popup.open(true);
@@ -8239,62 +8289,40 @@ impl App {
 
                     ui.add_space(t::SPACE_2);
                     t::caption(ui, "Quality");
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                        for option in Quality::ALL {
-                            if t::choice_chip(
-                                ui,
-                                self.player.quality == option,
-                                option.label(),
-                            )
-                            .clicked()
-                            {
-                                self.set_quality(option);
-                                ui.close();
-                            }
+                    let qualities = Quality::ALL.map(Quality::label);
+                    t::choice_chip_rows(ui, &qualities, |ui, index, label| {
+                        let option = Quality::ALL[index];
+                        if t::choice_chip(ui, self.player.quality == option, label).clicked() {
+                            self.set_quality(option);
+                            ui.close();
                         }
                     });
 
                     ui.add_space(t::SPACE_2);
                     t::caption(ui, "Speed");
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                        for (preset, label) in [
-                            (0.5, "0.5×"),
-                            (0.75, "0.75×"),
-                            (1.0, "1×"),
-                            (1.25, "1.25×"),
-                            (1.5, "1.5×"),
-                            (2.0, "2×"),
-                        ] {
-                            if t::choice_chip(
-                                ui,
-                                (self.player.speed - preset).abs() < 0.001,
-                                label,
-                            )
-                            .clicked()
-                            {
-                                self.set_speed(preset);
-                            }
+                    const SPEEDS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+                    let speeds = ["0.5×", "0.75×", "1×", "1.25×", "1.5×", "2×"];
+                    t::choice_chip_rows(ui, &speeds, |ui, index, label| {
+                        let preset = SPEEDS[index];
+                        if t::choice_chip(ui, (self.player.speed - preset).abs() < 0.001, label).clicked() {
+                            self.set_speed(preset);
                         }
                     });
 
                     ui.add_space(t::SPACE_2);
                     t::caption(ui, "Sleep timer");
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                        let active = self.sleep_end || self.sleep_minutes.is_some();
-                        for (choice, label) in
-                            [(0, "Off"), (15, "15m"), (30, "30m"), (60, "60m"), (999, "End")]
-                        {
-                            let selected = match choice {
-                                0 => !active,
-                                999 => self.sleep_end,
-                                minutes => self.sleep_minutes == Some(minutes),
-                            };
-                            if t::choice_chip(ui, selected, label).clicked() {
-                                self.set_sleep(choice);
-                            }
+                    const SLEEP: [u32; 5] = [0, 15, 30, 60, 999];
+                    let sleeps = ["Off", "15m", "30m", "60m", "End"];
+                    let active = self.sleep_end || self.sleep_minutes.is_some();
+                    t::choice_chip_rows(ui, &sleeps, |ui, index, label| {
+                        let choice = SLEEP[index];
+                        let selected = match choice {
+                            0 => !active,
+                            999 => self.sleep_end,
+                            minutes => self.sleep_minutes == Some(minutes),
+                        };
+                        if t::choice_chip(ui, selected, label).clicked() {
+                            self.set_sleep(choice);
                         }
                     });
 
@@ -8331,7 +8359,7 @@ impl App {
                 });
                 self.playback_menu_open = menu.is_some();
 
-                self.watch_bookmark(ui, card, true);
+                self.watch_bookmark(ui, card, Some(rect));
                 let muted = self.player.muted;
                 let (mute_icon, mute_hint) = if muted {
                     (t::Icon::VolumeMuted, "Unmute (M)")
@@ -8362,30 +8390,41 @@ impl App {
         Some(rect)
     }
 
-    fn watch_bookmark(&mut self, ui: &mut Ui, card: &VideoCard, in_player: bool) {
+    /// The bookmark on the watch page: in the player's control bar `bar`
+    /// while the video plays there, otherwise under the title.
+    fn watch_bookmark(&mut self, ui: &mut Ui, card: &VideoCard, bar: Option<Rect>) {
         let saved = self.saved_ids.contains(&card.id);
         let icon = if saved { t::Icon::BookmarkCheck } else { t::Icon::Bookmark };
         let response = t::player_icon_button(ui, icon, 34.0)
             .on_hover_text(if saved { "Saved · playlist actions" } else { "Save or add to playlist" });
-        let gap = if in_player { 34.0 } else { 6.0 };
-        // Above the player's bar the menu has only the room up to the
-        // window's top; its playlists scroll within what is left, so it
-        // still opens upward over the bookmark instead of being pushed
-        // aside. Under the title egui finds it room above or below.
-        let room = if in_player {
-            response.rect.top() - ui.ctx().screen_rect().top() - gap - POPUP_EDGE_ALLOWANCE
-        } else {
-            f32::INFINITY
-        };
+        // From the control bar the menu opens clear of the whole bar, not
+        // just of the button, so it never covers the controls.
+        let anchor = bar.unwrap_or(response.rect);
+        let place = bookmark_menu_place(self.menu_area(ui.ctx()), anchor, response.rect);
         let mut popup = egui::Popup::menu(&response)
-            .align(if in_player { egui::RectAlign::TOP_END } else { egui::RectAlign::BOTTOM_START })
-            .gap(gap)
+            .align(place.align)
+            .align_alternatives(&[])
+            .gap(place.gap)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-        // Debug aid for captures, which cannot click the bookmark.
-        if self.shot_path.is_some() && std::env::var("RUSTTUBE_SHOT_MENU").is_ok_and(|menu| menu == "bookmark") {
+        // Debug aid for captures, which cannot click the bookmark:
+        // `RUSTTUBE_SHOT_MENU=bookmark` opens the one in the control bar,
+        // `bookmark-title` the one under the title.
+        let aid = if bar.is_some() { "bookmark" } else { "bookmark-title" };
+        if self.shot_menu(aid) {
             popup = popup.open(true);
         }
-        self.bookmark_menu_open = popup.show(|ui| self.bookmark_menu(ui, card, room)).is_some();
+        self.bookmark_menu_open = popup.show(|ui| self.bookmark_menu(ui, card, place.room)).is_some();
+    }
+
+    /// Where a menu may go: the page, below the top bar, inside the page's
+    /// margins. In fullscreen there is no top bar and the page is the screen.
+    fn menu_area(&self, ctx: &egui::Context) -> Rect {
+        let screen = ctx.screen_rect();
+        let page = self.page_rect.unwrap_or(screen);
+        if self.fullscreen {
+            return page;
+        }
+        Rect::from_min_max(egui::pos2(page.left(), page.top().max(screen.top() + t::TOP_BAR_HEIGHT)), page.max)
     }
 
     /// Saves or unsaves a video, with the toast that says which. The one way
@@ -8431,13 +8470,21 @@ impl App {
         const MARGIN: i8 = 10;
         egui::Frame::NONE.inner_margin(egui::Margin::same(MARGIN)).show(ui, |ui| {
             let top = ui.cursor().top();
+            // Short of room, as under a short player in a small window, the
+            // video's title and the Playlists heading go and the gaps close
+            // up: the heading, the rows, a playlist and the field are what
+            // the menu is for.
+            let compact = room + POPUP_FRAME_ALLOWANCE < BOOKMARK_MENU_MIN_HEIGHT;
+            let gap = if compact { t::SPACE_1 } else { t::SPACE_2 };
             ui.set_width(BOOKMARK_MENU_WIDTH);
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, gap);
             ui.spacing_mut().button_padding = Vec2::new(14.0, 9.0);
             t::sunken_fields(ui);
             ui.label(RichText::new("Save video").font(t::semibold(15.0)));
-            ui.add(egui::Label::new(RichText::new(&card.title).size(12.0).color(t::dim())).truncate());
-            ui.add_space(4.0);
+            if !compact {
+                ui.add(egui::Label::new(RichText::new(&card.title).size(12.0).color(t::dim())).truncate());
+                ui.add_space(4.0);
+            }
             let saved = self.saved_ids.contains(&card.id);
             let upcoming = self.detail_upcoming && self.detail_id == card.id;
             // Rows as wide as the menu, so each is an easy target.
@@ -8448,11 +8495,15 @@ impl App {
                 ui.close();
             }
             self.download_entry(ui, card, upcoming);
-            ui.spacing_mut().item_spacing.y = t::SPACE_2;
-            ui.add_space(4.0);
+            ui.spacing_mut().item_spacing.y = gap;
+            if !compact {
+                ui.add_space(4.0);
+            }
             ui.separator();
-            ui.add_space(2.0);
-            self.playlist_picker_panel(ui, card, top + room - 2.0 * f32::from(MARGIN));
+            if !compact {
+                ui.add_space(2.0);
+            }
+            self.playlist_picker_panel(ui, card, top + room - 2.0 * f32::from(MARGIN), compact);
         });
     }
 
@@ -8508,7 +8559,14 @@ impl App {
         {
             popup = popup.open(true).at_position(rect.center());
         }
-        let open = popup.show(|ui| self.bookmark_menu(ui, &card(), f32::INFINITY)).is_some();
+        // Where a right-click opened it, as egui keeps it; then the side of
+        // that point with room, inside the page.
+        let area = self.menu_area(ui.ctx());
+        let at = egui::Popup::position_of_id(ui.ctx(), popup.get_id()).unwrap_or(rect.center());
+        let point = Rect::from_center_size(area.clamp(at), Vec2::ZERO);
+        let place = bookmark_menu_place(area, point, point);
+        let popup = popup.at_position(point.center()).align(place.align).align_alternatives(&[]).gap(place.gap);
+        let open = popup.show(|ui| self.bookmark_menu(ui, &card(), place.room)).is_some();
         if open {
             if !menu_open {
                 self.card_picker = Some(video_id.to_string());
@@ -9875,7 +9933,7 @@ impl App {
                             ui.label(name);
                         }
                         if !bookmark_in_player {
-                            self.watch_bookmark(ui, &card, false);
+                            self.watch_bookmark(ui, &card, None);
                         }
                         self.watch_notes(ui, &card, playing_this);
                         self.watch_queue(ui);
@@ -10387,8 +10445,9 @@ impl App {
 
     /// The playlists of the bookmark's menu: each with Add or Remove for
     /// this video, and a field that makes a new one with the video in it.
-    /// The list scrolls so that the field stays above `bottom`.
-    fn playlist_picker_panel(&mut self, ui: &mut Ui, card: &VideoCard, bottom: f32) {
+    /// The list scrolls so that the field stays above `bottom`. A `compact`
+    /// menu, short of room, leaves out the Playlists heading.
+    fn playlist_picker_panel(&mut self, ui: &mut Ui, card: &VideoCard, bottom: f32, compact: bool) {
         // Read when the menu opens for this video and after it changes a
         // playlist, not on every frame: a list shown on the pass before is
         // still the open menu's.
@@ -10412,7 +10471,9 @@ impl App {
             self.menu_playlists = Some(MenuPlaylists { video_id: card.id.clone(), pass, rows });
         }
         let mut toggle: Option<(String, bool)> = None;
-        ui.label(RichText::new("Playlists").font(t::semibold(13.0)));
+        if !compact {
+            ui.label(RichText::new("Playlists").font(t::semibold(13.0)));
+        }
         let rows = match self.menu_playlists.as_mut() {
             Some(menu) => {
                 menu.pass = pass;
@@ -10423,8 +10484,7 @@ impl App {
         if rows.is_empty() {
             ui.label(RichText::new("No playlists yet. Create one below.").size(12.0).color(t::dim_2()));
         }
-        let height = (bottom - ui.cursor().top() - BOOKMARK_NEW_PLAYLIST_HEIGHT)
-            .clamp(BOOKMARK_PLAYLISTS_MIN_HEIGHT, BOOKMARK_PLAYLISTS_HEIGHT);
+        let height = playlist_list_height(bottom - ui.cursor().top() - BOOKMARK_NEW_PLAYLIST_HEIGHT);
         egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).show(ui, |ui| {
             for (playlist, inside) in rows {
                 let inside = *inside;
@@ -11430,6 +11490,7 @@ impl App {
                     .selected_text(quality.label())
                     .width(130.0)
                     .show_ui(ui, |ui| {
+                        t::neutral_choices(ui);
                         for option in Quality::ALL {
                             ui.selectable_value(
                                 &mut quality,
@@ -11502,7 +11563,15 @@ impl App {
             ui.add_space(12.0);
             ui.label(RichText::new("Color theme").size(12.0).color(t::dim()));
             let mut appearance = self.settings.appearance;
+            // Debug aid for captures: `RUSTTUBE_SHOT_MENU=appearance` shows
+            // the list open, with its chosen entry.
+            if self.shot_menu("appearance") {
+                // The id egui gives the box's list: its salt is an `Id`.
+                let combo = ui.make_persistent_id(egui::Id::new("appearance"));
+                egui::Popup::open_id(ui.ctx(), combo.with("popup"));
+            }
             egui::ComboBox::from_id_salt("appearance").selected_text(appearance.label()).show_ui(ui, |ui| {
+                t::neutral_choices(ui);
                 for choice in t::Appearance::ALL {
                     ui.selectable_value(&mut appearance, choice, choice.label());
                 }
@@ -11535,6 +11604,7 @@ impl App {
                 .width(190.0)
                 .selected_text(current_skin)
                 .show_ui(ui, |ui| {
+                    t::neutral_choices(ui);
                     ui.selectable_value(
                         &mut chosen,
                         String::new(),
@@ -11649,7 +11719,7 @@ impl App {
             ui.label(RichText::new("Animation speed").size(12.0).color(t::dim()));
             ui.horizontal(|ui| {
                 for (preset, label) in
-                    [("slow", "Slow"), ("normal", "Normal"), ("fast", "Fast")]
+                    [("slow", "Slow"), ("normal", "Normal"), ("fast", "Fast"), ("off", "Off")]
                 {
                     let selected = self.settings.anim_speed == preset;
                     if settings_tab_chip(ui, selected, label).clicked() && !selected {
@@ -11664,7 +11734,7 @@ impl App {
             });
             ui.label(
                 RichText::new(
-                    "Controls the sidebar slide and the video open/close transitions. Normal is the default.",
+                    "Controls the sidebar slide, the video open/close transitions and the mini player. Off moves everything at once. Normal is the default.",
                 )
                 .size(11.0)
                 .color(t::dim_2()),
@@ -13519,19 +13589,60 @@ fn focus_aid(name: &str) -> bool {
         == Some(name)
 }
 
+/// Debug aid for captures: `RUSTTUBE_SHOT_SELECT=<name>` focuses the field
+/// of that name (`search`, `note`) and selects all of `text` in it, so a
+/// capture shows how selected text is drawn.
+fn select_aid(ctx: &egui::Context, field: &egui::Response, name: &str, text: &str) {
+    if !select_aid_names(name) {
+        return;
+    }
+    let Some(mut state) = egui::text_edit::TextEditState::load(ctx, field.id) else {
+        return;
+    };
+    let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()));
+    state.cursor.set_char_range(Some(all));
+    state.store(ctx, field.id);
+    field.request_focus();
+}
+
+/// Whether `RUSTTUBE_SHOT_SELECT` names this field, in a capture run.
+fn select_aid_names(name: &str) -> bool {
+    static AID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    AID.get_or_init(|| {
+        std::env::var_os("RUSTTUBE_SHOT")?;
+        std::env::var("RUSTTUBE_SHOT_SELECT").ok().map(|value| value.trim().to_string())
+    })
+    .as_deref()
+        == Some(name)
+}
+
 fn anim_preset(value: &str) -> &'static str {
     match value.trim() {
         "slow" => "slow",
         "fast" => "fast",
+        "off" => "off",
         _ => "normal",
     }
 }
 
+/// How long the app's motion takes against Normal. Off is zero: everything
+/// that moves is where it is going on the next frame.
 fn anim_scale(preset: &str) -> f32 {
     match anim_preset(preset) {
         "slow" => 1.65,
         "fast" => 0.55,
+        "off" => 0.0,
         _ => 1.0,
+    }
+}
+
+/// How far a motion of `duration` seconds is after `elapsed`, 0 to 1. A
+/// motion of no length, as every motion is with the speed Off, is done.
+fn motion_progress(elapsed: f32, duration: f32) -> f32 {
+    if duration > 0.0 {
+        (elapsed / duration).clamp(0.0, 1.0)
+    } else {
+        1.0
     }
 }
 
@@ -13957,6 +14068,10 @@ fn draw_note(ui: &mut Ui, note: &mut NoteEditor) -> Option<String> {
         return None;
     }
     let split_fits = ui.available_width() >= NOTE_SPLIT_MIN_WIDTH;
+    // A capture of selected note text needs the text, not its rendering.
+    if select_aid_names("note") {
+        note.view = NoteView::Edit;
+    }
     // Side by side, chosen in a wide window, reads as Edit in a narrow one
     // and comes back when there is room again.
     let view = if note.view == NoteView::Split && !split_fits { NoteView::Edit } else { note.view };
@@ -14073,6 +14188,7 @@ fn note_text(ui: &mut Ui, note: &mut NoteEditor) {
         response.request_focus();
         note.focus = false;
     }
+    select_aid(ui.ctx(), &response, "note", &note.body);
     if response.changed() {
         note.changed();
     }
@@ -14845,6 +14961,62 @@ mod tests {
         assert!(anim_scale("fast") < 1.0);
         assert_eq!(anim_preset("fast"), "fast");
         assert_eq!(anim_preset(" slow "), "slow");
+    }
+
+    #[test]
+    fn the_save_menu_opens_above_a_control_bar_that_has_room_over_it() {
+        // A large window: the bar at the bottom of a tall player.
+        let area = Rect::from_min_max(egui::pos2(264.0, 56.0), egui::pos2(1900.0, 1060.0));
+        let bar = Rect::from_min_max(egui::pos2(300.0, 780.0), egui::pos2(1300.0, 860.0));
+        let button = Rect::from_min_max(egui::pos2(1100.0, 816.0), egui::pos2(1134.0, 850.0));
+        let place = bookmark_menu_place(area, bar, button);
+        assert_eq!(place.align, egui::RectAlign::TOP_END);
+        // Its bottom is over the bar's top, not over the button's.
+        assert_eq!(place.gap, button.top() - bar.top() + MENU_CLEARANCE);
+        // All of it below the top bar.
+        assert!(bar.top() - MENU_CLEARANCE - place.room - POPUP_FRAME_ALLOWANCE >= area.top());
+    }
+
+    #[test]
+    fn under_a_short_player_the_save_menu_opens_below_its_bar_inside_the_page() {
+        // 900 by 560: the player is short and at the top, with no room over
+        // its bar for the menu between it and the top bar.
+        let area = Rect::from_min_max(egui::pos2(264.0, 56.0), egui::pos2(880.0, 540.0));
+        let bar = Rect::from_min_max(egui::pos2(278.0, 106.0), egui::pos2(570.0, 186.0));
+        let button = Rect::from_min_max(egui::pos2(414.0, 146.0), egui::pos2(448.0, 180.0));
+        let place = bookmark_menu_place(area, bar, button);
+        assert_eq!(place.align, egui::RectAlign::BOTTOM_START, "below, and not over the sidebar");
+        let top = button.bottom() + place.gap;
+        assert_eq!(top, bar.bottom() + MENU_CLEARANCE, "clear of the whole control bar");
+        assert!(top + place.room + POPUP_FRAME_ALLOWANCE <= area.bottom());
+        assert!(button.left() + BOOKMARK_MENU_OUTER_WIDTH <= area.right());
+    }
+
+    #[test]
+    fn the_save_menu_never_claims_more_height_than_the_page_has() {
+        // A page with less height than the menu's frame on either side.
+        let area = Rect::from_min_max(egui::pos2(0.0, 56.0), egui::pos2(900.0, 80.0));
+        let point = Rect::from_center_size(egui::pos2(450.0, 68.0), Vec2::ZERO);
+        assert_eq!(bookmark_menu_place(area, point, point).room, 0.0);
+        let area = Rect::from_min_max(egui::pos2(0.0, 56.0), egui::pos2(900.0, 120.0));
+        let point = Rect::from_center_size(egui::pos2(450.0, 90.0), Vec2::ZERO);
+        let place = bookmark_menu_place(area, point, point);
+        assert!(90.0 - MENU_CLEARANCE - place.room - POPUP_FRAME_ALLOWANCE >= area.top());
+        // The list gives up its height before the field under it does.
+        assert_eq!(playlist_list_height(-20.0), 0.0);
+        assert_eq!(playlist_list_height(120.0), 120.0);
+        assert_eq!(playlist_list_height(900.0), BOOKMARK_PLAYLISTS_HEIGHT);
+    }
+
+    #[test]
+    fn with_the_speed_off_every_motion_is_done_at_once() {
+        assert_eq!(anim_preset("off"), "off");
+        assert_eq!(anim_scale("off"), 0.0);
+        let duration = REVEAL_DURATION * anim_scale("off");
+        assert_eq!(motion_progress(0.0, duration), 1.0, "no division by a zero duration");
+        assert!(transition_finished(0.0, duration));
+        assert_eq!(motion_progress(0.16, 0.32), 0.5);
+        assert_eq!(motion_progress(1.0, 0.32), 1.0);
     }
 
     #[test]
