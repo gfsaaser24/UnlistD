@@ -8820,7 +8820,7 @@ impl App {
                     );
                 } else {
                     // Clear queue and the autoplay switch sit under the list.
-                    menu_list(ui, QUEUE_FOOTER).show(ui, |ui| {
+                    menu_list(ui, QUEUE_MENU_AROUND).show(ui, |ui| {
                         for (index, queued) in self.queue.iter().enumerate() {
                             ui.horizontal(|ui| {
                                 let title = ui.add(
@@ -8938,7 +8938,7 @@ impl App {
                             .color(t::dim_2()),
                     );
                 } else {
-                    menu_list(ui, 0.0).show(ui, |ui| {
+                    menu_list(ui, NOTES_MENU_AROUND).show(ui, |ui| {
                         for note in &notes {
                             ui.horizontal(|ui| {
                                 if ui.link(t::format_clock(note.seconds)).clicked() {
@@ -14245,27 +14245,31 @@ fn tall_list(ui: &Ui, share: f32) -> egui::ScrollArea {
     egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height)
 }
 
-/// The height of the Queue menu's controls under its list: Clear queue and
+/// The rest of the Queue menu around its list: the title, Clear queue and
 /// the autoplay switch, with their spacing.
-const QUEUE_FOOTER: f32 = 80.0;
+const QUEUE_MENU_AROUND: f32 = 120.0;
+/// The rest of the Notes menu above its list: the title, the help line and
+/// the field with its Add button.
+const NOTES_MENU_AROUND: f32 = 140.0;
 
 /// The least a nested list is given, in points: about six rows, in a window
 /// at least 600 points tall.
 const TALL_LIST_MIN: f32 = 300.0;
 
-/// A list in a menu: the room from where it starts to the bottom of the
-/// window, less `below` for the menu's controls under it, so a short window
-/// shows fewer rows and never hides those controls. At most 60% of the
-/// window, at least a few rows.
-fn menu_list(ui: &Ui, below: f32) -> egui::ScrollArea {
-    let window = ui.ctx().screen_rect();
-    let room = window.bottom() - ui.cursor().top() - below - MENU_MARGIN;
-    let height = room.min(window.height() * 0.6).max(MENU_LIST_MIN);
+/// A list in a menu. Its height comes from the window's alone, less
+/// `around` for the rest of the menu (its title, fields and the controls
+/// under the list), so the whole menu fits in the window. It does not depend
+/// on where the menu opened: egui places a menu from its size, and a size
+/// that followed the place would move the menu every frame.
+fn menu_list(ui: &Ui, around: f32) -> egui::ScrollArea {
+    let height = (ui.ctx().screen_rect().height() - around - MENU_MARGIN).min(MENU_LIST_MAX).max(MENU_LIST_MIN);
     egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height)
 }
 
-/// The menu's own frame and the gap to the window's edge, in points.
-const MENU_MARGIN: f32 = 24.0;
+/// The menu's own frame and the gaps to the window's edges, in points.
+const MENU_MARGIN: f32 = 48.0;
+/// The most a menu's list is given, in points: about twelve rows.
+const MENU_LIST_MAX: f32 = 480.0;
 /// The least a menu's list is given, in points: about three rows.
 const MENU_LIST_MIN: f32 = 96.0;
 
