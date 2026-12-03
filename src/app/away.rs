@@ -198,6 +198,22 @@ impl App {
         })
     }
 
+    /// The mini player or the pop-out window shows a video other than `id`:
+    /// that one has to be closed before another starts, or the two would
+    /// stand side by side with one of them silent. Says so when it refuses.
+    pub(super) fn away_refuses(&mut self, id: &str) -> bool {
+        let shown = match self.picture() {
+            Picture::MiniPlayer => "mini player",
+            Picture::PopOut => "pop-out window",
+            Picture::Nowhere | Picture::WatchPage | Picture::SoundOnly => return false,
+        };
+        if self.player.now().is_none_or(|now| now.video_id == id) {
+            return false;
+        }
+        self.toast(format!("Close the {shown} to play another video"));
+        true
+    }
+
     /// Ends playback for good, from a Close or Stop the user pressed: the
     /// position is saved first, as when the app closes.
     pub(super) fn stop_playback(&mut self) {
@@ -399,8 +415,9 @@ impl App {
         let shown = t::ease_drawer(self.away.mini_travel);
         // The live picture while the same video still plays in this window,
         // as on its way in; once it has stopped, or moved to the pop-out
-        // window and its own drawing, the poster stands in for it.
-        let live = picture != Picture::PopOut
+        // window or back to its page, each with its own drawing, the poster
+        // stands in for it, so one video never shows in two places.
+        let live = !matches!(picture, Picture::PopOut | Picture::WatchPage)
             && self.player.snapshot().started
             && self.player.now().is_some_and(|now| now.video_id == last.video_id);
         egui::Area::new(egui::Id::new("mini-player-leaving"))

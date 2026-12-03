@@ -297,7 +297,8 @@ impl Player {
     /// once mpv reports the file loaded, which is the only safe moment for both.
     pub fn load(&mut self, video: &str, audio: Option<&str>, video_id: &str, start_at: f64) {
         if let Ok(mut resume) = self.resume.lock() {
-            *resume = if start_at >= 5.0 {
+            // Any point past the start, as in the embedded player.
+            *resume = if start_at > 0.0 {
                 Some(start_at)
             } else {
                 None

@@ -229,6 +229,9 @@ const STALL_COOLDOWN: Duration = Duration::from_secs(30);
 /// Reopenings per loaded file. A stream that keeps stalling after each clean
 /// restart is not coming back, and audio alone beats restarting forever.
 const STALL_RETRIES: u32 = 3;
+/// How often the stall detector samples: long enough that a playing picture
+/// has both drawn and moved its clock in between.
+const STALL_SAMPLE: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug)]
 struct PictureSample {
@@ -355,6 +358,9 @@ struct Inner {
     /// a picture has no frozen frame to recover from.
     frame_floor: AtomicU64,
     stall: Mutex<StallWatch>,
+    /// A stalled picture's position, waiting for the app to fetch fresh stream
+    /// addresses: the ones mpv has may be the very ones that stopped working.
+    stalled_at: Mutex<Option<f64>>,
     media: Mutex<Option<Media>>,
     preview: bool,
 }
@@ -428,6 +434,20 @@ impl Player {
         // mpv is created eagerly in `new`; nothing to do.
     }
 
+    /// The position where the picture stalled, once, for the app to reopen the
+    /// video with freshly fetched addresses.
+    pub fn take_stall(&self) -> Option<f64> {
+        self.inner.as_ref().and_then(|inner| inner.stalled_at.lock().ok().and_then(|mut slot| slot.take()))
+    }
+
+    /// Reopens the stream mpv already has at `position`: the way back when the
+    /// app cannot fetch fresh addresses for it.
+    pub fn reopen(&self, position: f64) {
+        if let Some(inner) = &self.inner {
+            inner.recover_picture(position);
+        }
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         self.inner
             .as_ref()
@@ -457,6 +477,12 @@ impl Player {
         if self.inner.is_none() {
             return Err("mpv could not be started (is libmpv installed?)".to_string());
         }
+        // Another video's stream stops here, not when the new one's address
+        // arrives: until then its sound went on and its last frames stood in
+        // for the new video's picture.
+        if self.now.as_ref().is_some_and(|now| now.video_id != video_id) {
+            self.stop();
+        }
         self.now = Some(NowPlaying {
             video_id: video_id.to_string(),
             title: title.to_string(),
@@ -473,7 +499,9 @@ impl Player {
         if let Ok(mut snapshot) = inner.snapshot.lock() {
             *snapshot = Snapshot::default();
         }
+        let mut same_video = false;
         if let Ok(mut media) = inner.media.lock() {
+            same_video = media.as_ref().is_some_and(|media| media.video_id == video_id);
             *media = Some(Media {
                 video: video.to_string(),
                 audio: audio.map(str::to_string),
@@ -484,10 +512,23 @@ impl Player {
             .frame_floor
             .store(inner.frames.load(Ordering::Relaxed), Ordering::Relaxed);
         if let Ok(mut watch) = inner.stall.lock() {
-            *watch = StallWatch::new(Instant::now());
+            // The same video again is a recovery or a quality change: it keeps
+            // its count of reopenings, so a stream that keeps failing is not
+            // reopened forever.
+            if same_video {
+                watch.since = Instant::now();
+            } else {
+                *watch = StallWatch::new(Instant::now());
+            }
+        }
+        if let Ok(mut stalled) = inner.stalled_at.lock() {
+            *stalled = None;
         }
         if let Ok(mut resume) = inner.resume.lock() {
-            *resume = if start_at >= 5.0 { Some(start_at) } else { None };
+            // Any point past the start: the app has already decided whether a
+            // stored resume point is worth using, and a seek or timestamp in
+            // the first seconds is meant exactly.
+            *resume = if start_at > 0.0 { Some(start_at) } else { None };
         }
         if let Ok(mut pending) = inner.pending_audio.lock() {
             *pending = audio.map(str::to_string);
@@ -572,6 +613,9 @@ impl Player {
             }
             if let Ok(mut watch) = inner.stall.lock() {
                 *watch = StallWatch::new(Instant::now());
+            }
+            if let Ok(mut stalled) = inner.stalled_at.lock() {
+                *stalled = None;
             }
         }
     }
@@ -750,6 +794,7 @@ impl Inner {
             frames: AtomicU64::new(0),
             frame_floor: AtomicU64::new(0),
             stall: Mutex::new(StallWatch::new(Instant::now())),
+            stalled_at: Mutex::new(None),
             media: Mutex::new(None),
             preview,
         });
@@ -791,6 +836,7 @@ impl Inner {
     }
 
     fn event_loop(self: Arc<Self>) {
+        let mut last_stall_check = Instant::now();
         loop {
             let event = unsafe { mpv_wait_event(self.mpv, 0.2) };
             if event.is_null() {
@@ -863,7 +909,13 @@ impl Inner {
             if event.event_id != MPV_EVENT_NONE {
                 self.ctx.request_repaint();
             }
-            self.check_stall();
+            // Once a second, not after every event: between two events the
+            // clock has not moved and the window may not have drawn yet, and
+            // each of those looked like a healthy picture and reset the watch.
+            if last_stall_check.elapsed() >= STALL_SAMPLE {
+                last_stall_check = Instant::now();
+                self.check_stall();
+            }
         }
     }
 
@@ -890,11 +942,17 @@ impl Inner {
         let Ok(mut watch) = self.stall.lock() else {
             return;
         };
-        let stalled = watch.stalled(Instant::now(), sample, STALL_AFTER, STALL_COOLDOWN);
-        drop(watch);
-        if stalled {
-            self.recover_picture(snapshot.position);
+        // The watch stays locked until the stall is published: `stop` and
+        // `load` take it before they clear the slot, so a video replaced in
+        // between can never receive this one's position.
+        if watch.stalled(Instant::now(), sample, STALL_AFTER, STALL_COOLDOWN) {
+            eprintln!("embed: picture stalled at {:.1}s, asking for fresh stream addresses", snapshot.position);
+            if let Ok(mut slot) = self.stalled_at.lock() {
+                *slot = Some(snapshot.position);
+            }
+            self.ctx.request_repaint();
         }
+        drop(watch);
     }
 
     /// Reopen the current stream where the picture stopped. A seek is not
@@ -904,7 +962,7 @@ impl Inner {
         let Some(media) = self.media.lock().ok().and_then(|media| (*media).clone()) else {
             return;
         };
-        eprintln!("embed: picture stalled at {position:.1}s, reopening the stream");
+        eprintln!("embed: reopening the same stream at {position:.1}s");
         if let Ok(mut resume) = self.resume.lock() {
             *resume = Some(position.max(0.0));
         }
