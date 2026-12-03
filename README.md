@@ -400,6 +400,10 @@ and a manual check. Publishing a release is just tagging: the workflow attaches
 both platform zips and the updater matches them by name. Set
 `RUSTTUBE_NO_UPDATE=1` to skip the check entirely.
 
+The check asks GitHub without an account, so it only sees releases while the
+repository is public. While it is private, Settings says that GitHub shows no
+published release, and new versions have to be installed by hand.
+
 ## Data and sync
 
 | Platform | Location |

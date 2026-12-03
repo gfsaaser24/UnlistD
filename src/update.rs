@@ -108,7 +108,19 @@ fn platform_slug() -> &'static str {
 
 // ----------------------------------------------------------------------- check
 
-pub async fn check() -> Result<Option<Release>, String> {
+/// What a check for updates found.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Found {
+    Newer(Release),
+    /// The newest release is this copy, or older.
+    Current,
+    /// GitHub shows no release at all: none is published yet, or the
+    /// repository is private. The check asks without an account, and GitHub
+    /// answers both the same way, so the app cannot say which.
+    Unpublished,
+}
+
+pub async fn check() -> Result<Found, String> {
     let client = reqwest::Client::builder()
         .user_agent(format!("RustTube/{}", current_version()))
         .timeout(std::time::Duration::from_secs(10))
@@ -128,10 +140,9 @@ pub async fn check() -> Result<Option<Release>, String> {
 }
 
 /// Turn GitHub's answer into a release worth offering, if there is one.
-fn release_from_response(status: u16, body: &str, current: &str) -> Result<Option<Release>, String> {
-    // A repository with no published release answers 404: nothing newer exists.
+fn release_from_response(status: u16, body: &str, current: &str) -> Result<Found, String> {
     if status == 404 {
-        return Ok(None);
+        return Ok(Found::Unpublished);
     }
     if !(200..300).contains(&status) {
         return Err(format!("GitHub returned {status}"));
@@ -140,7 +151,7 @@ fn release_from_response(status: u16, body: &str, current: &str) -> Result<Optio
 
     let version = release.tag_name.trim().trim_start_matches('v').to_string();
     if version.is_empty() || !is_newer(&version, current) {
-        return Ok(None);
+        return Ok(Found::Current);
     }
 
     let wanted = asset_name(&version);
@@ -149,7 +160,7 @@ fn release_from_response(status: u16, body: &str, current: &str) -> Result<Optio
         .assets
         .iter()
         .find(|item| item.name == wanted && item.browser_download_url.starts_with(RELEASE_DOWNLOADS));
-    Ok(Some(Release {
+    Ok(Found::Newer(Release {
         version,
         notes: release.body,
         url: release.html_url,
@@ -748,6 +759,13 @@ mod tests {
         .to_string()
     }
 
+    fn newer(found: Result<Found, String>) -> Release {
+        match found {
+            Ok(Found::Newer(release)) => release,
+            other => panic!("not a newer release: {other:?}"),
+        }
+    }
+
     #[test]
     fn updates_come_from_this_fork_only() {
         assert_eq!(REPO_OWNER, "gfsaaser24");
@@ -758,7 +776,7 @@ mod tests {
     #[test]
     fn an_asset_hosted_anywhere_else_is_not_offered_for_install() {
         let own = format!("{RELEASE_DOWNLOADS}v9.0.0/{}", asset_name("9.0.0"));
-        let release = release_from_response(200, &release_json("9.0.0", &own), "0.3.15").unwrap().unwrap();
+        let release = newer(release_from_response(200, &release_json("9.0.0", &own), "0.3.15"));
         assert_eq!(release.asset_url.as_deref(), Some(own.as_str()));
 
         for foreign in [
@@ -766,15 +784,16 @@ mod tests {
             "https://example.com/gfsaaser24/RustTube/releases/download/v9.0.0/RustTube.zip",
             "http://github.com/gfsaaser24/RustTube/releases/download/v9.0.0/RustTube.zip",
         ] {
-            let release =
-                release_from_response(200, &release_json("9.0.0", foreign), "0.3.15").unwrap().unwrap();
+            let release = newer(release_from_response(200, &release_json("9.0.0", foreign), "0.3.15"));
             assert_eq!(release.asset_url, None, "{foreign}");
         }
     }
 
     #[test]
-    fn a_fork_without_releases_reads_as_up_to_date() {
-        assert_eq!(release_from_response(404, "{\"message\":\"Not Found\"}", "0.3.15"), Ok(None));
+    fn a_repository_that_shows_no_release_is_not_called_up_to_date() {
+        assert_eq!(release_from_response(404, "{\"message\":\"Not Found\"}", "0.3.15"), Ok(Found::Unpublished));
+        let same = release_json("0.3.15", "https://github.com/gfsaaser24/RustTube/releases/download/v0.3.15/x.zip");
+        assert_eq!(release_from_response(200, &same, "0.3.15"), Ok(Found::Current));
         assert!(release_from_response(500, "", "0.3.15").is_err());
     }
 
@@ -819,10 +838,7 @@ mod tests {
             .enable_all()
             .build()
             .expect("runtime");
-        let release = rt
-            .block_on(check())
-            .expect("github reachable")
-            .expect("a release is published");
+        let release = newer(rt.block_on(check()));
         assert!(release.asset_name.is_some(), "release has a macOS asset");
 
         let root = std::env::temp_dir().join(format!("rusttube-update-{}", std::process::id()));

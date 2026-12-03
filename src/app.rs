@@ -182,7 +182,7 @@ enum Msg {
     /// The folder chosen for downloads, or `None` when the dialog was closed
     /// without one.
     DownloadFolder(Option<PathBuf>),
-    UpdateCheck(Result<Option<Release>, String>),
+    UpdateCheck(Result<update::Found, String>),
     UpdateInstalled(Release, Result<(), String>),
     UpdateDownloaded(Release, Result<PathBuf, String>),
 }
@@ -5336,11 +5336,12 @@ impl App {
             }
             Msg::UpdateCheck(result) => {
                 self.update = match result {
-                    Ok(Some(release)) => {
+                    Ok(update::Found::Newer(release)) => {
                         self.toast(format!("RustTube {} is available", release.version));
                         UpdateState::Available(release)
                     }
-                    Ok(None) => UpdateState::Current,
+                    Ok(update::Found::Current) => UpdateState::Current,
+                    Ok(update::Found::Unpublished) => UpdateState::Unpublished,
                     // Offline, rate limited, or the repo moved: say nothing and
                     // try again on a later launch.
                     Err(_) => UpdateState::Idle,
@@ -12356,6 +12357,11 @@ impl App {
                 UpdateState::Checking => ("Checking for updates…".to_string(), t::dim()),
                 UpdateState::Current => (
                     format!("RustTube {} is the latest version.", update::current_version()),
+                    t::dim(),
+                ),
+                UpdateState::Unpublished => (
+                    "GitHub shows no published release of RustTube, so this copy cannot tell whether it is the latest."
+                        .to_string(),
                     t::dim(),
                 ),
                 UpdateState::Available(release) => (
