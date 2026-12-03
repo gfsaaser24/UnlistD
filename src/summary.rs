@@ -392,30 +392,48 @@ async fn complete(
         return Err("Set an API endpoint in Settings → AI summaries.".into());
     }
 
-    let body = request_body(config, messages, max_tokens);
-
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(150))
         .connect_timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?;
-    let response = client
-        .post(format!("{endpoint}/chat/completions"))
-        .bearer_auth(config.key.trim())
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Could not reach the AI endpoint: {e}"))?;
+    let send = |max_tokens: u32| {
+        client
+            .post(format!("{endpoint}/chat/completions"))
+            .bearer_auth(config.key.trim())
+            .json(&request_body(config, messages.clone(), max_tokens))
+            .send()
+    };
+    let read = |response: reqwest::Response| async move {
+        let status = response.status().as_u16();
+        Ok::<_, String>((status, response.text().await.map_err(|e| e.to_string())?))
+    };
+    let reach = |e: reqwest::Error| format!("Could not reach the AI endpoint: {e}");
 
-    let status = response.status();
-    let text = response.text().await.map_err(|e| e.to_string())?;
-    if !status.is_success() {
-        return Err(failure(status.as_u16(), &text));
+    let (mut status, mut text) = read(send(max_tokens).await.map_err(reach)?).await?;
+    // An older model can write fewer tokens than the allowance asks for, and
+    // refuses the whole request; once, ask again with the smaller cap they
+    // all accept.
+    if status == 400 && max_tokens > SMALL_TOKENS && refuses_allowance(&text) {
+        (status, text) = read(send(SMALL_TOKENS).await.map_err(reach)?).await?;
+    }
+    if !(200..300).contains(&status) {
+        return Err(failure(status, &text));
     }
 
     let value: Value = serde_json::from_str(&text)
         .map_err(|_| "The AI endpoint returned a non-JSON response.".to_string())?;
     answer(&value)
+}
+
+/// The allowance asked for again when a model refuses the larger one.
+const SMALL_TOKENS: u32 = 4_096;
+
+/// Whether a 400 answer refuses the size of the token allowance, as OpenAI,
+/// Groq and OpenRouter word it.
+fn refuses_allowance(body: &str) -> bool {
+    let body = body.to_ascii_lowercase();
+    ["max_tokens", "max_completion_tokens", "max output tokens", "maximum output"].iter().any(|said| body.contains(said))
 }
 
 /// The text of a completion. OpenRouter reports an error that happens while
@@ -485,10 +503,18 @@ pub async fn list_models(config: &SummaryConfig) -> Result<Vec<ModelInfo>, Strin
 
 /// Words in the ids of models that do not write text: speech, transcription,
 /// images, embeddings, moderation.
-const NOT_FOR_TEXT: [&str; 12] = [
+const NOT_FOR_TEXT: [&str; 11] = [
     "whisper", "tts", "transcribe", "audio", "realtime", "image", "dall-e", "embedding", "moderation", "guard",
-    "sora", "search",
+    "sora",
 ];
+
+/// OpenAI models served only on its Responses API, which this does not use:
+/// the "pro" models, Codex, deep research and computer use.
+fn responses_only(id: &str) -> bool {
+    id.ends_with("-pro")
+        || id.contains("-pro-")
+        || ["codex", "deep-research", "computer-use"].iter().any(|word| id.contains(word))
+}
 
 fn parse_models(provider: Provider, value: &Value) -> Vec<ModelInfo> {
     let per_million = |price: &Value| price.as_str().and_then(|price| price.parse::<f64>().ok()).map(|price| price * 1e6);
@@ -504,6 +530,9 @@ fn parse_models(provider: Provider, value: &Value) -> Vec<ModelInfo> {
             if provider != Provider::OpenRouter {
                 let lower = id.to_ascii_lowercase();
                 if NOT_FOR_TEXT.iter().any(|word| lower.contains(word)) {
+                    return None;
+                }
+                if provider == Provider::OpenAi && responses_only(&lower) {
                     return None;
                 }
             }
@@ -761,5 +790,23 @@ mod tests {
         let ids: Vec<String> = parse_models(Provider::Groq, &value).into_iter().map(|model| model.id).collect();
         assert_eq!(ids, ["gpt-6-luna", "openai/gpt-oss-120b"]);
         assert_eq!(parse_models(Provider::Groq, &value)[1].context, Some(131_072));
+    }
+
+    #[test]
+    fn a_refused_allowance_is_recognised_and_other_refusals_are_not() {
+        let openai = r#"{"error":{"message":"max_tokens is too large: 8000. This model supports at most 4096 completion tokens"}}"#;
+        assert!(refuses_allowance(openai));
+        assert!(refuses_allowance(r#"{"error":{"message":"Invalid value for max_completion_tokens"}}"#));
+        assert!(!refuses_allowance(r#"{"error":{"message":"The model does not exist"}}"#));
+    }
+
+    #[test]
+    fn openais_responses_only_models_are_left_out_and_search_models_kept() {
+        let value = serde_json::json!({"data": [
+            {"id": "o3-pro"}, {"id": "gpt-6.2-pro-2026-11-01"}, {"id": "gpt-6-codex"},
+            {"id": "o4-deep-research"}, {"id": "gpt-4o-search-preview"}, {"id": "gpt-6-luna"}
+        ]});
+        let ids: Vec<String> = parse_models(Provider::OpenAi, &value).into_iter().map(|model| model.id).collect();
+        assert_eq!(ids, ["gpt-4o-search-preview", "gpt-6-luna"]);
     }
 }

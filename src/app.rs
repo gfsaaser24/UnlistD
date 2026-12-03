@@ -135,9 +135,9 @@ enum Msg {
     Recommendations(Vec<String>),
     AiTest(Result<String, String>),
     /// The models a provider listed for the model picker.
-    AiModels(crate::summary::Provider, Result<Vec<crate::summary::ModelInfo>, String>),
+    AiModels(crate::summary::Provider, String, Result<Vec<crate::summary::ModelInfo>, String>),
     /// The answer in a video's chat; it is already stored when it arrives.
-    ChatReply(String, Result<String, String>),
+    ChatReply(String, u64, Result<String, String>),
     Stream(String, u32, Result<Resolved, stream::NoStream>),
     /// What some of the channels of a feed refresh answered.
     FeedBatch(Vec<(String, Result<ChannelFeed, String>)>),
@@ -1736,6 +1736,9 @@ pub struct App {
     chat: Vec<db::ChatMessage>,
     chat_waiting: bool,
     chat_error: Option<String>,
+    /// Counts Clear presses. An answer asked for before the last one belongs
+    /// to a conversation that is gone, and is neither shown nor stored.
+    chat_epoch: u64,
     notes: Load<Vec<db::VideoNote>>,
     notes_for: String,
     note_draft: String,
@@ -1760,7 +1763,8 @@ pub struct App {
     gamepad: Option<gilrs::Gilrs>,
     ai_test: Load<String>,
     /// The model picker: the provider's list and what filters it.
-    ai_models: Option<(crate::summary::Provider, Load<Vec<crate::summary::ModelInfo>>)>,
+    /// Keyed by the provider and, for a custom one, the address asked.
+    ai_models: Option<(crate::summary::Provider, String, Load<Vec<crate::summary::ModelInfo>>)>,
     ai_model_search: String,
     /// Whose YouTube the app shows: what the session folder held at launch,
     /// as signing in and out changed it since.
@@ -2106,6 +2110,7 @@ impl App {
             chat: Vec::new(),
             chat_waiting: false,
             chat_error: None,
+            chat_epoch: 0,
             notes: Load::Idle,
             notes_for: String::new(),
             note_draft: String::new(),
@@ -2434,8 +2439,9 @@ impl App {
             model: String::new(),
             key: String::new(),
         });
-        self.ai_models = Some((provider, Load::Loading));
-        self.spawn(async move { Msg::AiModels(provider, crate::summary::list_models(&config).await) });
+        let endpoint = config.endpoint.clone();
+        self.ai_models = Some((provider, endpoint.clone(), Load::Loading));
+        self.spawn(async move { Msg::AiModels(provider, endpoint, crate::summary::list_models(&config).await) });
     }
 
     fn test_ai_connection(&mut self) {
@@ -4907,21 +4913,26 @@ impl App {
                 self.ctx.request_repaint();
             }
             Msg::AiTest(result) => self.ai_test = loaded(result),
-            Msg::ChatReply(id, result) => {
-                if self.chat_for == id {
-                    self.chat_waiting = false;
-                    match result {
-                        Ok(text) => {
-                            self.chat.push(db::ChatMessage { role: "assistant".into(), content: text });
-                            self.chat_error = None;
+            Msg::ChatReply(id, epoch, result) => {
+                if epoch == self.chat_epoch {
+                    if let Ok(text) = &result {
+                        let _ = self.with_db(|conn| db::add_chat_message(conn, &id, "assistant", text));
+                    }
+                    if self.chat_for == id {
+                        self.chat_waiting = false;
+                        match result {
+                            Ok(text) => {
+                                self.chat.push(db::ChatMessage { role: "assistant".into(), content: text });
+                                self.chat_error = None;
+                            }
+                            Err(err) => self.chat_error = Some(err),
                         }
-                        Err(err) => self.chat_error = Some(err),
                     }
                 }
             }
-            Msg::AiModels(provider, result) => {
-                if matches!(self.ai_models, Some((asked, _)) if asked == provider) {
-                    self.ai_models = Some((provider, loaded(result)));
+            Msg::AiModels(provider, endpoint, result) => {
+                if matches!(&self.ai_models, Some((asked, at, _)) if *asked == provider && *at == endpoint) {
+                    self.ai_models = Some((provider, endpoint, loaded(result)));
                 }
             }
             Msg::Stream(id, height, result) => {
@@ -9730,6 +9741,8 @@ impl App {
                 let _ = self.with_db(|conn| db::clear_chat(conn, &card.id));
                 self.chat.clear();
                 self.chat_error = None;
+                self.chat_waiting = false;
+                self.chat_epoch += 1;
             }
         });
         if self.chat_waiting {
@@ -9865,16 +9878,11 @@ impl App {
         self.chat_waiting = true;
         self.chat_error = None;
         let youtube = self.youtube.clone();
-        let db_handle = self.db.clone();
+        let epoch = self.chat_epoch;
         let (id, title, channel) = (card.id.clone(), card.title.clone(), card.channel_name.clone());
         self.spawn(async move {
             let result = crate::summary::chat(&youtube, &config, &id, &title, &channel, &history, &request).await;
-            if let Ok(text) = &result {
-                if let Ok(conn) = db_handle.lock() {
-                    let _ = db::add_chat_message(&conn, &id, "assistant", text);
-                }
-            }
-            Msg::ChatReply(id, result)
+            Msg::ChatReply(id, epoch, result)
         });
     }
 
@@ -12196,7 +12204,9 @@ impl App {
     /// "Browse models": the provider's own list, searchable, and a click puts
     /// the model in the Model field.
     fn ai_model_picker(&mut self, ui: &mut Ui, provider: crate::summary::Provider) {
-        let shown = matches!(&self.ai_models, Some((listed, _)) if *listed == provider);
+        let endpoint = self.settings.ai_endpoint.trim().to_string();
+        let shown = matches!(&self.ai_models, Some((listed, at, _)) if *listed == provider
+            && (provider.endpoint().is_some() || *at == endpoint));
         ui.horizontal(|ui| {
             let label = if shown { "Refresh models" } else { "Browse models" };
             if t::quiet_button(ui, label).clicked() {
@@ -12206,7 +12216,7 @@ impl App {
                 self.ai_models = None;
             }
         });
-        let Some((_, list)) = self.ai_models.as_ref().filter(|_| shown) else { return };
+        let Some((_, _, list)) = self.ai_models.as_ref().filter(|_| shown) else { return };
         let mut picked = None;
         match list {
             Load::Idle => {}
