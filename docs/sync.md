@@ -118,10 +118,10 @@ app picked for a remote, `<remote>:RustTube`, becomes `<remote>:Unlisted`, so an
 updated device and a newly set up one use the same folder; a path you typed
 yourself is kept.
 
-The installer puts the program in `%LOCALAPPDATA%\Programs\Unlisted`. Once it
-has, it deletes the files and shortcuts the RustTube installer put in
-`%LOCALAPPDATA%\Programs\RustTube` and moves anything you added there, such as
-`ffmpeg.exe`, into the new folder. Videos downloaded before the rename stay in
+The installer puts the program in `%LOCALAPPDATA%\Programs\Unlisted`. An install
+made under the old name stays in `%LOCALAPPDATA%\Programs\RustTube` with its
+RustTube shortcuts; move anything you added there, such as `ffmpeg.exe`, into
+the new folder, then delete the old folder and shortcuts. Videos downloaded before the rename stay in
 `Videos\RustTube` and still open from the Downloads page; new downloads go to
 `Videos\Unlisted` unless you chose a folder. The settings read from the
 environment for testing are now named `UNLISTED_` instead of `RUSTTUBE_`.
