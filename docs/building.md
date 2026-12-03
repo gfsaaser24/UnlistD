@@ -56,8 +56,9 @@ ships it, and the build puts a copy under
 `target\x86_64-pc-windows-gnu\<profile>\build`, where `run` finds it. A
 Windows release zip needs it beside the exe as well.
 Use `-Sandbox` for test launches: it points the app at a throwaway profile,
-because a first launch on a machine with exactly one cloud client signed in
-turns on cloud sync and writes into that cloud folder.
+because a launch on a machine with exactly one cloud client signed in, in a
+profile that has no sync setting saved, turns on cloud sync and writes into
+that cloud folder.
 
 Every pull request, and every push to `main`, runs the same build and the full
 test suite on a Windows runner (`.github/workflows/ci.yml`). The workflow can

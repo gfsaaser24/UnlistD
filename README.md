@@ -116,7 +116,7 @@ everything that leaves your machine:
 | **GitHub** | One request a day for the newest release. | Until you turn it off in Settings |
 | **SponsorBlock** | Four characters of a hash of the video ID and the category names. Never the ID itself. | Until you turn it off |
 | **An AI provider** | The caption text, title and channel of a video you ask it to summarize. | Only after you enable it and add a key |
-| **Your sync target** | The library snapshot, written into your own cloud folder, WebDAV server or rclone remote. | While sync is on. A first launch on a machine with exactly one cloud client signed in turns it on by itself; Settings turns it off |
+| **Your sync target** | The library snapshot, written into your own cloud folder, WebDAV server or rclone remote. | While sync is on. Until you have saved a sync setting of your own, each launch looks for a signed-in cloud client, and if it finds exactly one it turns sync on for it. Saving **Off** in Settings ends that |
 
 Signing in to YouTube is optional. It is the one place a web view is used
 (Google's own sign-in page), and while you are signed in, the requests that

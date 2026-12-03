@@ -25,10 +25,17 @@ setup — and it stores the *provider*, not a path, so the same choice means
 
 Because no path is stored, a second machine set to the same provider picks up the
 same file wherever that client mounts it (`~/Library/CloudStorage/…` on macOS, a
-drive letter on Windows). On a fresh install with exactly one cloud client
-signed in, Unlisted adopts it automatically on first launch and syncs; otherwise
-it is one click in Settings. **Sync automatically** runs a merge on launch and
+drive letter on Windows). **Sync automatically** runs a merge on launch and
 every five minutes after that, always pull → merge → push.
+
+Sync can turn itself on. Until a sync setting has been saved on a device, every
+launch looks for cloud clients signed in on the machine, and if it finds exactly
+one it adopts that client and syncs at once. That is what lets a second machine
+pick up your library with no setup, and it also means a library you built up
+before signing in to a cloud client is copied there at the next launch. Choose
+**Off** under Cross-device sync and save, and the check never runs again on that
+device. With no cloud client, or more than one, nothing is adopted and sync is
+one click in Settings.
 
 Folder mode still works for a network share or anything else that syncs, and
 WebDAV covers Nextcloud/ownCloud-style servers.
