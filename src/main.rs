@@ -25,7 +25,15 @@ fn main() -> eframe::Result<()> {
     // Before anything else, and before any thread: see `mend_path`.
     tools::mend_path();
     // Before anything opens the library: the folders still named RustTube.
-    rename::move_old_folders();
+    if let Err(message) = rename::move_old_folders() {
+        eprintln!("[unlisted] {message}");
+        rfd::MessageDialog::new()
+            .set_title("Unlisted")
+            .set_description(message)
+            .set_level(rfd::MessageLevel::Error)
+            .show();
+        return Ok(());
+    }
     // Draw the app into the titlebar area: the top bar becomes the window
     // chrome. The macOS traffic lights start hidden and are revealed when the
     // pointer comes near them; on Windows the OS cannot hide just the caption

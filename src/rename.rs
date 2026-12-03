@@ -4,9 +4,11 @@
 //! and the database file inside the library folder.
 //!
 //! A folder is moved only while the new one does not exist, so this runs once
-//! and never mixes two libraries. A move that cannot be a rename (another
-//! drive, a file held open) is a copy instead, and the old folder is left
-//! where it was.
+//! and never mixes two libraries. It is only ever a rename: the folders sit
+//! side by side, so a rename that fails means a file in the old one is held
+//! open, most likely by RustTube itself, and a copy of a library in use could
+//! miss what its write-ahead log still held. Startup then stops, with nothing
+//! created under the new name, and the next start tries again.
 
 use std::path::{Path, PathBuf};
 
@@ -36,21 +38,28 @@ fn session_folders() -> Option<(PathBuf, PathBuf)> {
     Some((base.join("RustTube"), base.join("Unlisted")))
 }
 
-/// Moves what RustTube left behind. Called first in `main`; a failure is
-/// printed and the app starts with whatever is in the new folders.
-pub fn move_old_folders() {
+/// Moves what RustTube left behind. Called first in `main`, which must not
+/// open the library when this fails: an empty library under the new name would
+/// stop the old one from ever moving.
+pub fn move_old_folders() -> Result<(), String> {
     for (old, new) in [data_folders(), session_folders()].into_iter().flatten() {
-        match move_folder(&old, &new) {
-            Ok(true) => eprintln!("[unlisted] moved {} to {}", old.display(), new.display()),
-            Ok(false) => {}
-            Err(err) => eprintln!("[unlisted] could not move {}: {err}", old.display()),
+        if move_folder(&old, &new).map_err(|err| cannot_move(&old, &err))? {
+            eprintln!("[unlisted] moved {} to {}", old.display(), new.display());
         }
     }
     if let Some((_, new)) = data_folders() {
-        if let Err(err) = rename_database(&new) {
-            eprintln!("[unlisted] could not rename the database in {}: {err}", new.display());
-        }
+        rename_database(&new).map_err(|err| cannot_move(&new.join("rusttube.db"), &err.to_string()))?;
     }
+    Ok(())
+}
+
+fn cannot_move(path: &Path, err: &str) -> String {
+    format!(
+        "Unlisted could not move your RustTube library from {} ({err}).\n\n\
+         Close RustTube if it is still running, then start Unlisted again. \
+         Nothing was changed.",
+        path.display()
+    )
 }
 
 /// Moves `old` to `new` when `new` does not exist yet. Whether anything moved.
@@ -61,33 +70,8 @@ fn move_folder(old: &Path, new: &Path) -> Result<bool, String> {
     if let Some(parent) = new.parent() {
         std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
-    if std::fs::rename(old, new).is_ok() {
-        return Ok(true);
-    }
-    // Copied beside the target first, so a copy cut short never looks like a
-    // finished folder to the next launch.
-    let staging = new.with_file_name(format!(
-        "{}.moving",
-        new.file_name().map(|name| name.to_string_lossy()).unwrap_or_default()
-    ));
-    let _ = std::fs::remove_dir_all(&staging);
-    copy_folder(old, &staging).map_err(|err| err.to_string())?;
-    std::fs::rename(&staging, new).map_err(|err| err.to_string())?;
+    std::fs::rename(old, new).map_err(|err| err.to_string())?;
     Ok(true)
-}
-
-fn copy_folder(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_folder(&entry.path(), &target)?;
-        } else {
-            std::fs::copy(entry.path(), &target)?;
-        }
-    }
-    Ok(())
 }
 
 /// `rusttube.db` and its journal files become `unlisted.db` and theirs, when
@@ -153,19 +137,6 @@ mod tests {
         let root = temp("none");
         assert_eq!(move_folder(&root.join("RustTube"), &root.join("Unlisted")), Ok(false));
         assert!(!root.join("Unlisted").exists());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_copy_lands_whole_and_keeps_the_original() {
-        let root = temp("copy");
-        let (old, staged) = (root.join("RustTube"), root.join("copy"));
-        std::fs::create_dir_all(old.join("session")).unwrap();
-        std::fs::write(old.join("session/cookies.txt"), b"c").unwrap();
-
-        copy_folder(&old, &staged).unwrap();
-        assert_eq!(std::fs::read(staged.join("session/cookies.txt")).unwrap(), b"c");
-        assert!(old.join("session/cookies.txt").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -2641,7 +2641,7 @@ impl App {
             .iter()
             .filter(|row| {
                 row.state == DownloadState::Done
-                    && downloads::can_open(Path::new(&row.file_path), &self.download_folder)
+                    && downloads::may_open(Path::new(&row.file_path), &self.download_folder)
             })
             .map(|row| row.id)
             .collect();
@@ -10511,7 +10511,7 @@ impl App {
                             }
                             if self.openable.contains(&row.id) && t::quiet_button(ui, "Open").clicked() {
                                 // Checked again: the list may be minutes old.
-                                if downloads::can_open(file, &self.download_folder) {
+                                if downloads::may_open(file, &self.download_folder) {
                                     downloads::open(file);
                                 } else {
                                     self.toast("That file is no longer there");

@@ -42,6 +42,16 @@ const ERROR_LENGTH: usize = 200;
 /// the user's profile on Windows, `Movies/Unlisted` in the home folder
 /// elsewhere.
 pub fn default_folder() -> PathBuf {
+    default_folder_named("Unlisted")
+}
+
+/// The default from before the app was renamed. Downloads saved there stay
+/// listed, and still open while the default folder is in use.
+fn old_default_folder() -> PathBuf {
+    default_folder_named("RustTube")
+}
+
+fn default_folder_named(name: &str) -> PathBuf {
     let (home, videos) = if cfg!(windows) {
         ("USERPROFILE", "Videos")
     } else {
@@ -51,7 +61,7 @@ pub fn default_folder() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
         .join(videos)
-        .join("Unlisted")
+        .join(name)
 }
 
 /// Why a video cannot be downloaded right now, for the menu entry to say.
@@ -238,6 +248,17 @@ pub fn can_open(file: &Path, folder: &Path) -> bool {
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| MEDIA_EXTENSIONS.iter().any(|known| extension.eq_ignore_ascii_case(known)));
     media && file.parent() == Some(folder) && file.is_file()
+}
+
+/// `can_open` for a download listed on the Downloads page while `folder` is
+/// the download folder: one saved in the old default folder still opens when
+/// the user never chose a folder of their own.
+pub fn may_open(file: &Path, folder: &Path) -> bool {
+    may_open_with(file, folder, &default_folder(), &old_default_folder())
+}
+
+fn may_open_with(file: &Path, folder: &Path, default: &Path, old_default: &Path) -> bool {
+    can_open(file, folder) || (folder == default && can_open(file, old_default))
 }
 
 /// The command that opens a file with its default app, or a folder in the file
@@ -736,6 +757,20 @@ mod tests {
         let error = prepare_folder(&folder, &temp_dir(&folder, 3)).unwrap_err();
         assert!(error.contains("cannot write to the download folder"), "{error}");
         assert!(error.contains(&folder.display().to_string()), "{error}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_download_in_the_old_default_folder_opens_only_while_the_default_is_in_use() {
+        let base = std::env::temp_dir().join(format!("unlisted-downloads-old-{}", uuid::Uuid::new_v4()));
+        let (default, old, chosen) = (base.join("Unlisted"), base.join("RustTube"), base.join("Chosen"));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("Me at the zoo.mp4"), b"video").unwrap();
+        std::fs::write(old.join("Setup.exe"), b"program").unwrap();
+
+        assert!(may_open_with(&old.join("Me at the zoo.mp4"), &default, &default, &old));
+        assert!(!may_open_with(&old.join("Setup.exe"), &default, &default, &old), "still media only");
+        assert!(!may_open_with(&old.join("Me at the zoo.mp4"), &chosen, &default, &old), "a chosen folder is the only one");
         let _ = std::fs::remove_dir_all(&base);
     }
 

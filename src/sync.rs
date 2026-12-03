@@ -80,6 +80,24 @@ pub struct SyncPreset {
     pub exists: bool,
 }
 
+/// The rclone folder to sync with. The folder the app picked for a remote was
+/// `<remote>:RustTube` before the rename and is `<remote>:Unlisted` now; an old
+/// pick is read as the new one, so an updated device and a fresh one meet in
+/// the same folder. A path the user typed is used as it is.
+fn rclone_target(saved: &str) -> String {
+    match saved.trim().trim_end_matches('/').strip_suffix(":RustTube") {
+        Some(remote) if !remote.is_empty() && !remote.contains(['/', ':']) => format!("{remote}:Unlisted"),
+        _ => saved.to_string(),
+    }
+}
+
+/// The folder the app picked for a remote before the rename, when `target` is
+/// the one it picks now.
+fn old_rclone_target(target: &str) -> Option<String> {
+    let remote = target.trim().trim_end_matches('/').strip_suffix(":Unlisted")?;
+    (!remote.is_empty() && !remote.contains(['/', ':'])).then(|| format!("{remote}:RustTube"))
+}
+
 impl SyncSettings {
     pub fn load(conn: &Connection) -> Self {
         let get = |key: &str| db::get_setting(conn, key).unwrap_or_default();
@@ -88,7 +106,7 @@ impl SyncSettings {
             mode: if mode.is_empty() { "off".into() } else { mode },
             cloud: get("sync_cloud"),
             folder: get("sync_folder"),
-            rclone: get("sync_rclone"),
+            rclone: rclone_target(&get("sync_rclone")),
             webdav_url: get("sync_webdav_url"),
             webdav_user: get("sync_webdav_user"),
             webdav_pass: get("sync_webdav_pass"),
@@ -437,16 +455,24 @@ async fn pull(settings: &SyncSettings, http: &Client) -> Result<Option<String>, 
             match webdav_get(settings, http, &file_url).await? {
                 Some(text) => Ok(Some(text)),
                 // An address naming its own file has no older name to try.
-                None if file_url.starts_with(&format!("{dir_url}/")) && file_url.ends_with(SNAPSHOT_NAME) => {
+                None if file_url == format!("{dir_url}/{SNAPSHOT_NAME}") => {
                     webdav_get(settings, http, &format!("{dir_url}/{OLD_SNAPSHOT_NAME}")).await
                 }
                 None => Ok(None),
             }
         }
-        "rclone" => match rclone_pull(&settings.rclone, SNAPSHOT_NAME).await? {
-            Some(text) => Ok(Some(text)),
-            None => rclone_pull(&settings.rclone, OLD_SNAPSHOT_NAME).await,
-        },
+        "rclone" => {
+            if let Some(text) = rclone_pull(&settings.rclone, SNAPSHOT_NAME).await? {
+                return Ok(Some(text));
+            }
+            if let Some(text) = rclone_pull(&settings.rclone, OLD_SNAPSHOT_NAME).await? {
+                return Ok(Some(text));
+            }
+            match old_rclone_target(&settings.rclone) {
+                Some(old) => rclone_pull(&old, OLD_SNAPSHOT_NAME).await,
+                None => Ok(None),
+            }
+        }
         _ => Err("Sync is turned off.".into()),
     }
 }
@@ -787,6 +813,16 @@ mod tests {
     #[test]
     fn rejects_empty_folder() {
         assert!(expand_path("   ").is_err());
+    }
+
+    #[test]
+    fn the_rclone_folder_the_app_picked_before_the_rename_is_read_as_the_new_one() {
+        assert_eq!(rclone_target("mega:RustTube"), "mega:Unlisted");
+        assert_eq!(rclone_target("MegaUnlisted:RustTube/"), "MegaUnlisted:Unlisted");
+        assert_eq!(rclone_target("mega:Backups/RustTube"), "mega:Backups/RustTube", "typed by the user");
+        assert_eq!(rclone_target("mega:Unlisted"), "mega:Unlisted");
+        assert_eq!(old_rclone_target("mega:Unlisted"), Some("mega:RustTube".to_string()));
+        assert_eq!(old_rclone_target("mega:Backups/Unlisted"), None);
     }
 
     /// A folder that only holds the file a device wrote while the app was

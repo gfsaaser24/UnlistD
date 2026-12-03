@@ -102,19 +102,24 @@ starts on a machine that ran RustTube, it moves what RustTube left behind:
 
 On macOS the library moves from `~/Library/Application Support/RustTube`, and
 on Linux from `~/.local/share/rusttube`. A folder moves only while the new one
-does not exist yet, so this happens once. When the folder cannot simply be
-renamed it is copied, and the old one stays where it was; delete it once
-Unlisted has opened your library.
+does not exist yet, so this happens once. If a folder cannot be moved, usually
+because RustTube is still running, Unlisted says so and does not start;
+nothing is changed, and starting it again after closing RustTube finishes the
+move.
 
 The sync file is now `Unlisted/unlisted-sync.json` in a cloud folder, and
 `unlisted-sync.json` everywhere else. A device that finds no file under the new
 name reads `RustTube/rusttube-sync.json` (or `rusttube-sync.json`) once, and
-its next sync writes the new name. A device still running RustTube keeps
+its next sync writes the new name. With rclone, the folder the app picked for a
+remote, `<remote>:RustTube`, becomes `<remote>:Unlisted`, so an updated device
+and a newly set up one use the same folder; a path you typed yourself is kept. A device still running RustTube keeps
 writing the old file and no longer sees changes from updated devices, so update
 every device.
 
-The installer replaces an install in `%LOCALAPPDATA%\Programs\RustTube` and its
-shortcuts with `%LOCALAPPDATA%\Programs\Unlisted`. Videos downloaded before the
-rename stay in `Videos\RustTube` and are still listed; new downloads go to
+The installer puts the program in `%LOCALAPPDATA%\Programs\Unlisted`. Once it
+has, it deletes the files and shortcuts the RustTube installer put in
+`%LOCALAPPDATA%\Programs\RustTube` and moves anything you added there, such as
+`ffmpeg.exe`, into the new folder. Videos downloaded before the rename stay in
+`Videos\RustTube` and still open from the Downloads page; new downloads go to
 `Videos\Unlisted` unless you chose a folder. The settings read from the
 environment for testing are now named `UNLISTED_` instead of `RUSTTUBE_`.
