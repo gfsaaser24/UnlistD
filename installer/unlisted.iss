@@ -35,8 +35,8 @@ AppVerName=Unlisted
 AppPublisher=Unlisted
 DefaultDirName={localappdata}\Programs\Unlisted
 ; An install from before the rename lives in Programs\RustTube. Install into
-; the new folder instead of the one Windows remembers for this AppId; the
-; [Code] section below clears the old one once the new one is in place.
+; the new folder instead of the one Windows remembers for this AppId. The old
+; folder and its shortcuts are left for the user to delete.
 UsePreviousAppDir=no
 DisableDirPage=yes
 DisableProgramGroupPage=yes
@@ -66,61 +66,3 @@ Name: "{autodesktop}\Unlisted"; Filename: "{app}\Unlisted.exe"; WorkingDir: "{ap
 
 [Run]
 Filename: "{app}\Unlisted.exe"; Description: "{cm:LaunchProgram,Unlisted}"; Flags: nowait postinstall skipifsilent
-
-[Code]
-// An install made while the app was called RustTube sits in a fixed folder,
-// Programs\RustTube, with RustTube shortcuts. Once the new files are in place,
-// what that installer put there is deleted, and anything the user added (such
-// as ffmpeg.exe, which the README says to put beside the program) is moved
-// into the new folder. Nothing happens if Setup fails before this step, and a
-// folder inside the old one is left where it is.
-
-function OwnedByOldInstaller(Name: String): Boolean;
-var
-  Lower: String;
-begin
-  Lower := Lowercase(Name);
-  Result := (Lower = 'rusttube.exe') or (Lower = 'rusttube.ico') or
-    (Lower = 'libmpv-2.dll') or (Lower = 'webview2loader.dll') or
-    (Lower = 'yt-dlp.exe') or (Lower = 'rclone.exe') or
-    (Lower = 'lucide-license.txt') or (Lower = 'rclone-licence.txt') or
-    (Lower = 'libgcc_s_seh-1.dll') or (Lower = 'libstdc++-6.dll') or
-    (Lower = 'libwinpthread-1.dll') or
-    (Lower = 'unins000.exe') or (Lower = 'unins000.dat');
-end;
-
-procedure ClearOldInstall();
-var
-  OldDir, NewDir: String;
-  FindRec: TFindRec;
-begin
-  OldDir := ExpandConstant('{localappdata}\Programs\RustTube');
-  NewDir := ExpandConstant('{app}');
-  DeleteFile(ExpandConstant('{autoprograms}\RustTube.lnk'));
-  DeleteFile(ExpandConstant('{autodesktop}\RustTube.lnk'));
-  if (not DirExists(OldDir)) or (CompareText(OldDir, NewDir) = 0) then
-    Exit;
-  if FindFirst(OldDir + '\*', FindRec) then
-  begin
-    try
-      repeat
-        if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0 then
-        begin
-          if OwnedByOldInstaller(FindRec.Name) then
-            DeleteFile(OldDir + '\' + FindRec.Name)
-          else if not FileExists(NewDir + '\' + FindRec.Name) then
-            RenameFile(OldDir + '\' + FindRec.Name, NewDir + '\' + FindRec.Name);
-        end;
-      until not FindNext(FindRec);
-    finally
-      FindClose(FindRec);
-    end;
-  end;
-  RemoveDir(OldDir);
-end;
-
-procedure CurStepChanged(CurStep: TSetupStep);
-begin
-  if CurStep = ssPostInstall then
-    ClearOldInstall();
-end;
