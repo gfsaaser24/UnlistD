@@ -55,19 +55,20 @@ in, and `rusttube.exe` does not start without it. The `webview2-com-sys` crate
 ships it, and the build puts a copy under
 `target\x86_64-pc-windows-gnu\<profile>\build`, where `run` finds it. A
 Windows release zip needs it beside the exe as well.
-Use `-Sandbox` for test launches: it points the app at a throwaway profile,
-because a launch on a machine with exactly one cloud client's folder, in a
-profile that has no sync setting saved, turns on cloud sync and writes into
-that cloud folder.
+Use `-Sandbox` for test launches. A launch in a profile that has no sync
+setting saved adopts a cloud client when it sees exactly one, pulls that
+library in and writes a merged snapshot back, so a test launch in your own
+profile can touch your real library. `-Sandbox` prevents that in two ways:
 
-The sandbox hides the cloud folders that live in your user profile, OneDrive
-among them. It does not hide a cloud client mounted as a drive: Google Drive
-(any drive letter holding `My Drive`) and pCloud (`P:`) are still found. If one
-of those is the only provider on the machine, a fresh sandbox profile adopts
-it, pulls your real library in and writes a merged snapshot back. Disconnect
-those drives before a sandbox launch that must stay apart from your library, or
-save **Off** under Cross-device sync in the sandbox profile once; that setting
-stays with the profile.
+- It points the app at a throwaway profile under the dependency folder, which
+  hides the cloud folders that live in your user profile, OneDrive among them.
+- It starts that profile with sync set to off (`RUSTTUBE_SET=sync_mode=off`),
+  so the app adopts nothing. This is what covers a cloud client mounted as a
+  drive, which the profile folders do not hide: Google Drive (any drive letter
+  holding `My Drive`) and pCloud (`P:`).
+
+To test sync itself in the sandbox, set it in `RUSTTUBE_SET` yourself, for
+example `sync_mode=folder`; your own value is applied after the script's.
 
 Every pull request, and every push to `main`, runs the same build and the full
 test suite on a Windows runner (`.github/workflows/ci.yml`). The workflow can
