@@ -137,7 +137,9 @@ enum Msg {
     /// The models a provider listed for the model picker.
     AiModels(crate::summary::Provider, String, Result<Vec<crate::summary::ModelInfo>, String>),
     /// The answer in a video's chat; it is already stored when it arrives.
-    ChatReply(String, u64, crate::summary::Provider, Result<String, String>),
+    /// The video, the conversation that asked, who answered (as
+    /// `summary::SummaryConfig::chat_owner` names it), and the answer.
+    ChatReply(String, u64, String, Result<String, String>),
     Stream(String, u32, Result<Resolved, stream::NoStream>),
     /// What some of the channels of a feed refresh answered.
     FeedBatch(Vec<(String, Result<ChannelFeed, String>)>),
@@ -4915,11 +4917,11 @@ impl App {
                 self.ctx.request_repaint();
             }
             Msg::AiTest(result) => self.ai_test = loaded(result),
-            Msg::ChatReply(id, conversation, provider, result) => {
+            Msg::ChatReply(id, conversation, owner, result) => {
                 if self.chat_waiting.get(&id) == Some(&conversation) {
                     self.chat_waiting.remove(&id);
                     let answer = result.map(|text| db::ChatMessage {
-                        provider: provider.id().into(),
+                        provider: owner,
                         role: "assistant".into(),
                         content: text,
                     });
@@ -9726,17 +9728,17 @@ impl App {
             });
             ui.add_space(6.0);
         }
-        let current = self.settings.ai_provider;
-        if self.chat.iter().any(|turn| turn.provider != current.id()) {
-            ui.label(
-                RichText::new(format!(
-                    "Turns asked of another provider stay here and are not sent to {}.",
-                    current.label()
-                ))
-                .size(11.0)
-                .color(t::dim_2()),
-            );
-            ui.add_space(4.0);
+        // Only while a chat has turns does the notice need its destination.
+        if !self.chat.is_empty() {
+            let current = crate::summary::chat_owner(self.settings.ai_provider, &self.settings.ai_endpoint);
+            if self.chat.iter().any(|turn| turn.provider != current) {
+                ui.label(
+                    RichText::new("Turns asked of another provider or address stay here and are not sent to this one.")
+                        .size(11.0)
+                        .color(t::dim_2()),
+                );
+                ui.add_space(4.0);
+            }
         }
         let mut send = false;
         ui.horizontal(|ui| {
@@ -9761,11 +9763,11 @@ impl App {
                     Some(Ok(())) => {
                         self.chat.clear();
                         self.chat_error = None;
+                        self.chat_waiting.remove(&card.id);
+                        *self.chat_conversation.entry(card.id.clone()).or_default() += 1;
                     }
                     _ => self.chat_error = Some("Couldn’t clear this chat; it is still saved.".into()),
                 }
-                self.chat_waiting.remove(&card.id);
-                *self.chat_conversation.entry(card.id.clone()).or_default() += 1;
             }
         });
         if self.chat_waiting.contains_key(&card.id) {
@@ -9894,12 +9896,12 @@ impl App {
             self.open_settings(SettingsLink::AiSummaries);
             return;
         };
-        // Only the turns asked of this provider go back to it: a chat begun
-        // with another one, a local server say, is not sent somewhere new.
-        let provider = config.provider;
-        let history: Vec<db::ChatMessage> =
-            self.chat.iter().filter(|turn| turn.provider == provider.id()).cloned().collect();
-        let turn = db::ChatMessage { provider: provider.id().into(), role: "user".into(), content: request.clone() };
+        // Only the turns asked of this destination go back to it: a chat begun
+        // with another provider, or another custom address such as a local
+        // server, is not sent somewhere new.
+        let owner = crate::summary::chat_owner(config.provider, &config.endpoint);
+        let history: Vec<db::ChatMessage> = self.chat.iter().filter(|turn| turn.provider == owner).cloned().collect();
+        let turn = db::ChatMessage { provider: owner.clone(), role: "user".into(), content: request.clone() };
         if !matches!(self.with_db(|conn| db::add_chat_message(conn, &card.id, &turn)), Some(Ok(()))) {
             self.chat_error = Some("Couldn’t save your message, so it was not sent.".into());
             return;
@@ -9913,7 +9915,7 @@ impl App {
         let (id, title, channel) = (card.id.clone(), card.title.clone(), card.channel_name.clone());
         self.spawn(async move {
             let result = crate::summary::chat(&youtube, &config, &id, &title, &channel, &history, &request).await;
-            Msg::ChatReply(id, conversation, provider, result)
+            Msg::ChatReply(id, conversation, owner, result)
         });
     }
 

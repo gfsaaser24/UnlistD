@@ -285,6 +285,15 @@ pub async fn chat(
     complete(config, messages(title, channel, &transcript, recent(history), request), ANSWER_TOKENS).await
 }
 
+/// Who a chat turn was asked of: the provider, and for a custom one its
+/// address too, so a chat held with one server is never sent to another.
+pub fn chat_owner(provider: Provider, endpoint: &str) -> String {
+    match provider {
+        Provider::Custom => format!("custom {}", endpoint.trim().trim_end_matches('/')),
+        named => named.id().to_string(),
+    }
+}
+
 /// The part of a long conversation that is sent: the latest turns, up to this
 /// many characters, so a chat that has gone on keeps fitting the model.
 const HISTORY_LIMIT: usize = 40_000;
@@ -295,7 +304,7 @@ fn recent(history: &[db::ChatMessage]) -> &[db::ChatMessage] {
     let mut size = 0;
     let mut start = history.len();
     for (index, turn) in history.iter().enumerate().rev() {
-        size += turn.content.len();
+        size += turn.content.chars().count();
         if size > HISTORY_LIMIT {
             break;
         }
@@ -782,6 +791,20 @@ mod tests {
 
     fn turn(role: &str, content: &str) -> db::ChatMessage {
         db::ChatMessage { provider: "groq".into(), role: role.into(), content: content.into() }
+    }
+
+    #[test]
+    fn a_custom_chat_belongs_to_its_address() {
+        assert_eq!(chat_owner(Provider::Groq, "http://ignored"), "groq");
+        assert_eq!(chat_owner(Provider::Custom, " http://localhost:11434/v1/ "), "custom http://localhost:11434/v1");
+        assert_ne!(chat_owner(Provider::Custom, "http://localhost:11434/v1"), chat_owner(Provider::Custom, "https://hosted.example/v1"));
+    }
+
+    #[test]
+    fn the_history_limit_counts_characters_not_bytes() {
+        let wide = "é".repeat(HISTORY_LIMIT / 2 + 1);
+        let history = [turn("user", &wide), turn("assistant", "ok")];
+        assert_eq!(recent(&history).len(), 2, "under the limit in characters, over it in bytes");
     }
 
     #[test]

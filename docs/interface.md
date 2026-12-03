@@ -122,7 +122,8 @@ transcript, since the provider remembers nothing between requests. Each
 video's chat is kept in the local database, so it is there when you come back;
 **Clear** deletes it. Chats, like summaries and notes, stay on this device and
 are never synced or exported. A chat is only ever sent back to the provider it was
-asked of: switch provider and the earlier turns stay on screen but are not
+asked of, and with Custom to the same address: switch either and the earlier
+turns stay on screen but are not
 sent to the new one. A long chat sends its latest turns, up to 40,000
 characters, with the transcript.
 
