@@ -89,8 +89,10 @@ jobs:
 
       - name: Compose release notes
         run: |
-          prev=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)
-          range="${prev:+$prev..}$TAG"
+          # HEAD, not the tag: a release started by hand has no tag yet, and
+          # the release step creates it on this commit.
+          prev=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)
+          range="${prev:+$prev..}HEAD"
           {
             echo 'Native macOS and Windows builds of UnlistD, with libmpv, yt-dlp and rclone bundled.'
             echo
@@ -107,6 +109,8 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG }}
+          # A new tag goes on the commit that was built, not the default branch.
+          target_commitish: ${{ github.sha }}
           name: UnlistD ${{ env.TAG }}
           body_path: release-notes.md
           generate_release_notes: true
@@ -273,6 +277,8 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG }}
+          # A new tag goes on the commit that was built, not the default branch.
+          target_commitish: ${{ github.sha }}
           name: UnlistD ${{ env.TAG }}
           body_path: release-notes.md
           generate_release_notes: true
