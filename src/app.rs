@@ -1170,6 +1170,11 @@ struct Backend {
     speed: f64,
     muted: bool,
     quality: Quality,
+    /// The last seek sent since a stream was loaded. A stream reopened while
+    /// it plays starts there when the user moved it during the lookup: the
+    /// player may not have reported that position yet, and reports `0:00` as
+    /// not started.
+    last_seek: Option<f64>,
 }
 
 impl Backend {
@@ -1192,6 +1197,7 @@ impl Backend {
             speed: speed.clamp(0.25, 4.0),
             muted,
             quality,
+            last_seek: None,
         };
         backend.embedded.set_speed(backend.speed);
         backend.embedded.set_muted(backend.muted);
@@ -1302,6 +1308,7 @@ impl Backend {
     }
 
     fn load(&mut self, video: &str, audio: Option<&str>, video_id: &str, start_at: f64) {
+        self.last_seek = None;
         if self.is_external() {
             self.ensure_external();
             if let Some(external) = &mut self.external {
@@ -1348,6 +1355,7 @@ impl Backend {
     }
 
     fn seek_to(&mut self, seconds: f64) {
+        self.last_seek = Some(seconds);
         if self.is_external() {
             if let Some(external) = &mut self.external {
                 external.seek_to(seconds);
@@ -4644,6 +4652,7 @@ impl App {
         let _ = self.with_db(|conn| db::set_setting(conn, "quality", quality.setting()));
         if let Some(card) = self.find_card(&now.video_id) {
             self.flush_watch();
+            self.player.last_seek = None;
             self.streams.clear_cache(&card.id);
             self.pending_play = Some(PendingPlay {
                 card: card.clone(),
@@ -4705,6 +4714,7 @@ impl App {
         };
         let height = self.player.quality.height();
         self.flush_watch();
+        self.player.last_seek = None;
         self.streams.clear_cache(&card.id);
         self.pending_play = Some(PendingPlay { card: card.clone(), start_at: position, height, restore_pause, reopen: true });
         self.resolve(&card.id, height, stream::Intent::Play);
@@ -5010,10 +5020,10 @@ impl App {
                         if waiting {
                             if let Some(pending) = self.pending_play.take() {
                                 // A seek made while the new addresses were
-                                // fetched is kept.
+                                // fetched is kept; without one, the video
+                                // goes on from where it has played to.
                                 let snapshot = self.player.snapshot();
-                                let start_at =
-                                    if pending.reopen && snapshot.started { snapshot.position } else { pending.start_at };
+                                let start_at = arrival_start(&pending, self.player.last_seek, snapshot);
                                 self.load_stream(&pending.card.id, &stream, start_at);
                                 if pending.restore_pause {
                                     self.player.set_paused(true);
@@ -8935,7 +8945,10 @@ impl App {
             if let Some(next) = self.queue.get(index).cloned().filter(|next| !self.away_refuses(&next.id)) {
                 self.queue.remove(index);
                 self.persist_queue();
-                // Started before the page is left, as in open_without_motion.
+                // Started before the page is left, as in open_without_motion,
+                // and after any card still flying open is called off, whose
+                // cancelling would stop this one too.
+                self.cancel_opening();
                 if self.attempted.as_deref() != Some(next.id.as_str()) {
                     self.start_playback(&next);
                 }
@@ -15347,9 +15360,55 @@ fn watch_progress(live: bool, duration_hint: i64, position: f64, reported: f64) 
     }
 }
 
+/// Where a looked-up stream starts. A first start uses its own start point;
+/// a video reopened while it plays (a quality change, a stalled picture) goes
+/// to a seek made during the lookup, else on from where it has played to.
+fn arrival_start(pending: &PendingPlay, last_seek: Option<f64>, snapshot: crate::embed::Snapshot) -> f64 {
+    match (pending.reopen, last_seek) {
+        (false, _) => pending.start_at,
+        (true, Some(seek)) => seek,
+        (true, None) if snapshot.started => snapshot.position,
+        (true, None) => pending.start_at,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reopening(reopen: bool) -> PendingPlay {
+        PendingPlay {
+            card: App::stored_card("abc", "", "", "", 0),
+            start_at: 120.0,
+            height: 1080,
+            restore_pause: false,
+            reopen,
+        }
+    }
+
+    fn played_to(position: f64) -> crate::embed::Snapshot {
+        crate::embed::Snapshot { position, started: position > 0.0, ..Default::default() }
+    }
+
+    #[test]
+    fn a_reopened_stream_keeps_a_seek_made_while_it_was_looked_up() {
+        assert_eq!(arrival_start(&reopening(true), Some(300.0), played_to(130.0)), 300.0);
+        // 0:00 reads as not started, and the seek still wins.
+        assert_eq!(arrival_start(&reopening(true), Some(0.0), played_to(0.0)), 0.0);
+        // The seek sent, its position not reported yet.
+        assert_eq!(arrival_start(&reopening(true), Some(45.0), played_to(130.0)), 45.0);
+    }
+
+    #[test]
+    fn a_reopened_stream_without_a_seek_goes_on_from_where_it_played_to() {
+        assert_eq!(arrival_start(&reopening(true), None, played_to(130.0)), 130.0);
+        assert_eq!(arrival_start(&reopening(true), None, played_to(0.0)), 120.0);
+    }
+
+    #[test]
+    fn a_first_start_uses_its_own_start_point() {
+        assert_eq!(arrival_start(&reopening(false), Some(300.0), played_to(130.0)), 120.0);
+    }
 
     fn memory_library() -> Mutex<Connection> {
         let conn = Connection::open_in_memory().expect("open");
