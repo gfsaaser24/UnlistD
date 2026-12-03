@@ -119,5 +119,9 @@ switch ($Action) {
     }
 }
 } finally {
-    foreach ($name in $touched) { [Environment]::SetEnvironmentVariable($name, $before[$name], "Process") }
+    # A variable that was not set is removed again, not left set to empty.
+    foreach ($name in $touched) {
+        if ($null -eq $before[$name]) { Remove-Item "Env:$name" -ErrorAction SilentlyContinue }
+        else { Set-Item "Env:$name" $before[$name] }
+    }
 }
