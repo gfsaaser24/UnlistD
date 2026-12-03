@@ -31,7 +31,7 @@ jobs:
       - name: Releases are started from main
         if: github.event_name == 'workflow_dispatch' && github.ref != format('refs/heads/{0}', github.event.repository.default_branch)
         run: |
-          echo "Start the release from ${{ github.event.repository.default_branch }}, not ${{ github.ref_name }}."
+          echo "Start the release from the default branch."
           exit 1
 
       - uses: actions/checkout@v4
@@ -134,7 +134,7 @@ jobs:
       - name: Releases are started from main
         if: github.event_name == 'workflow_dispatch' && github.ref != format('refs/heads/{0}', github.event.repository.default_branch)
         run: |
-          Write-Host "Start the release from ${{ github.event.repository.default_branch }}, not ${{ github.ref_name }}."
+          Write-Host "Start the release from the default branch."
           exit 1
 
       - uses: actions/checkout@v4
