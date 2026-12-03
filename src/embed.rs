@@ -525,7 +525,10 @@ impl Player {
             *stalled = None;
         }
         if let Ok(mut resume) = inner.resume.lock() {
-            *resume = if start_at >= 5.0 { Some(start_at) } else { None };
+            // Any point past the start: the app has already decided whether a
+            // stored resume point is worth using, and a seek or timestamp in
+            // the first seconds is meant exactly.
+            *resume = if start_at > 0.0 { Some(start_at) } else { None };
         }
         if let Ok(mut pending) = inner.pending_audio.lock() {
             *pending = audio.map(str::to_string);
