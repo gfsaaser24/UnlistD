@@ -1396,6 +1396,22 @@ impl Backend {
         }
     }
 
+    /// Where the embedded picture stalled, once. The external player's
+    /// window is its own, so it has none.
+    fn take_stall(&self) -> Option<f64> {
+        if self.is_external() {
+            None
+        } else {
+            self.embedded.take_stall()
+        }
+    }
+
+    fn reopen(&self, position: f64) {
+        if !self.is_external() {
+            self.embedded.reopen(position);
+        }
+    }
+
     fn take_error(&mut self) -> Option<String> {
         if self.is_external() {
             self.external
@@ -4287,6 +4303,9 @@ impl App {
     /// Start a video at a specific second, used by timestamped notes. `None`
     /// keeps the usual resume point.
     fn start_playback_at(&mut self, card: &VideoCard, at: Option<f64>) {
+        if self.away_refuses(&card.id) {
+            return;
+        }
         self.flush_watch();
         self.opened = Some(card.clone());
         self.live_id = card.live.then(|| card.id.clone());
@@ -4326,6 +4345,9 @@ impl App {
         // Hover prefetch usually has this ready, so the load goes out at once.
         let height = self.player.quality.height();
         if let Some(stream) = self.streams.get(&card.id, height) {
+            // A stream still on its way for the video before must not replace
+            // this one when it arrives.
+            self.pending_play = None;
             self.load_stream(&card.id, &stream, start_at);
         } else {
             self.pending_play = Some(PendingPlay {
@@ -4663,6 +4685,25 @@ impl App {
         self.backfill_avatars();
     }
 
+    /// The picture froze while the sound played on: the video's stream
+    /// addresses most likely stopped answering. Fetches fresh ones and reopens
+    /// the video where it was, the way a quality change does; a video that
+    /// cannot be found again reopens the addresses mpv already has.
+    fn recover_stall(&mut self, position: f64, restore_pause: bool) {
+        let Some(now) = self.player.now().cloned() else {
+            return;
+        };
+        let Some(card) = self.find_card(&now.video_id) else {
+            self.player.reopen(position);
+            return;
+        };
+        let height = self.player.quality.height();
+        self.flush_watch();
+        self.streams.clear_cache(&card.id);
+        self.pending_play = Some(PendingPlay { card: card.clone(), start_at: position, height, restore_pause });
+        self.resolve(&card.id, height, stream::Intent::Play);
+    }
+
     fn account_watch(&mut self) {
         if !self.player.is_active() {
             return;
@@ -4673,6 +4714,10 @@ impl App {
             self.watch_acc += delta;
         }
         self.last_pos = snapshot.position;
+
+        if let Some(position) = self.player.take_stall() {
+            self.recover_stall(position, snapshot.paused);
+        }
 
         if let Some(deadline) = self.sleep_deadline {
             if Instant::now() >= deadline {
@@ -4949,7 +4994,10 @@ impl App {
                     .pending_play
                     .as_ref()
                     .map(|pending| pending.card.id == id && pending.height == height)
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    // The player still waits for this video: one stopped or
+                    // replaced since must not start playing again unseen.
+                    && self.player.now().is_some_and(|now| now.video_id == id);
                 match result {
                     Ok(stream) => {
                         self.streams.store(&id, height, stream.clone());
@@ -6212,7 +6260,7 @@ impl App {
     /// this same frame, so the animation covers the load instead of adding to
     /// it, and the watch page is not drawn until the card has arrived.
     fn begin_open(&mut self, card: VideoCard, from: Rect) {
-        if self.opening.is_some() || self.closing.is_some() {
+        if self.opening.is_some() || self.closing.is_some() || self.away_refuses(&card.id) {
             return;
         }
         // A stale rect from the previous video would send Back somewhere odd
@@ -6269,6 +6317,9 @@ impl App {
     /// Open a video with no card-to-player motion. Playback still starts from
     /// the card, before the details arrive.
     fn open_without_motion(&mut self, card: &VideoCard) {
+        if self.away_refuses(&card.id) {
+            return;
+        }
         // Navigate first: leaving one watch page for another stops the player,
         // which would kill a stream started before it.
         self.navigate(Route::Watch(card.id.clone()));
@@ -6303,6 +6354,7 @@ impl App {
             self.invalidate_pending_detail();
             if open.started_playback && self.player.is_active() {
                 self.player.stop();
+                self.pending_play = None;
                 self.attempted = None;
                 self.last_pos = 0.0;
                 self.watch_acc = 0.0;
@@ -8872,7 +8924,7 @@ impl App {
             self.persist_queue();
         }
         if let Some(index) = play {
-            if let Some(next) = self.queue.get(index).cloned() {
+            if let Some(next) = self.queue.get(index).cloned().filter(|next| !self.away_refuses(&next.id)) {
                 self.queue.remove(index);
                 self.persist_queue();
                 self.navigate(Route::Watch(next.id.clone()));
@@ -9108,6 +9160,9 @@ impl App {
     /// Opens a video from the notes, at `at` seconds or its resume point. The
     /// video already playing just seeks.
     fn open_video_at(&mut self, card: &VideoCard, at: Option<f64>) {
+        if self.away_refuses(&card.id) {
+            return;
+        }
         let playing = self.player.now().is_some_and(|now| now.video_id == card.id);
         if playing && self.route == Route::Watch(card.id.clone()) {
             if let Some(seconds) = at {
@@ -11388,7 +11443,7 @@ impl App {
         });
         ui.add_space(10.0);
 
-        if play_all {
+        if play_all && !self.away_refuses(&playlist.videos[0].id) {
             self.queue = playlist.videos.iter().skip(1).cloned().collect();
             self.persist_queue();
             let first = playlist.videos[0].clone();
