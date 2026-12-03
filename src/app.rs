@@ -1730,15 +1730,17 @@ pub struct App {
     summary_open: bool,
     /// What the user asks of the video, typed under Summarize.
     ai_prompt: String,
-    /// The conversation about one video: its id, its turns as stored, whether
-    /// an answer is on its way, and why the last request failed.
+    /// The conversation on screen: its video, its turns as stored, and why
+    /// the last request failed.
     chat_for: String,
     chat: Vec<db::ChatMessage>,
-    chat_waiting: bool,
     chat_error: Option<String>,
-    /// Counts Clear presses. An answer asked for before the last one belongs
-    /// to a conversation that is gone, and is neither shown nor stored.
-    chat_epoch: u64,
+    /// Each video whose chat has an answer on its way, with the conversation
+    /// it was asked in. A video's conversation number goes up at Clear, and
+    /// an answer from an earlier one is neither shown nor stored. One answer
+    /// at a time per video keeps the turns in the order they were asked.
+    chat_waiting: HashMap<String, u64>,
+    chat_conversation: HashMap<String, u64>,
     notes: Load<Vec<db::VideoNote>>,
     notes_for: String,
     note_draft: String,
@@ -2108,9 +2110,9 @@ impl App {
             ai_prompt: String::new(),
             chat_for: String::new(),
             chat: Vec::new(),
-            chat_waiting: false,
             chat_error: None,
-            chat_epoch: 0,
+            chat_waiting: HashMap::new(),
+            chat_conversation: HashMap::new(),
             notes: Load::Idle,
             notes_for: String::new(),
             note_draft: String::new(),
@@ -4913,13 +4915,13 @@ impl App {
                 self.ctx.request_repaint();
             }
             Msg::AiTest(result) => self.ai_test = loaded(result),
-            Msg::ChatReply(id, epoch, result) => {
-                if epoch == self.chat_epoch {
+            Msg::ChatReply(id, conversation, result) => {
+                if self.chat_waiting.get(&id) == Some(&conversation) {
+                    self.chat_waiting.remove(&id);
                     if let Ok(text) = &result {
                         let _ = self.with_db(|conn| db::add_chat_message(conn, &id, "assistant", text));
                     }
                     if self.chat_for == id {
-                        self.chat_waiting = false;
                         match result {
                             Ok(text) => {
                                 self.chat.push(db::ChatMessage { role: "assistant".into(), content: text });
@@ -9698,7 +9700,6 @@ impl App {
         if self.chat_for != card.id {
             self.chat_for = card.id.clone();
             self.chat = self.with_db(|conn| db::chat_messages(conn, &card.id)).unwrap_or_default();
-            self.chat_waiting = false;
             self.chat_error = None;
         }
         ui.add_space(10.0);
@@ -9734,18 +9735,23 @@ impl App {
                     .desired_width((ui.available_width() - 140.0).max(160.0)),
             );
             let enter = field.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter) && input.modifiers.command);
-            if (t::quiet_button(ui, "Ask").clicked() || enter) && !self.chat_waiting {
+            let waiting = self.chat_waiting.contains_key(&card.id);
+            if (t::quiet_button(ui, "Ask").clicked() || enter) && !waiting {
                 send = true;
             }
             if !self.chat.is_empty() && t::quiet_button(ui, "Clear").clicked() {
-                let _ = self.with_db(|conn| db::clear_chat(conn, &card.id));
-                self.chat.clear();
-                self.chat_error = None;
-                self.chat_waiting = false;
-                self.chat_epoch += 1;
+                match self.with_db(|conn| db::clear_chat(conn, &card.id)) {
+                    Some(Ok(())) => {
+                        self.chat.clear();
+                        self.chat_error = None;
+                    }
+                    _ => self.chat_error = Some("Couldn’t clear this chat; it is still saved.".into()),
+                }
+                self.chat_waiting.remove(&card.id);
+                *self.chat_conversation.entry(card.id.clone()).or_default() += 1;
             }
         });
-        if self.chat_waiting {
+        if self.chat_waiting.contains_key(&card.id) {
             ui.horizontal(|ui| {
                 t::spinner(ui);
                 ui.label(RichText::new("Thinking…").size(11.0).color(t::dim_2()));
@@ -9872,17 +9878,20 @@ impl App {
             return;
         };
         let history = self.chat.clone();
-        let _ = self.with_db(|conn| db::add_chat_message(conn, &card.id, "user", &request));
+        if !matches!(self.with_db(|conn| db::add_chat_message(conn, &card.id, "user", &request)), Some(Ok(()))) {
+            self.chat_error = Some("Couldn’t save your message, so it was not sent.".into());
+            return;
+        }
         self.chat.push(db::ChatMessage { role: "user".into(), content: request.clone() });
         self.ai_prompt.clear();
-        self.chat_waiting = true;
+        let conversation = self.chat_conversation.get(&card.id).copied().unwrap_or_default();
+        self.chat_waiting.insert(card.id.clone(), conversation);
         self.chat_error = None;
         let youtube = self.youtube.clone();
-        let epoch = self.chat_epoch;
         let (id, title, channel) = (card.id.clone(), card.title.clone(), card.channel_name.clone());
         self.spawn(async move {
             let result = crate::summary::chat(&youtube, &config, &id, &title, &channel, &history, &request).await;
-            Msg::ChatReply(id, epoch, result)
+            Msg::ChatReply(id, conversation, result)
         });
     }
 
@@ -12204,9 +12213,8 @@ impl App {
     /// "Browse models": the provider's own list, searchable, and a click puts
     /// the model in the Model field.
     fn ai_model_picker(&mut self, ui: &mut Ui, provider: crate::summary::Provider) {
-        let endpoint = self.settings.ai_endpoint.trim().to_string();
         let shown = matches!(&self.ai_models, Some((listed, at, _)) if *listed == provider
-            && (provider.endpoint().is_some() || *at == endpoint));
+            && (provider.endpoint().is_some() || at == self.settings.ai_endpoint.trim()));
         ui.horizontal(|ui| {
             let label = if shown { "Refresh models" } else { "Browse models" };
             if t::quiet_button(ui, label).clicked() {
