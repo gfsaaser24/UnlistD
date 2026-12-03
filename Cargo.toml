@@ -3,8 +3,10 @@ name = "rusttube"
 version = "0.3.15"
 edition = "2021"
 rust-version = "1.88"
-description = "A native YouTube client with cross-device cloud sync"
+description = "Unlisted: a native YouTube client with a local library and cross-device cloud sync"
 license = "AGPL-3.0-only"
+repository = "https://github.com/gfsaaser24/RustTube"
+readme = "README.md"
 build = "build.rs"
 
 # The app is still the default member, so a bare `cargo build` builds what it

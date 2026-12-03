@@ -1,12 +1,23 @@
-RustTube
+Unlisted (formerly RustTube)
 
-RustTube as a whole is distributed under the GNU Affero General Public License,
+Unlisted as a whole is distributed under the GNU Affero General Public License,
 version 3 only (AGPL-3.0-only). The licence text is in LICENSE.
 
-It is version 3 only because RustTube contains code ported from tubetui, which
-is licensed under AGPL-3.0-only. The parts written for RustTube are offered
+It is version 3 only because Unlisted contains code ported from tubetui, which
+is licensed under AGPL-3.0-only. The parts written for Unlisted are offered
 under AGPL-3.0-or-later. Each source file in crates/youtube names its licence
 in an SPDX-License-Identifier line at the top.
+
+
+The app this began as
+---------------------
+
+RustTube
+  https://github.com/throwin5s/RustTube
+  Licence: AGPL-3.0
+
+  Unlisted was forked from RustTube and keeps its embedded player, local
+  library, cloud sync and statistics as its base.
 
 
 Code ported from other projects
