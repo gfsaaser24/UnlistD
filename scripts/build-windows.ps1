@@ -48,7 +48,7 @@ foreach ($need in @("mingw64\bin\gcc.exe", "libmpv\libmpv.dll.a", "libmpv\libmpv
 # Everything set below is undone at the end, so a second call from the same
 # shell starts from the real profile and PATH again.
 $touched = "PATH", "LIBMPV_DIR", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOME",
-    "OneDrive", "OneDriveConsumer", "OneDriveCommercial"
+    "OneDrive", "OneDriveConsumer", "OneDriveCommercial", "RUSTTUBE_SET"
 $before = @{}
 foreach ($name in $touched) { $before[$name] = [Environment]::GetEnvironmentVariable($name, "Process") }
 
@@ -108,11 +108,20 @@ switch ($Action) {
             $env:USERPROFILE = $profileRoot
             $env:HOME = $profileRoot
             Remove-Item Env:OneDrive, Env:OneDriveConsumer, Env:OneDriveCommercial -ErrorAction SilentlyContinue
+            # The profile folders hide OneDrive, but not a cloud client mounted as
+            # a drive (Google Drive, pCloud). A profile with a sync mode saved is
+            # never given one by the app, so the sandbox starts with sync off. It
+            # goes first, so a tester's own RUSTTUBE_SET can still turn sync on.
+            $env:RUSTTUBE_SET = (@("sync_mode=off", $env:RUSTTUBE_SET) | Where-Object { $_ }) -join ","
         }
         & (Join-Path $out "rusttube.exe") @Rest
         exit $LASTEXITCODE
     }
 }
 } finally {
-    foreach ($name in $touched) { [Environment]::SetEnvironmentVariable($name, $before[$name], "Process") }
+    # A variable that was not set is removed again, not left set to empty.
+    foreach ($name in $touched) {
+        if ($null -eq $before[$name]) { Remove-Item "Env:$name" -ErrorAction SilentlyContinue }
+        else { Set-Item "Env:$name" $before[$name] }
+    }
 }
