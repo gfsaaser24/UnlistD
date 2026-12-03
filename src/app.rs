@@ -14239,11 +14239,15 @@ const SETTINGS_GAP: f32 = 12.0;
 /// nested list shrink to a sliver when the page around it is long. A short
 /// list still takes only the room its rows need.
 fn tall_list(ui: &Ui, share: f32) -> egui::ScrollArea {
-    let height = (ui.ctx().screen_rect().height() * share).max(TALL_LIST_MIN);
+    let window = ui.ctx().screen_rect().height();
+    // The floor gives way in a short window, so a list in a menu never
+    // pushes the menu's own buttons off the screen.
+    let height = (window * share).max(TALL_LIST_MIN.min(window * 0.5));
     egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height)
 }
 
-/// The least a nested list is given, in points: about six rows.
+/// The least a nested list is given, in points: about six rows, in a window
+/// at least 600 points tall.
 const TALL_LIST_MIN: f32 = 300.0;
 
 fn settings_card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
