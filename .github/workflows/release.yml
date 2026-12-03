@@ -163,7 +163,8 @@ jobs:
         run: |
           $line = Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1
           $version = $line.Matches[0].Groups[1].Value
-          if ($env:RELEASE_TAG -ne "v$version") {
+          # Ordinal: -ne ignores case and some characters, and would pass V0.4.1.
+          if (-not [string]::Equals($env:RELEASE_TAG, "v$version", [StringComparison]::Ordinal)) {
             Write-Error "The tag $env:RELEASE_TAG does not match the version in Cargo.toml ($version)."
             exit 1
           }
