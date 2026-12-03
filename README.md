@@ -116,13 +116,17 @@ everything that leaves your machine:
 | **GitHub** | One request a day for the newest release. | Until you turn it off in Settings |
 | **SponsorBlock** | Four characters of a hash of the video ID and the category names. Never the ID itself. | Until you turn it off |
 | **An AI provider** | The caption text, title and channel of a video you ask it to summarize. | Only after you enable it and add a key |
-| **Your sync target** | The library snapshot. | Only if you set one up |
+| **Your sync target** | The library snapshot, written into your own cloud folder, WebDAV server or rclone remote. | While sync is on. A first launch on a machine with exactly one cloud client signed in turns it on by itself; Settings turns it off |
 
 Signing in to YouTube is optional. It is the one place a web view is used
 (Google's own sign-in page), and while you are signed in, the requests that
-read your account carry its cookies. Nothing is ever written to YouTube: no
-likes, no comments, no subscriptions, and what you watch is not reported to the
-account's history. [Signing in](docs/account.md) has the details.
+read your account carry its cookies. There is one more use of them: when
+YouTube refuses to play anything without a sign-in, a video you open is asked
+for with your account, by giving yt-dlp a private copy of the cookies that is
+deleted when it has run. A setting turns that off. Nothing is ever written to
+YouTube: no likes, no comments, no subscriptions, and what you watch is not
+reported to the account's history. [Signing in](docs/account.md) has the
+details.
 
 ## Documentation
 
