@@ -860,7 +860,15 @@ mod tests {
         // Sign-in.
         visit();
         let bootstrap = parse_bootstrap(&fixture_text("bootstrap.html")).expect("a signed-in page");
-        let completed = youtube.complete_sign_in(signed_in(), bootstrap, &folder);
+        // Confirmed and then dropped, as after a Cancel: nothing is stored.
+        let unused = crate::VerifiedSignIn { candidate: signed_in(), bootstrap };
+        drop(unused);
+        assert!(!forgotten() && !folder.exists());
+        assert_eq!(youtube.session_state(), SessionState::Private);
+
+        let bootstrap = parse_bootstrap(&fixture_text("bootstrap.html")).expect("a signed-in page");
+        let verified = crate::VerifiedSignIn { candidate: signed_in(), bootstrap };
+        let completed = youtube.adopt_sign_in(verified, &folder);
         let stored = folder.join("cookies.txt").exists();
         assert!(forgotten());
         assert_eq!(youtube.session_state(), SessionState::SignedIn);

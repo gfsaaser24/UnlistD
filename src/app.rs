@@ -168,7 +168,9 @@ enum Msg {
     /// closed without a file; otherwise the line to show, or why it failed.
     Library(LibraryJob, Option<Result<String, String>>),
     /// What `YouTube::sign_in` answered for the cookies of the sign-in view.
-    SignedIn(Result<(), String>),
+    /// Which attempt asked, and what YouTube said to its cookies. Nothing is
+    /// stored until the app takes the answer.
+    SignedIn(u64, Result<rusttube_youtube::VerifiedSignIn, String>),
     /// The import from the YouTube account started this step.
     AccountImportStep(account_import::Step),
     /// The import from the YouTube account ended.
@@ -931,6 +933,8 @@ enum UpdateState {
     Idle,
     Checking,
     Current,
+    /// GitHub shows no release, so there is nothing to compare this copy with.
+    Unpublished,
     Available(Release),
     Installing,
     Downloading,
@@ -1752,6 +1756,9 @@ pub struct App {
     account_note: Option<Result<String, String>>,
     /// The sign-in page while it is open.
     sign_in: Option<SignInFlow>,
+    /// How many times YouTube was asked about a sign-in's cookies. Each
+    /// answer carries its number, so a late one is told apart.
+    sign_in_attempts: u64,
     /// Where the sign-in view goes, in points: the content area below the
     /// sign-in page's bar, as the last frame laid it out.
     sign_in_rect: Option<Rect>,
@@ -1770,6 +1777,12 @@ pub struct App {
 }
 
 /// The sign-in page while it is open: its view, and how far the sign-in got.
+/// Whether the sign-in page is still waiting for the answer to `attempt`. It
+/// is not once the person cancelled or left, or started over.
+fn sign_in_awaits(flow: Option<&SignInFlow>, attempt: u64) -> bool {
+    flow.and_then(|flow| flow.finishing) == Some(attempt)
+}
+
 struct SignInFlow {
     /// `None` until the page has had a frame to say where the view goes.
     view: Option<signin::View>,
@@ -1778,8 +1791,9 @@ struct SignInFlow {
     /// When a sign-in first showed in the view, with the cookies then. They
     /// are read once more a little later, and these are the fallback.
     found: Option<(Instant, String)>,
-    /// `sign_in` was called and has not answered yet.
-    finishing: bool,
+    /// YouTube was asked about the cookies and has not answered yet: the
+    /// number of that attempt.
+    finishing: Option<u64>,
     first_page_logged: bool,
     bounds: [i32; 4],
 }
@@ -2096,6 +2110,7 @@ impl App {
             session_folder: Err(String::new()),
             account_note: None,
             sign_in: None,
+            sign_in_attempts: 0,
             sign_in_rect: None,
             sign_in_profile_removing: false,
             account_import: None,
@@ -5242,7 +5257,16 @@ impl App {
                     self.reload_downloads();
                 }
             }
-            Msg::SignedIn(result) => {
+            Msg::SignedIn(attempt, verified) => {
+                // Cancelled or left since: the answer is dropped, so nothing
+                // is stored and nothing is imported.
+                if !sign_in_awaits(self.sign_in.as_ref(), attempt) {
+                    return;
+                }
+                let result = verified.and_then(|verified| {
+                    let folder = self.session_folder.clone()?;
+                    self.youtube.adopt_sign_in(verified, &folder)
+                });
                 self.account = self.youtube.session_state();
                 let stop = if result.is_ok() { "signed in" } else { "YouTube did not take the sign-in" };
                 let signed_in = result.is_ok();
@@ -13181,7 +13205,7 @@ impl App {
 
     /// The sign-in page: a thin bar, and below it the place of the view.
     fn view_sign_in(&mut self, ui: &mut Ui) {
-        let finishing = self.sign_in.as_ref().is_some_and(|flow| flow.finishing);
+        let finishing = self.sign_in.as_ref().is_some_and(|flow| flow.finishing.is_some());
         let mut cancel = false;
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -13251,7 +13275,7 @@ impl App {
             opened: Instant::now(),
             last_read: Instant::now(),
             found: None,
-            finishing: false,
+            finishing: None,
             first_page_logged: false,
             bounds,
         });
@@ -13289,7 +13313,7 @@ impl App {
                 ));
             }
         }
-        if flow.finishing {
+        if flow.finishing.is_some() {
             return;
         }
         if flow.found.is_none() && flow.opened.elapsed() >= signin::LIMIT {
@@ -13325,9 +13349,11 @@ impl App {
         }
         if let Some(cookies) = ready {
             flow.found = None;
-            flow.finishing = true;
+            self.sign_in_attempts += 1;
+            let attempt = self.sign_in_attempts;
+            flow.finishing = Some(attempt);
             let youtube = self.youtube.clone();
-            self.spawn(async move { Msg::SignedIn(youtube.sign_in(&cookies, &folder).await) });
+            self.spawn(async move { Msg::SignedIn(attempt, youtube.verify_sign_in(&cookies).await) });
         }
     }
 
@@ -14942,6 +14968,26 @@ mod tests {
         let conn = Connection::open_in_memory().expect("open");
         db::init(&conn).expect("init");
         Mutex::new(conn)
+    }
+
+    /// Cancel closes the sign-in page while YouTube is still being asked: the
+    /// answer that comes later is for no one, and so is one for an attempt
+    /// before the present one.
+    #[test]
+    fn a_sign_in_answer_is_taken_only_by_the_attempt_still_waiting_for_it() {
+        let flow = |finishing| SignInFlow {
+            view: None,
+            opened: Instant::now(),
+            last_read: Instant::now(),
+            found: None,
+            finishing,
+            first_page_logged: false,
+            bounds: [0; 4],
+        };
+        assert!(sign_in_awaits(Some(&flow(Some(2))), 2));
+        assert!(!sign_in_awaits(Some(&flow(Some(2))), 1), "an earlier attempt, cancelled and started over");
+        assert!(!sign_in_awaits(Some(&flow(None)), 2), "a new page that has asked nothing yet");
+        assert!(!sign_in_awaits(None, 2), "cancelled, or the page was left");
     }
 
     /// A file in the temporary folder that no other test uses.

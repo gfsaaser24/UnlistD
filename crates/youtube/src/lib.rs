@@ -67,6 +67,13 @@ pub struct YouTube {
     session: Arc<session::Session>,
 }
 
+/// A sign-in YouTube has confirmed and nothing has stored yet. Dropping it
+/// leaves no trace: [`YouTube::adopt_sign_in`] is what makes it the session.
+pub struct VerifiedSignIn {
+    candidate: session::Session,
+    bootstrap: session::Bootstrap,
+}
+
 impl YouTube {
     pub fn new() -> Self {
         Self { client: Arc::new(client::Client::new()), session: Arc::new(session::Session::new()) }
@@ -93,18 +100,24 @@ impl YouTube {
     /// whether they are a sign-in, and whose. Until that has succeeded nothing
     /// is stored and the state does not change.
     pub async fn sign_in(&self, cookies: &str, folder: &Path) -> Result<(), String> {
-        let candidate = session::Session::from_netscape(cookies)?;
-        let home = client::signed_get(&self.client, &candidate, "https://www.youtube.com/").await?;
-        self.complete_sign_in(candidate, session::parse_bootstrap(&home)?, folder)
+        let verified = self.verify_sign_in(cookies).await?;
+        self.adopt_sign_in(verified, folder)
     }
 
-    fn complete_sign_in(
-        &self,
-        candidate: session::Session,
-        bootstrap: session::Bootstrap,
-        folder: &Path,
-    ) -> Result<(), String> {
-        self.session.adopt(candidate, bootstrap, folder)?;
+    /// The asking half of [`YouTube::sign_in`]: YouTube's home page is fetched
+    /// once with the cookies. Nothing is stored and the state does not change,
+    /// so a caller whose user has cancelled in the meantime drops the answer.
+    pub async fn verify_sign_in(&self, cookies: &str) -> Result<VerifiedSignIn, String> {
+        let candidate = session::Session::from_netscape(cookies)?;
+        let home = client::signed_get(&self.client, &candidate, "https://www.youtube.com/").await?;
+        let bootstrap = session::parse_bootstrap(&home)?;
+        Ok(VerifiedSignIn { candidate, bootstrap })
+    }
+
+    /// The storing half of [`YouTube::sign_in`]: `verified` becomes the
+    /// session and is stored in `folder`.
+    pub fn adopt_sign_in(&self, verified: VerifiedSignIn, folder: &Path) -> Result<(), String> {
+        self.session.adopt(verified.candidate, verified.bootstrap, folder)?;
         self.client.reset_visitor();
         Ok(())
     }
