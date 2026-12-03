@@ -108,13 +108,15 @@ nothing is changed, and starting it again after closing RustTube finishes the
 move.
 
 The sync file is now `Unlisted/unlisted-sync.json` in a cloud folder, and
-`unlisted-sync.json` everywhere else. A device that finds no file under the new
-name reads `RustTube/rusttube-sync.json` (or `rusttube-sync.json`) once, and
-its next sync writes the new name. With rclone, the folder the app picked for a
-remote, `<remote>:RustTube`, becomes `<remote>:Unlisted`, so an updated device
-and a newly set up one use the same folder; a path you typed yourself is kept. A device still running RustTube keeps
-writing the old file and no longer sees changes from updated devices, so update
-every device.
+`unlisted-sync.json` everywhere else. While the old file
+(`RustTube/rusttube-sync.json`, or `rusttube-sync.json`) is still there, every
+sync also reads it and writes the merged library back to it, so a device still
+running RustTube and an updated one keep exchanging changes. Once every device
+runs Unlisted, delete the old file and only the new one is kept. A WebDAV
+address that names its own file has no old file. With rclone, the folder the
+app picked for a remote, `<remote>:RustTube`, becomes `<remote>:Unlisted`, so an
+updated device and a newly set up one use the same folder; a path you typed
+yourself is kept.
 
 The installer puts the program in `%LOCALAPPDATA%\Programs\Unlisted`. Once it
 has, it deletes the files and shortcuts the RustTube installer put in

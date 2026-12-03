@@ -25,8 +25,10 @@ pub const SNAPSHOT_NAME: &str = "unlisted-sync.json";
 /// Folder Unlisted owns inside a cloud provider's mount.
 const CLOUD_SUBFOLDER: &str = "Unlisted";
 /// The file's name and the cloud folder before the app was renamed from
-/// RustTube. A device that finds no file under the new name reads the old one,
-/// and its next push writes the new name, so a library carries over once.
+/// RustTube. While a file under the old name exists, every sync reads it too
+/// and writes the merged library back to it as well as to the new one, so a
+/// device still running RustTube keeps exchanging changes with updated ones.
+/// Deleting the old file once every device is updated ends that.
 const OLD_SNAPSHOT_NAME: &str = "rusttube-sync.json";
 const OLD_CLOUD_SUBFOLDER: &str = "RustTube";
 
@@ -399,14 +401,19 @@ pub async fn run(
         .map_err(|e| e.to_string())?;
 
     let remote = pull(settings, &http).await?;
+    let old = old_file(settings);
+    let old_remote = match &old {
+        Some(old) => pull_old(settings, &http, old).await?,
+        None => None,
+    };
 
     let (applied, snapshot, counts) = {
         let mut conn = conn.lock().map_err(|_| "database lock poisoned".to_string())?;
         let mut applied = 0usize;
-        if let Some(raw) = remote.as_ref().filter(|raw| !raw.trim().is_empty()) {
+        for raw in [&remote, &old_remote].into_iter().flatten().filter(|raw| !raw.trim().is_empty()) {
             let incoming: db::SyncPayload = serde_json::from_str(raw)
                 .map_err(|e| format!("The sync file is not valid JSON: {e}"))?;
-            applied = db::merge_payload(&mut conn, &incoming)?.records_applied;
+            applied += db::merge_payload(&mut conn, &incoming)?.records_applied;
         }
         let payload = db::export_payload(&conn, device);
         let counts = (payload.subscriptions.len(), payload.history.len(), payload.watch_stats.len());
@@ -415,6 +422,9 @@ pub async fn run(
     };
 
     push(settings, &http, &snapshot).await?;
+    if let (Some(old), Some(_)) = (&old, &old_remote) {
+        push_old(settings, &http, old, &snapshot).await?;
+    }
 
     let synced_at = db::now_ms();
     if let Ok(conn) = conn.lock() {
@@ -443,38 +453,71 @@ pub fn record_failure(conn: &Mutex<Connection>, message: &str) {
 
 async fn pull(settings: &SyncSettings, http: &Client) -> Result<Option<String>, String> {
     match settings.mode.as_str() {
-        "folder" | "cloud" => match read_snapshot(&snapshot_file(settings)?)? {
-            Some(text) => Ok(Some(text)),
-            None => match old_snapshot_file(settings) {
-                Some(old) => read_snapshot(&old),
-                None => Ok(None),
-            },
-        },
-        "webdav" => {
-            let (dir_url, file_url) = webdav_urls(settings)?;
-            match webdav_get(settings, http, &file_url).await? {
-                Some(text) => Ok(Some(text)),
-                // An address naming its own file has no older name to try.
-                None if file_url == format!("{dir_url}/{SNAPSHOT_NAME}") => {
-                    webdav_get(settings, http, &format!("{dir_url}/{OLD_SNAPSHOT_NAME}")).await
-                }
-                None => Ok(None),
-            }
-        }
-        "rclone" => {
-            if let Some(text) = rclone_pull(&settings.rclone, SNAPSHOT_NAME).await? {
-                return Ok(Some(text));
-            }
-            if let Some(text) = rclone_pull(&settings.rclone, OLD_SNAPSHOT_NAME).await? {
-                return Ok(Some(text));
-            }
-            match old_rclone_target(&settings.rclone) {
-                Some(old) => rclone_pull(&old, OLD_SNAPSHOT_NAME).await,
-                None => Ok(None),
-            }
-        }
+        "folder" | "cloud" => read_snapshot(&snapshot_file(settings)?),
+        "webdav" => webdav_get(settings, http, &webdav_urls(settings)?.1).await,
+        "rclone" => rclone_pull(&settings.rclone, SNAPSHOT_NAME).await,
         _ => Err("Sync is turned off.".into()),
     }
+}
+
+/// Where a device still running RustTube keeps the file for these settings.
+/// `None` when there is no such place: a WebDAV address that names its own
+/// file, or a folder that cannot be found.
+enum OldFile {
+    Path(PathBuf),
+    Url(String),
+    Rclone(String),
+}
+
+fn old_file(settings: &SyncSettings) -> Option<OldFile> {
+    match settings.mode.as_str() {
+        "cloud" => Some(OldFile::Path(
+            cloud_folder(&settings.cloud)?.parent()?.join(OLD_CLOUD_SUBFOLDER).join(OLD_SNAPSHOT_NAME),
+        )),
+        "folder" => Some(OldFile::Path(expand_path(&settings.folder).ok()?.join(OLD_SNAPSHOT_NAME))),
+        "webdav" => {
+            let (dir_url, file_url) = webdav_urls(settings).ok()?;
+            (file_url == format!("{dir_url}/{SNAPSHOT_NAME}")).then(|| OldFile::Url(format!("{dir_url}/{OLD_SNAPSHOT_NAME}")))
+        }
+        "rclone" => Some(OldFile::Rclone(
+            old_rclone_target(&settings.rclone).unwrap_or_else(|| settings.rclone.clone()),
+        )),
+        _ => None,
+    }
+}
+
+async fn pull_old(settings: &SyncSettings, http: &Client, old: &OldFile) -> Result<Option<String>, String> {
+    match old {
+        OldFile::Path(path) => read_snapshot(path),
+        OldFile::Url(url) => webdav_get(settings, http, url).await,
+        OldFile::Rclone(target) => rclone_pull(target, OLD_SNAPSHOT_NAME).await,
+    }
+}
+
+async fn push_old(settings: &SyncSettings, http: &Client, old: &OldFile, body: &str) -> Result<(), String> {
+    match old {
+        OldFile::Path(path) => write_snapshot(path, body),
+        OldFile::Url(url) => {
+            let mut request = http.put(url).header("Content-Type", "application/json").body(body.to_string());
+            if !settings.webdav_user.trim().is_empty() {
+                request = request.basic_auth(&settings.webdav_user, Some(&settings.webdav_pass));
+            }
+            let status = request.send().await.map_err(|e| format!("WebDAV upload failed: {e}"))?.status().as_u16();
+            if (200..=299).contains(&status) { Ok(()) } else { Err(format!("WebDAV refused the upload (HTTP {status})")) }
+        }
+        OldFile::Rclone(target) => rclone_push(target, OLD_SNAPSHOT_NAME, body).await,
+    }
+}
+
+/// Writes the file and then renames it into place, so a crash mid-write cannot
+/// truncate the snapshot.
+fn write_snapshot(path: &std::path::Path, body: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, body).map_err(|e| format!("Could not write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("Could not replace {}: {e}", path.display()))
 }
 
 fn read_snapshot(path: &std::path::Path) -> Result<Option<String>, String> {
@@ -482,14 +525,6 @@ fn read_snapshot(path: &std::path::Path) -> Result<Option<String>, String> {
         Ok(text) => Ok(Some(text)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(format!("Could not read {}: {err}", path.display())),
-    }
-}
-
-/// Where a device still called RustTube kept the file for these settings.
-fn old_snapshot_file(settings: &SyncSettings) -> Option<PathBuf> {
-    match settings.mode.as_str() {
-        "cloud" => Some(cloud_folder(&settings.cloud)?.parent()?.join(OLD_CLOUD_SUBFOLDER).join(OLD_SNAPSHOT_NAME)),
-        _ => Some(expand_path(&settings.folder).ok()?.join(OLD_SNAPSHOT_NAME)),
     }
 }
 
@@ -509,19 +544,7 @@ async fn webdav_get(settings: &SyncSettings, http: &Client, url: &str) -> Result
 
 async fn push(settings: &SyncSettings, http: &Client, body: &str) -> Result<(), String> {
     match settings.mode.as_str() {
-        "folder" | "cloud" => {
-            let path = snapshot_file(settings)?;
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
-            }
-            // Write then rename so a crash mid-write cannot truncate the snapshot.
-            let tmp = path.with_extension("json.tmp");
-            std::fs::write(&tmp, body).map_err(|e| format!("Could not write {}: {e}", tmp.display()))?;
-            std::fs::rename(&tmp, &path)
-                .map_err(|e| format!("Could not replace {}: {e}", path.display()))?;
-            Ok(())
-        }
+        "folder" | "cloud" => write_snapshot(&snapshot_file(settings)?, body),
         "webdav" => {
             let (dir_url, file_url) = webdav_urls(settings)?;
             let send = |url: String| {
@@ -555,7 +578,7 @@ async fn push(settings: &SyncSettings, http: &Client, body: &str) -> Result<(), 
             }
             Err(format!("WebDAV refused the upload (HTTP {status})"))
         }
-        "rclone" => rclone_push(&settings.rclone, body).await,
+        "rclone" => rclone_push(&settings.rclone, SNAPSHOT_NAME, body).await,
         _ => Err("Sync is turned off.".into()),
     }
 }
@@ -655,16 +678,16 @@ fn rclone_pull_blocking(target: &str, name: &str) -> Result<Option<String>, Stri
     }
 }
 
-async fn rclone_push(target: &str, body: &str) -> Result<(), String> {
+async fn rclone_push(target: &str, name: &'static str, body: &str) -> Result<(), String> {
     let target = target.to_string();
     let body = body.to_string();
-    tokio::task::spawn_blocking(move || rclone_push_blocking(&target, &body))
+    tokio::task::spawn_blocking(move || rclone_push_blocking(&target, name, &body))
         .await
         .map_err(|err| format!("rclone task failed: {err}"))?
 }
 
-fn rclone_push_blocking(target: &str, body: &str) -> Result<(), String> {
-    let file = rclone_file(target)?;
+fn rclone_push_blocking(target: &str, name: &str, body: &str) -> Result<(), String> {
+    let file = rclone_file_named(target, name)?;
     let dir = target.trim().trim_end_matches('/').to_string();
     // mkdir is idempotent and makes the first push work on an empty remote.
     let _ = rclone_command().arg("mkdir").arg(&dir).output();
@@ -825,25 +848,56 @@ mod tests {
         assert_eq!(old_rclone_target("mega:Backups/Unlisted"), None);
     }
 
-    /// A folder that only holds the file a device wrote while the app was
-    /// called RustTube: it is read, and the merged library is written under
-    /// the new name beside it.
+    /// What a device still running RustTube does at a sync: it reads and
+    /// writes the file under the old name, and knows no other.
+    fn old_client_sync(conn: &Mutex<Connection>, dir: &std::path::Path) {
+        let mut conn = conn.lock().unwrap();
+        if let Ok(raw) = std::fs::read_to_string(dir.join(OLD_SNAPSHOT_NAME)) {
+            db::merge_payload(&mut conn, &serde_json::from_str(&raw).unwrap()).unwrap();
+        }
+        let payload = serde_json::to_string(&db::export_payload(&conn, "dev-old")).unwrap();
+        std::fs::write(dir.join(OLD_SNAPSHOT_NAME), payload).unwrap();
+    }
+
+    /// A device still running RustTube and an updated one share a folder:
+    /// changes travel both ways for as long as the old file is there.
     #[tokio::test]
-    async fn a_sync_file_under_the_old_name_is_read_once_and_written_anew() {
+    async fn an_updated_device_and_one_still_called_rusttube_keep_exchanging_changes() {
         let dir = std::env::temp_dir().join(format!("unlisted-sync-old-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let settings = SyncSettings { mode: "folder".into(), folder: dir.display().to_string(), ..Default::default() };
-
         let old = Mutex::new(db::open(&dir.join("old.db")).expect("db old"));
-        db::set_subscription(&old.lock().unwrap(), "UC1", "Channel One", "", true).unwrap();
-        run(&old, &settings, "dev-old").await.expect("first sync");
-        std::fs::rename(dir.join(SNAPSHOT_NAME), dir.join(OLD_SNAPSHOT_NAME)).expect("the old name");
-
         let new = Mutex::new(db::open(&dir.join("new.db")).expect("db new"));
-        let pulled = run(&new, &settings, "dev-new").await.expect("sync from the old file");
-        assert_eq!(pulled.records_applied, 1);
+
+        db::set_subscription(&old.lock().unwrap(), "UC1", "One", "", true).unwrap();
+        old_client_sync(&old, &dir);
+        run(&new, &settings, "dev-new").await.expect("sync from the old file");
         assert!(db::is_subscribed(&new.lock().unwrap(), "UC1"));
         assert!(dir.join(SNAPSHOT_NAME).exists());
+
+        db::set_subscription(&new.lock().unwrap(), "UC2", "Two", "", true).unwrap();
+        run(&new, &settings, "dev-new").await.expect("sync a new change");
+        old_client_sync(&old, &dir);
+        assert!(db::is_subscribed(&old.lock().unwrap(), "UC2"), "the old device sees the updated one");
+
+        db::set_subscription(&old.lock().unwrap(), "UC3", "Three", "", true).unwrap();
+        old_client_sync(&old, &dir);
+        run(&new, &settings, "dev-new").await.expect("sync the old device's change");
+        assert!(db::is_subscribed(&new.lock().unwrap(), "UC3"), "the updated device sees the old one");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// No old file, no old file written: a library that never ran as
+    /// RustTube keeps one file.
+    #[tokio::test]
+    async fn no_old_file_is_made_where_there_was_none() {
+        let dir = std::env::temp_dir().join(format!("unlisted-sync-new-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let settings = SyncSettings { mode: "folder".into(), folder: dir.display().to_string(), ..Default::default() };
+        let conn = Mutex::new(db::open(&dir.join("a.db")).expect("db"));
+        run(&conn, &settings, "dev").await.expect("sync");
+        assert!(dir.join(SNAPSHOT_NAME).exists());
+        assert!(!dir.join(OLD_SNAPSHOT_NAME).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1076,14 +1130,14 @@ mod tests {
 
         assert_eq!(rclone_pull(&target, SNAPSHOT_NAME).await.expect("empty pull"), None);
 
-        rclone_push(&target, "{\"one\":1}").await.expect("first push");
+        rclone_push(&target, SNAPSHOT_NAME, "{\"one\":1}").await.expect("first push");
         assert!(dir.join("remote").join(SNAPSHOT_NAME).exists());
         assert_eq!(
             rclone_pull(&target, SNAPSHOT_NAME).await.expect("pull").as_deref(),
             Some("{\"one\":1}")
         );
 
-        rclone_push(&target, "{\"one\":2}").await.expect("second push");
+        rclone_push(&target, SNAPSHOT_NAME, "{\"one\":2}").await.expect("second push");
         assert_eq!(
             rclone_pull(&target, SNAPSHOT_NAME).await.expect("pull").as_deref(),
             Some("{\"one\":2}")
