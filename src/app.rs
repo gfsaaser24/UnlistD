@@ -8819,7 +8819,8 @@ impl App {
                             .color(t::dim_2()),
                     );
                 } else {
-                    tall_list(ui, 0.45).show(ui, |ui| {
+                    // Clear queue and the autoplay switch sit under the list.
+                    menu_list(ui, QUEUE_FOOTER).show(ui, |ui| {
                         for (index, queued) in self.queue.iter().enumerate() {
                             ui.horizontal(|ui| {
                                 let title = ui.add(
@@ -8937,7 +8938,7 @@ impl App {
                             .color(t::dim_2()),
                     );
                 } else {
-                    tall_list(ui, 0.45).show(ui, |ui| {
+                    menu_list(ui, 0.0).show(ui, |ui| {
                         for note in &notes {
                             ui.horizontal(|ui| {
                                 if ui.link(t::format_clock(note.seconds)).clicked() {
@@ -14232,8 +14233,6 @@ const SETTINGS_WIDTH: f32 = 820.0;
 /// The space between two cards of a Settings tab.
 const SETTINGS_GAP: f32 = 12.0;
 
-/// A Settings card. Every card fills the column, so the cards of a tab share
-/// one width and their help lines wrap inside them.
 /// A list that scrolls inside a page that scrolls. A share of the window's
 /// height, and never less than a comfortable minimum: egui otherwise lets a
 /// nested list shrink to a sliver when the page around it is long. A short
@@ -14246,10 +14245,32 @@ fn tall_list(ui: &Ui, share: f32) -> egui::ScrollArea {
     egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height)
 }
 
+/// The height of the Queue menu's controls under its list: Clear queue and
+/// the autoplay switch, with their spacing.
+const QUEUE_FOOTER: f32 = 80.0;
+
 /// The least a nested list is given, in points: about six rows, in a window
 /// at least 600 points tall.
 const TALL_LIST_MIN: f32 = 300.0;
 
+/// A list in a menu: the room from where it starts to the bottom of the
+/// window, less `below` for the menu's controls under it, so a short window
+/// shows fewer rows and never hides those controls. At most 60% of the
+/// window, at least a few rows.
+fn menu_list(ui: &Ui, below: f32) -> egui::ScrollArea {
+    let window = ui.ctx().screen_rect();
+    let room = window.bottom() - ui.cursor().top() - below - MENU_MARGIN;
+    let height = room.min(window.height() * 0.6).max(MENU_LIST_MIN);
+    egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height)
+}
+
+/// The menu's own frame and the gap to the window's edge, in points.
+const MENU_MARGIN: f32 = 24.0;
+/// The least a menu's list is given, in points: about three rows.
+const MENU_LIST_MIN: f32 = 96.0;
+
+/// A Settings card. Every card fills the column, so the cards of a tab share
+/// one width and their help lines wrap inside them.
 fn settings_card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     t::panel_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
