@@ -401,8 +401,7 @@ pub async fn run(
         .map_err(|e| e.to_string())?;
 
     let remote = pull(settings, &http).await?;
-    let old = old_file(settings);
-    let old_remote = match &old {
+    let old = match old_file(settings) {
         Some(old) => pull_old(settings, &http, old).await?,
         None => None,
     };
@@ -410,7 +409,8 @@ pub async fn run(
     let (applied, snapshot, counts) = {
         let mut conn = conn.lock().map_err(|_| "database lock poisoned".to_string())?;
         let mut applied = 0usize;
-        for raw in [&remote, &old_remote].into_iter().flatten().filter(|raw| !raw.trim().is_empty()) {
+        let old_remote = old.as_ref().map(|(text, _)| text);
+        for raw in [remote.as_ref(), old_remote].into_iter().flatten().filter(|raw| !raw.trim().is_empty()) {
             let incoming: db::SyncPayload = serde_json::from_str(raw)
                 .map_err(|e| format!("The sync file is not valid JSON: {e}"))?;
             applied += db::merge_payload(&mut conn, &incoming)?.records_applied;
@@ -422,7 +422,7 @@ pub async fn run(
     };
 
     push(settings, &http, &snapshot).await?;
-    if let (Some(old), Some(_)) = (&old, &old_remote) {
+    if let Some((_, old)) = &old {
         push_old(settings, &http, old, &snapshot).await?;
     }
 
@@ -476,22 +476,35 @@ fn old_file(settings: &SyncSettings) -> Option<OldFile> {
         )),
         "folder" => Some(OldFile::Path(expand_path(&settings.folder).ok()?.join(OLD_SNAPSHOT_NAME))),
         "webdav" => {
-            let (dir_url, file_url) = webdav_urls(settings).ok()?;
-            (file_url == format!("{dir_url}/{SNAPSHOT_NAME}")).then(|| OldFile::Url(format!("{dir_url}/{OLD_SNAPSHOT_NAME}")))
+            // An address that names a file is the user's choice of file, and
+            // has no older name beside it.
+            if settings.webdav_url.trim().trim_end_matches('/').ends_with(".json") {
+                return None;
+            }
+            let (dir_url, _) = webdav_urls(settings).ok()?;
+            Some(OldFile::Url(format!("{dir_url}/{OLD_SNAPSHOT_NAME}")))
         }
-        "rclone" => Some(OldFile::Rclone(
-            old_rclone_target(&settings.rclone).unwrap_or_else(|| settings.rclone.clone()),
-        )),
+        "rclone" => Some(OldFile::Rclone(settings.rclone.clone())),
         _ => None,
     }
 }
 
-async fn pull_old(settings: &SyncSettings, http: &Client, old: &OldFile) -> Result<Option<String>, String> {
-    match old {
-        OldFile::Path(path) => read_snapshot(path),
-        OldFile::Url(url) => webdav_get(settings, http, url).await,
-        OldFile::Rclone(target) => rclone_pull(target, OLD_SNAPSHOT_NAME).await,
-    }
+/// The old file's contents, and where they were found. With rclone the old
+/// file is beside the new one, or, when the folder is the one the app picks
+/// for a remote, in the folder it picked before the rename.
+async fn pull_old(settings: &SyncSettings, http: &Client, old: OldFile) -> Result<Option<(String, OldFile)>, String> {
+    let found = match &old {
+        OldFile::Path(path) => read_snapshot(path)?,
+        OldFile::Url(url) => webdav_get(settings, http, url).await?,
+        OldFile::Rclone(target) => {
+            if let Some(text) = rclone_pull(target, OLD_SNAPSHOT_NAME).await? {
+                return Ok(Some((text, old)));
+            }
+            let Some(picked) = old_rclone_target(target) else { return Ok(None) };
+            return Ok(rclone_pull(&picked, OLD_SNAPSHOT_NAME).await?.map(|text| (text, OldFile::Rclone(picked))));
+        }
+    };
+    Ok(found.map(|text| (text, old)))
 }
 
 async fn push_old(settings: &SyncSettings, http: &Client, old: &OldFile, body: &str) -> Result<(), String> {
@@ -846,6 +859,17 @@ mod tests {
         assert_eq!(rclone_target("mega:Unlisted"), "mega:Unlisted");
         assert_eq!(old_rclone_target("mega:Unlisted"), Some("mega:RustTube".to_string()));
         assert_eq!(old_rclone_target("mega:Backups/Unlisted"), None);
+    }
+
+    #[test]
+    fn a_webdav_address_that_names_its_file_has_no_old_file() {
+        let webdav = |url: &str| SyncSettings { mode: "webdav".into(), webdav_url: url.into(), ..Default::default() };
+        assert!(old_file(&webdav("https://cloud.example.com/dav/unlisted-sync.json")).is_none());
+        assert!(old_file(&webdav("https://cloud.example.com/dav/mine.json")).is_none());
+        assert!(matches!(
+            old_file(&webdav("https://cloud.example.com/dav/")),
+            Some(OldFile::Url(url)) if url == "https://cloud.example.com/dav/rusttube-sync.json"
+        ));
     }
 
     /// What a device still running RustTube does at a sync: it reads and

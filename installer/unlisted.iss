@@ -85,7 +85,7 @@ begin
     (Lower = 'yt-dlp.exe') or (Lower = 'rclone.exe') or
     (Lower = 'lucide-license.txt') or (Lower = 'rclone-licence.txt') or
     (Lower = 'libgcc_s_seh-1.dll') or (Lower = 'libstdc++-6.dll') or
-    (Lower = 'libwinpthread-1.dll') or (Lower = 'readme.txt') or
+    (Lower = 'libwinpthread-1.dll') or
     (Lower = 'unins000.exe') or (Lower = 'unins000.dat');
 end;
 
