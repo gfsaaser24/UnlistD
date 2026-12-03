@@ -354,7 +354,11 @@ fn request_body(config: &SummaryConfig, messages: Value, max_tokens: u32) -> Val
 /// provider's own words when it sent any, which name a wrong model or an
 /// exhausted quota better than the status does.
 fn failure(status: u16, body: &str) -> String {
+    let lower = body.to_ascii_lowercase();
     let hint = match status {
+        400 | 413 if lower.contains("context") && (lower.contains("length") || lower.contains("window") || lower.contains("exceed")) => {
+            "This video's transcript is longer than the model can read. Pick a model with a larger context in Settings → AI summaries."
+        }
         401 | 403 => "The API key was rejected.",
         402 => "The account has no credit left.",
         404 => "The endpoint or model was not found.",
@@ -412,10 +416,12 @@ async fn complete(
 
     let (mut status, mut text) = read(send(max_tokens).await.map_err(reach)?).await?;
     // An older model can write fewer tokens than the allowance asks for, and
-    // refuses the whole request; once, ask again with the smaller cap they
-    // all accept.
-    if status == 400 && max_tokens > SMALL_TOKENS && refuses_allowance(&text) {
-        (status, text) = read(send(SMALL_TOKENS).await.map_err(reach)?).await?;
+    // refuses the whole request; ask again with smaller caps.
+    for smaller in SMALLER_TOKENS {
+        if !(status == 400 && max_tokens > smaller && refuses_allowance(&text)) {
+            break;
+        }
+        (status, text) = read(send(smaller).await.map_err(reach)?).await?;
     }
     if !(200..300).contains(&status) {
         return Err(failure(status, &text));
@@ -426,8 +432,8 @@ async fn complete(
     answer(&value)
 }
 
-/// The allowance asked for again when a model refuses the larger one.
-const SMALL_TOKENS: u32 = 4_096;
+/// The allowances asked for again, in turn, when a model refuses the larger one.
+const SMALLER_TOKENS: [u32; 2] = [4_096, 2_048];
 
 /// Whether a 400 answer refuses the size of the token allowance, as OpenAI,
 /// Groq and OpenRouter word it.
@@ -503,9 +509,9 @@ pub async fn list_models(config: &SummaryConfig) -> Result<Vec<ModelInfo>, Strin
 
 /// Words in the ids of models that do not write text: speech, transcription,
 /// images, embeddings, moderation.
-const NOT_FOR_TEXT: [&str; 11] = [
+const NOT_FOR_TEXT: [&str; 13] = [
     "whisper", "tts", "transcribe", "audio", "realtime", "image", "dall-e", "embedding", "moderation", "guard",
-    "sora",
+    "sora", "orpheus", "playai",
 ];
 
 /// OpenAI models served only on its Responses API, which this does not use:
@@ -525,6 +531,20 @@ fn parse_models(provider: Provider, value: &Value) -> Vec<ModelInfo> {
         .filter_map(|model| {
             let id = model["id"].as_str()?.to_string();
             if model["active"] == false {
+                return None;
+            }
+            // OpenRouter names the endpoints a model is served on; one that
+            // lists them without chat completions (a batch-only variant)
+            // cannot answer here.
+            if let Some(endpoints) = model["endpoints"].as_array().filter(|endpoints| !endpoints.is_empty()) {
+                let chat = endpoints.iter().any(|endpoint| {
+                    endpoint.as_str().or_else(|| endpoint["path"].as_str()).is_some_and(|path| path.ends_with("/chat/completions"))
+                });
+                if !chat {
+                    return None;
+                }
+            }
+            if id.ends_with(":batch") {
                 return None;
             }
             if provider != Provider::OpenRouter {
@@ -808,5 +828,25 @@ mod tests {
         ]});
         let ids: Vec<String> = parse_models(Provider::OpenAi, &value).into_iter().map(|model| model.id).collect();
         assert_eq!(ids, ["gpt-4o-search-preview", "gpt-6-luna"]);
+    }
+
+    #[test]
+    fn batch_only_and_speech_models_are_left_out() {
+        let openrouter = serde_json::json!({"data": [
+            {"id": "openai/gpt-6.2-astra:batch", "name": "Astra (batch)", "endpoints": ["/api/v1/batches"]},
+            {"id": "openai/gpt-6.2-astra", "name": "Astra", "endpoints": ["/api/v1/chat/completions", "/api/v1/responses"]},
+            {"id": "google/gemma-2-27b-it", "name": "Gemma 2 27B"}
+        ]});
+        let ids: Vec<String> = parse_models(Provider::OpenRouter, &openrouter).into_iter().map(|model| model.id).collect();
+        assert_eq!(ids, ["openai/gpt-6.2-astra", "google/gemma-2-27b-it"]);
+        let groq = serde_json::json!({"data": [{"id": "canopylabs/orpheus-v1-english"}, {"id": "openai/gpt-oss-20b"}]});
+        let ids: Vec<String> = parse_models(Provider::Groq, &groq).into_iter().map(|model| model.id).collect();
+        assert_eq!(ids, ["openai/gpt-oss-20b"]);
+    }
+
+    #[test]
+    fn a_transcript_too_long_for_the_model_says_what_to_do() {
+        let body = r#"{"error":{"code":400,"message":"This endpoint's maximum context length is 8192 tokens. However, you requested about 41000 tokens."}}"#;
+        assert!(failure(400, body).starts_with("This video's transcript is longer than the model can read."));
     }
 }
