@@ -939,15 +939,17 @@ impl Inner {
         let Ok(mut watch) = self.stall.lock() else {
             return;
         };
-        let stalled = watch.stalled(Instant::now(), sample, STALL_AFTER, STALL_COOLDOWN);
-        drop(watch);
-        if stalled {
+        // The watch stays locked until the stall is published: `stop` and
+        // `load` take it before they clear the slot, so a video replaced in
+        // between can never receive this one's position.
+        if watch.stalled(Instant::now(), sample, STALL_AFTER, STALL_COOLDOWN) {
             eprintln!("embed: picture stalled at {:.1}s, asking for fresh stream addresses", snapshot.position);
             if let Ok(mut slot) = self.stalled_at.lock() {
                 *slot = Some(snapshot.position);
             }
             self.ctx.request_repaint();
         }
+        drop(watch);
     }
 
     /// Reopen the current stream where the picture stopped. A seek is not

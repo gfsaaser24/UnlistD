@@ -6320,10 +6320,11 @@ impl App {
         if self.away_refuses(&card.id) {
             return;
         }
-        // Navigate first: leaving one watch page for another stops the player,
-        // which would kill a stream started before it.
-        self.navigate(Route::Watch(card.id.clone()));
+        // Start first, while the page left behind still holds the playing
+        // video: once it is left, that video counts as in the mini player,
+        // which would refuse this one.
         self.maybe_start(card);
+        self.navigate(Route::Watch(card.id.clone()));
     }
 
     /// Swap to the watch page once the card has reached the player rect. Until
@@ -8927,10 +8928,11 @@ impl App {
             if let Some(next) = self.queue.get(index).cloned().filter(|next| !self.away_refuses(&next.id)) {
                 self.queue.remove(index);
                 self.persist_queue();
-                self.navigate(Route::Watch(next.id.clone()));
+                // Started before the page is left, as in open_without_motion.
                 if self.attempted.as_deref() != Some(next.id.as_str()) {
                     self.start_playback(&next);
                 }
+                self.navigate(Route::Watch(next.id.clone()));
             }
         }
     }
