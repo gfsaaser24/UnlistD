@@ -890,7 +890,8 @@ mod tests {
     /// file names each of them once, and that is in `sign`.
     #[test]
     fn names_each_account_header_once() {
-        let source = include_str!("client.rs");
+        // A Windows checkout may end its lines with a carriage return too.
+        let source = include_str!("client.rs").replace("\r\n", "\n");
         let code = &source[..source.find("#[cfg(test)]").expect("the tests")];
         let sign = &code[code.find("fn sign(").expect("the signing function")..];
         let sign = &sign[..sign.find("\n}\n").expect("its end")];
