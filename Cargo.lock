@@ -3244,52 +3244,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rusttube"
-version = "0.3.15"
-dependencies = [
- "cc",
- "chrono",
- "eframe",
- "egui",
- "egui_commonmark",
- "egui_glow",
- "futures",
- "gilrs",
- "image",
- "pkg-config",
- "pulldown-cmark",
- "raw-window-handle",
- "reqwest 0.12.28",
- "rfd",
- "rusqlite",
- "rusttube-youtube",
- "self_update",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
- "uuid",
- "webview2-com",
- "windows-core",
- "windows-sys 0.59.0",
- "wry",
-]
-
-[[package]]
-name = "rusttube-youtube"
-version = "0.1.0"
-dependencies = [
- "futures-util",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "sha1_smol",
- "tokio",
- "tokio-tungstenite",
- "zip",
-]
-
-[[package]]
 name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4082,6 +4036,52 @@ name = "unicode-segmentation"
 version = "1.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
+
+[[package]]
+name = "unlisted"
+version = "0.3.15"
+dependencies = [
+ "cc",
+ "chrono",
+ "eframe",
+ "egui",
+ "egui_commonmark",
+ "egui_glow",
+ "futures",
+ "gilrs",
+ "image",
+ "pkg-config",
+ "pulldown-cmark",
+ "raw-window-handle",
+ "reqwest 0.12.28",
+ "rfd",
+ "rusqlite",
+ "self_update",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "unlisted-youtube",
+ "uuid",
+ "webview2-com",
+ "windows-core",
+ "windows-sys 0.59.0",
+ "wry",
+]
+
+[[package]]
+name = "unlisted-youtube"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha1_smol",
+ "tokio",
+ "tokio-tungstenite",
+ "zip",
+]
 
 [[package]]
 name = "untrusted"

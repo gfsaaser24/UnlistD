@@ -40,7 +40,7 @@ impl AccountError {
     pub fn message(&self) -> String {
         match self {
             AccountError::Expired => "your YouTube sign-in has expired".to_string(),
-            AccountError::TooMany => "YouTube asked RustTube to slow down; try again later".to_string(),
+            AccountError::TooMany => "YouTube asked Unlisted to slow down; try again later".to_string(),
             AccountError::Failed(why) => why.clone(),
         }
     }
@@ -766,7 +766,7 @@ pub mod probe {
 
         #[test]
         fn finds_the_repository_a_folder_is_in() {
-            let root = std::env::temp_dir().join(format!("rusttube-account-{}-git", std::process::id()));
+            let root = std::env::temp_dir().join(format!("unlisted-account-{}-git", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             let (repository, worktree, plain) = (root.join("repository"), root.join("worktree"), root.join("plain"));
             std::fs::create_dir_all(repository.join(".git")).expect("a folder");

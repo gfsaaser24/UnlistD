@@ -14,7 +14,7 @@ fn main() {
             .file("src/sf_symbols.m")
             .file("src/mac_window.m")
             .flag("-fobjc-arc")
-            .compile("rusttube_sf_symbols");
+            .compile("unlisted_sf_symbols");
         println!("cargo:rustc-link-lib=framework=AppKit");
         println!("cargo:rustc-link-lib=framework=Foundation");
     }

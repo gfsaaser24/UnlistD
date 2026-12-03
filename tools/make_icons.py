@@ -1,46 +1,38 @@
 #!/usr/bin/env python3
-"""Generate RustTube's app icons without any third-party imaging library.
+"""Generate Unlisted's app icons without any third-party imaging library.
 
-Draws a rounded-square tile with a warm gradient and a play glyph, then writes
-the PNG sizes Tauri needs plus .ico and .icns containers.
+Draws the logo in assets/brand/unlisted.svg: a black rounded square holding a
+list of two light bars with a blue play mark where the middle bar would be.
+Writes the PNG sizes, a multi-size .ico and an .icns.
 """
 
-import math
 import os
 import struct
-import subprocess
-import shutil
 import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ICONS = os.path.join(ROOT, "icons")
 
-# Palette: RustTube accent (ember orange) on a deep charcoal tile.
-BG_TOP = (26, 27, 32)
-BG_BOTTOM = (17, 18, 22)
-ACCENT_A = (255, 138, 76)
-ACCENT_B = (226, 60, 48)
+# The logo's own units: a 1024 square, as in assets/brand/unlisted.svg.
+TILE = (0, 0, 0)
+EDGE = (43, 44, 49)
+BAR = (232, 232, 234)
+PLAY = (52, 107, 241)
+RADIUS = 288
+BARS = [(154, 276, 870, 390), (154, 634, 870, 748)]
+TRIANGLE = [(158, 440), (346, 512), (158, 584)]
 
 
-def _lerp(a, b, t):
-    return tuple(int(round(a[i] + (b[i] - a[i]) * t)) for i in range(3))
-
-
-def _inside_rounded(x, y, size, radius):
-    """True when point (x, y) is inside a rounded square inset by 0."""
-    if x < 0 or y < 0 or x > size or y > size:
+def _inside_rounded(x, y, left, top, right, bottom, radius):
+    if x < left or y < top or x > right or y > bottom:
         return False
-    cx = min(max(x, radius), size - radius)
-    cy = min(max(y, radius), size - radius)
+    cx = min(max(x, left + radius), right - radius)
+    cy = min(max(y, top + radius), bottom - radius)
     return (x - cx) ** 2 + (y - cy) ** 2 <= radius ** 2
 
 
-def _triangle(x, y, size):
-    """Play glyph: isosceles triangle pointing right, centered."""
-    # Barycentric-ish test against three vertices.
-    ax, ay = size * 0.38, size * 0.30
-    bx, by = size * 0.38, size * 0.70
-    cx, cy = size * 0.73, size * 0.50
+def _inside_triangle(x, y):
+    (ax, ay), (bx, by), (cx, cy) = TRIANGLE
     d1 = (x - bx) * (ay - by) - (ax - bx) * (y - by)
     d2 = (x - cx) * (by - cy) - (bx - cx) * (y - cy)
     d3 = (x - ax) * (cy - ay) - (cx - ax) * (y - ay)
@@ -49,40 +41,42 @@ def _triangle(x, y, size):
     return not (has_neg and has_pos)
 
 
+def _sample(x, y):
+    """The colour at a point in logo units, or None outside the tile."""
+    if not _inside_rounded(x, y, 0, 0, 1024, 1024, RADIUS):
+        return None
+    for left, top, right, bottom in BARS:
+        if _inside_rounded(x, y, left, top, right, bottom, (bottom - top) / 2):
+            return BAR
+    if _inside_triangle(x, y):
+        return PLAY
+    # A hairline edge, so the black tile still shows on a black taskbar.
+    if not _inside_rounded(x, y, 6, 6, 1018, 1018, RADIUS - 6):
+        return EDGE
+    return TILE
+
+
 def render(size, supersample=4):
-    radius = size * 0.222
+    scale = 1024.0 / size
+    total = supersample * supersample
     rows = []
-    inv = 1.0 / supersample
     for py in range(size):
         row = []
         for px in range(size):
-            bg_hits = 0
-            glyph_hits = 0
+            r = g = b = hits = 0
             for sy in range(supersample):
                 for sx in range(supersample):
-                    x = px + (sx + 0.5) * inv
-                    y = py + (sy + 0.5) * inv
-                    if not _inside_rounded(x, y, size, radius):
+                    colour = _sample((px + (sx + 0.5) / supersample) * scale, (py + (sy + 0.5) / supersample) * scale)
+                    if colour is None:
                         continue
-                    bg_hits += 1
-                    if _triangle(x, y, size):
-                        glyph_hits += 1
-            total = supersample * supersample
-            if bg_hits == 0:
+                    hits += 1
+                    r += colour[0]
+                    g += colour[1]
+                    b += colour[2]
+            if hits == 0:
                 row.append((0, 0, 0, 0))
-                continue
-            t = py / max(1, size - 1)
-            base = _lerp(BG_TOP, BG_BOTTOM, t)
-            # Accent glow behind the glyph, stronger near the center.
-            cx, cy = size * 0.55, size * 0.5
-            dist = math.hypot(px - cx, py - cy) / (size * 0.75)
-            glow = max(0.0, 1.0 - dist) ** 2
-            accent = _lerp(ACCENT_A, ACCENT_B, min(1.0, dist * 1.4))
-            base = _lerp(base, accent, glow * 0.30)
-            cover = glyph_hits / total
-            color = _lerp(base, (255, 255, 255), cover)
-            alpha = int(round(255 * bg_hits / total))
-            row.append((color[0], color[1], color[2], alpha))
+            else:
+                row.append((r // hits, g // hits, b // hits, round(255 * hits / total)))
         rows.append(row)
     return rows
 
@@ -109,12 +103,17 @@ def write_png(path, size, rows):
         fh.write(png)
 
 
-def write_ico(path, png_bytes, size):
-    """Vista-style .ico holding one PNG-compressed square image."""
-    header = struct.pack("<HHH", 0, 1, 1)
-    entry = struct.pack("<BBBBHHII", 0 if size >= 256 else size, 0 if size >= 256 else size, 0, 0, 1, 32, len(png_bytes), 22)
+def write_ico(path, images):
+    """Vista-style .ico holding PNG-compressed images, one per (size, bytes)."""
+    header = struct.pack("<HHH", 0, 1, len(images))
+    offset = 6 + 16 * len(images)
+    entries = b""
+    for size, data in images:
+        side = 0 if size >= 256 else size
+        entries += struct.pack("<BBBBHHII", side, side, 0, 0, 1, 32, len(data), offset)
+        offset += len(data)
     with open(path, "wb") as fh:
-        fh.write(header + entry + png_bytes)
+        fh.write(header + entries + b"".join(data for _, data in images))
 
 
 def write_icns(path, files):
@@ -155,7 +154,7 @@ def main():
         write_png(os.path.join(ICONS, "%dx%d.png" % (size, size)), size, rows)
 
     write_png(os.path.join(ICONS, "icon.png"), 1024, render(1024, supersample=2))
-    write_ico(os.path.join(ICONS, "icon.ico"), blobs[64], 64)
+    write_ico(os.path.join(ICONS, "icon.ico"), [(size, blobs[size]) for size in (16, 32, 48, 64, 256)])
     write_icns(os.path.join(ICONS, "icon.icns"), blobs)
     # Tauri's conventional names.
     write_png(os.path.join(ICONS, "32x32.png"), 32, render(32))

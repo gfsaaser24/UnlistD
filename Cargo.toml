@@ -1,11 +1,11 @@
 [package]
-name = "rusttube"
+name = "unlisted"
 version = "0.3.15"
 edition = "2021"
 rust-version = "1.92"
 description = "Unlisted: a native YouTube client with a local library and cross-device cloud sync"
 license = "AGPL-3.0-only"
-repository = "https://github.com/gfsaaser24/RustTube"
+repository = "https://github.com/gfsaaser24/Unlisted"
 readme = "README.md"
 build = "build.rs"
 
@@ -17,7 +17,7 @@ default-members = ["."]
 
 [dependencies]
 # Everything that talks to YouTube for metadata, and the types it returns.
-rusttube-youtube = { path = "crates/youtube" }
+unlisted-youtube = { path = "crates/youtube" }
 # The whole UI: egui through eframe, with no browser engine anywhere.
 eframe = { version = "0.32", default-features = false, features = ["glow", "default_fonts"] }
 egui = "0.32"

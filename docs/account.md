@@ -2,8 +2,6 @@
 
 Signing in is optional. This page says what it does, what it reads, and what happens when YouTube refuses to play without it. [Back to the README](../README.md)
 
-> Unlisted was called RustTube until December 2026. The program file, the installer, the data folder and the `RUSTTUBE_` settings still carry that name.
-
 ## When YouTube asks for a sign-in before it plays anything
 
 YouTube sometimes refuses every anonymous request from a network until the
@@ -33,7 +31,7 @@ Microsoft Edge WebView2 (the runtime comes with Windows 10 and 11). You sign in
 there as you would in a browser. When the page has gone on to YouTube's home
 page, Unlisted reads the view's YouTube cookies, checks them with one request
 to YouTube, and keeps only YouTube's cookies in
-`%LOCALAPPDATA%\RustTube\session` (`cookies.txt` and `session.json`), which
+`%LOCALAPPDATA%\Unlisted\session` (`cookies.txt` and `session.json`), which
 does not roam. The view had a browser profile of its own in that folder,
 never your Edge profile; it is deleted as soon as the view closes. Cancel, or
 leave the page, to stop; the page also closes after 10 minutes without a

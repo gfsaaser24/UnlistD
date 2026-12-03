@@ -2,8 +2,6 @@
 
 How video is found, started and played, plus downloads and controls. [Back to the README](../README.md)
 
-> Unlisted was called RustTube until December 2026. The program file, the installer, the data folder and the `RUSTTUBE_` settings still carry that name.
-
 egui cannot decode video, so by default Unlisted links **libmpv** and renders its
 frames inside the app window through an OpenGL paint callback. Settings >
 Playback can instead open the stream in a normal **mpv** window. Both modes use
@@ -118,11 +116,11 @@ failure, and opened or shown in its folder once it is saved. Removing an entry
 from the list never deletes the saved file.
 
 Downloads need `ffmpeg`: YouTube serves picture and sound as separate files,
-and ffmpeg joins them. Put `ffmpeg.exe` next to `RustTube.exe` or install it on
+and ffmpeg joins them. Put `ffmpeg.exe` next to `Unlisted.exe` or install it on
 `PATH`; without it the Download entry is disabled and says so.
 
-Files go to `Videos\RustTube` in your user folder on Windows and
-`Movies/RustTube` on macOS, named after the video's title. **Change folder…**
+Files go to `Videos\Unlisted` in your user folder on Windows and
+`Movies/Unlisted` on macOS, named after the video's title. **Change folder…**
 on the Downloads page picks another place; the choice stays on this device. The
 picture is capped at the quality you have set: H.264 with AAC in
 an MP4 up to 1080p, VP9 or AV1 above that. Live and upcoming videos cannot be

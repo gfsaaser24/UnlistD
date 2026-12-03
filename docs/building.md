@@ -2,8 +2,6 @@
 
 For anyone building Unlisted from source or working on it. [Back to the README](../README.md)
 
-> Unlisted was called RustTube until December 2026. The program file, the installer, the data folder and the `RUSTTUBE_` settings still carry that name.
-
 ## Run it
 
 Requirements:
@@ -22,7 +20,7 @@ Requirements:
 cargo run            # debug
 cargo test           # unit + two-device sync tests
 cargo build --release
-cargo test -p rusttube-youtube   # the YouTube core alone; needs no libmpv
+cargo test -p unlisted-youtube   # the YouTube core alone; needs no libmpv
 ```
 
 The YouTube core (`crates/youtube`) has no GUI dependency and builds and tests
@@ -42,16 +40,16 @@ same target the release uses. It needs Rust from rustup
 | `mpv` (optional) | `mpv.exe` | the same project's `64bit` folder; needed for the separate-window mode and the opt-in playback tests |
 
 ```powershell
-.\scripts\build-windows.ps1 -Deps C:\rusttube-deps build
-.\scripts\build-windows.ps1 -Deps C:\rusttube-deps test
-.\scripts\build-windows.ps1 -Deps C:\rusttube-deps run -Sandbox
+.\scripts\build-windows.ps1 -Deps C:\unlisted-deps build
+.\scripts\build-windows.ps1 -Deps C:\unlisted-deps test
+.\scripts\build-windows.ps1 -Deps C:\unlisted-deps run -Sandbox
 ```
 
 The script sets `PATH` and `LIBMPV_DIR` for its own process and changes nothing
 on the machine. `run` copies `libmpv-2.dll`, `yt-dlp.exe` and
 `WebView2Loader.dll` beside the exe. The last is the loader of the sign-in
 view's WebView2: a GNU build links it as a DLL, where an MSVC build links it
-in, and `rusttube.exe` does not start without it. The `webview2-com-sys` crate
+in, and `unlisted.exe` does not start without it. The `webview2-com-sys` crate
 ships it, and the build puts a copy under
 `target\x86_64-pc-windows-gnu\<profile>\build`, where `run` finds it. A
 Windows release zip needs it beside the exe as well.
@@ -62,12 +60,12 @@ profile can touch your real library. `-Sandbox` prevents that in two ways:
 
 - It points the app at a throwaway profile under the dependency folder, which
   hides the cloud folders that live in your user profile, OneDrive among them.
-- It starts that profile with sync set to off (`RUSTTUBE_SET=sync_mode=off`),
+- It starts that profile with sync set to off (`UNLISTED_SET=sync_mode=off`),
   so the app adopts nothing. This is what covers a cloud client mounted as a
   drive, which the profile folders do not hide: Google Drive (any drive letter
   holding `My Drive`) and pCloud (`P:`).
 
-To test sync itself in the sandbox, set it in `RUSTTUBE_SET` yourself, for
+To test sync itself in the sandbox, set it in `UNLISTED_SET` yourself, for
 example `sync_mode=folder`; your own value is applied after the script's.
 
 Every pull request, and every push to `main`, runs the same build and the full
@@ -93,7 +91,7 @@ stream cache and hover prefetch are cold), autoplays the fixed
 It needs a desktop session, network access, and `yt-dlp` on `PATH` (or next to
 the binary). The app is killed as soon as the first-frame line appears; raw
 logs are kept in a temporary directory printed at the end. `--no-build` reuses
-`target/debug/rusttube` and skips the build step.
+`target/debug/unlisted` and skips the build step.
 
 Every run plays a real video from YouTube. Many runs in a row from one network
 can bring on YouTube's [sign-in check](account.md), so keep the sample small.
@@ -110,23 +108,23 @@ been run on a Mac, and signing in is Windows-only.
 Pushing a `v*` tag (or running the Release workflow manually) builds both
 platforms on GitHub Actions and attaches:
 
-- `RustTube-<version>-macos-arm64.zip` — `RustTube.app` with libmpv, yt-dlp
+- `Unlisted-<version>-macos-arm64.zip` — `Unlisted.app` with libmpv, yt-dlp
   and rclone bundled into `Contents/Frameworks` and `Contents/MacOS`
-- `RustTube-<version>-windows-x64.zip` — `RustTube.exe` with `libmpv-2.dll`,
+- `Unlisted-<version>-windows-x64.zip` — `Unlisted.exe` with `libmpv-2.dll`,
   `WebView2Loader.dll`, `yt-dlp.exe` and `rclone.exe` alongside it. Keep them
   in one folder. ffmpeg (for downloads) and Streamlink are not included
-- `RustTube-<version>-windows-x64-setup.exe` — an installer of the same files.
-  It installs for the current user into `%LOCALAPPDATA%\Programs\RustTube`
+- `Unlisted-<version>-windows-x64-setup.exe` — an installer of the same files.
+  It installs for the current user into `%LOCALAPPDATA%\Programs\Unlisted`
   without an administrator prompt, adds Unlisted to the Start menu (and to the
   desktop if you tick that), and lists it under Windows' installed apps, where
   it can be uninstalled. Uninstalling leaves your library in
-  `%APPDATA%\RustTube`. The installer is built from `installer/rusttube.iss`
+  `%APPDATA%\Unlisted`. The installer is built from `installer/unlisted.iss`
   with [Inno Setup](https://jrsoftware.org/isinfo.php).
 
 All three are unsigned. macOS needs right-click → Open the first time (or
-`xattr -dr com.apple.quarantine RustTube.app`); Windows may show SmartScreen,
+`xattr -dr com.apple.quarantine Unlisted.app`); Windows may show SmartScreen,
 where More info → Run anyway works. App data stays local
-(`%APPDATA%\RustTube` on Windows, `~/Library/Application Support/RustTube` on
+(`%APPDATA%\Unlisted` on Windows, `~/Library/Application Support/Unlisted` on
 macOS).
 
 ### Updates
@@ -135,14 +133,14 @@ Released builds update themselves. Once a day Unlisted asks GitHub for the
 newest release and, when it is newer, shows an **Update** button in the top bar
 and in Settings > Library > Local data.
 
-- **macOS:** `Update & restart` replaces the whole `RustTube.app` bundle —
+- **macOS:** `Update & restart` replaces the whole `Unlisted.app` bundle —
   Frameworks, libmpv and the bundled `yt-dlp` included — checks the download
   against the SHA-256 digest GitHub publishes for that asset, and relaunches
   into the new build. It needs to be running from an `.app` bundle; a loose
   `cargo run` binary only ever reports that a release exists.
 - **Windows:** `Update & restart` downloads and unpacks the release for you.
   After Unlisted closes, an update helper replaces the program files in the
-  existing folder and reopens `RustTube.exe`. Run the packaged `RustTube.exe`
+  existing folder and reopens `Unlisted.exe`. Run the packaged `Unlisted.exe`
   from a folder you can write to; no manual download or replacement is needed.
   An installed copy updates the same way, in the folder it was installed to.
 
@@ -154,7 +152,7 @@ Settings > Library > Local data has **Check for updates automatically** (on by d
 and a manual check. Publishing a release is just tagging: the workflow attaches
 both platform zips and the Windows installer, and the updater matches the zips
 by name. Set
-`RUSTTUBE_NO_UPDATE=1` to skip the check entirely.
+`UNLISTED_NO_UPDATE=1` to skip the check entirely.
 
 The check asks GitHub without an account, so it only sees releases while the
 repository is public. While it is private, Settings says that GitHub shows no
@@ -208,7 +206,7 @@ These opt-in tests need the outside world:
 ```bash
 cargo test mpv_plays_a_video_quickly -- --ignored --nocapture # real playback
 cargo test forced_innertube_failure_plays_through_the_ytdlp_fallback -- --ignored --nocapture
-cargo test -p rusttube-youtube -- --ignored --nocapture # real metadata
+cargo test -p unlisted-youtube -- --ignored --nocapture # real metadata
 ```
 
 `cargo test -- --ignored` runs them all, which also downloads a real video
