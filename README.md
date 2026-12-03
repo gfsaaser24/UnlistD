@@ -7,12 +7,12 @@
 <p align="center">
   <strong>Watch YouTube. Stay unlisted.</strong><br>
   A native desktop client for Windows, written in Rust.<br>
-  No browser engine, no account, no telemetry. Your library stays on your machine.
+  No browser engine, no account, no telemetry. Your library lives on your own machine.
 </p>
 
 <p align="center">
   <img alt="Windows 10 and 11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-346bf1?style=flat-square">
-  <img alt="Rust 1.88 or newer" src="https://img.shields.io/badge/Rust-1.88%2B-346bf1?style=flat-square">
+  <img alt="Rust 1.92 or newer" src="https://img.shields.io/badge/Rust-1.92%2B-346bf1?style=flat-square">
   <img alt="Licence: AGPL-3.0-only" src="https://img.shields.io/badge/licence-AGPL--3.0--only-346bf1?style=flat-square">
 </p>
 
@@ -48,8 +48,8 @@ you are on nobody's list.
     <td width="33%" valign="top">
       <h3>Yours</h3>
       Subscriptions, playlists, history and notes live in one local database.
-      It syncs through a cloud folder you already have, with no server in
-      between.
+      Sync copies it to a cloud folder you already have, with no server in
+      between, and never to anyone else.
     </td>
   </tr>
 </table>

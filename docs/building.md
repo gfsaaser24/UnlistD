@@ -8,7 +8,7 @@ For anyone building Unlisted from source or working on it. [Back to the README](
 
 Requirements:
 
-- Rust 1.88+
+- Rust 1.92+ for the app (the sign-in view's `wry` needs it); 1.88+ for the YouTube core alone
 - **libmpv** development files (the embedded player is linked at build time)
   - macOS: `brew install mpv`
   - Windows: a prebuilt libmpv, with `LIBMPV_DIR` pointing at the folder that
