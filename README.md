@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/brand/unlisted.svg" width="112" height="112" alt="The Unlisted logo: a list with one line missing and a blue play mark in its place">
+  <img src="assets/brand/unlistd.svg" width="112" height="112" alt="The UnlistD logo: a list with one line missing and a blue play mark in its place">
 </p>
 
-<h1 align="center">Unlisted</h1>
+<h1 align="center">UnlistD</h1>
 
 <p align="center">
   <strong>Watch YouTube. Stay unlisted.</strong><br>
@@ -29,7 +29,7 @@
 </p>
 
 On YouTube, an unlisted video plays for whoever has the link and appears on no
-list. Unlisted does the same for the person watching: you see everything, and
+list. UnlistD does the same for the person watching: you see everything, and
 you are on nobody's list.
 
 <table>
@@ -70,7 +70,7 @@ you are on nobody's list.
 | **AI summaries** | Off until you turn them on. Your own key for OpenAI, OpenRouter, Groq or any compatible endpoint, a local one included. |
 | **History and statistics** | Resume points, watch time by day and by channel, and a streak. |
 | **Sync** | One file in Google Drive, OneDrive, iCloud Drive, Dropbox or nine other providers, a plain folder, WebDAV, or rclone. |
-| **Your account, if you want it** | Sign in once and Unlisted copies your subscriptions, playlists, Watch later, Liked videos and history into the local library. It never writes anything back. |
+| **Your account, if you want it** | Sign in once and UnlistD copies your subscriptions, playlists, Watch later, Liked videos and history into the local library. It never writes anything back. |
 
 <p align="center">
   <img src="docs/screenshots/watch.png" width="49%" alt="The watch page: the player with its controls, the description, chapters and Up next">
@@ -79,7 +79,7 @@ you are on nobody's list.
 
 ## Install
 
-Unlisted runs on 64-bit Windows 10 and 11.
+UnlistD runs on 64-bit Windows 10 and 11.
 
 No release has been published yet, so for now it is built from source. You need
 Rust from rustup (`stable-x86_64-pc-windows-gnu`) and one folder holding MinGW,
@@ -87,12 +87,12 @@ libmpv and yt-dlp; [Building](docs/building.md#build-on-windows) says where to
 get each.
 
 ```powershell
-.\scripts\build-windows.ps1 -Deps C:\unlisted-deps build
-.\scripts\build-windows.ps1 -Deps C:\unlisted-deps run
+.\scripts\build-windows.ps1 -Deps C:\unlistd-deps build
+.\scripts\build-windows.ps1 -Deps C:\unlistd-deps run
 ```
 
 When a release is tagged, the workflow attaches an installer
-(`Unlisted-<version>-windows-x64-setup.exe`) that installs for the current user
+(`UnlistD-<version>-windows-x64-setup.exe`) that installs for the current user
 without an administrator prompt and adds a Start menu entry, and a zip of the
 same files. Both are unsigned, so Windows may show SmartScreen: **More info**,
 then **Run anyway**.
@@ -101,14 +101,14 @@ Two helpers are optional. Put `ffmpeg.exe` next to the program, or on `PATH`,
 to turn on downloads. Install [Streamlink](https://streamlink.github.io/) for
 steadier live streams.
 
-> Unlisted was called RustTube until December 2026. A copy that was installed
+> UnlistD was called RustTube until December 2026. A copy that was installed
 > under the old name moves its library, settings and sign-in to the new folders
-> the first time Unlisted starts, and sync picks up the old sync file; see
+> the first time UnlistD starts, and sync picks up the old sync file; see
 > [Moving from RustTube](docs/sync.md#moving-from-rusttube).
 
 ## What it sends, and to whom
 
-There is no Unlisted account, no telemetry and no server of its own. This is
+There is no UnlistD account, no telemetry and no server of its own. This is
 everything that leaves your machine:
 
 | To | What | When |
@@ -142,28 +142,28 @@ details.
 
 ## Status
 
-Version 0.3.15. Windows is where Unlisted is developed and tested. The code
+Version 0.3.15. Windows is where UnlistD is developed and tested. The code
 also builds for macOS, but the features that came with the direct YouTube core
 have not been run on a Mac, and signing in is Windows-only.
 
-Unlisted talks to endpoints YouTube does not document and changes without
-notice. When YouTube reshapes a page, that page shows an error until Unlisted
+UnlistD talks to endpoints YouTube does not document and changes without
+notice. When YouTube reshapes a page, that page shows an error until UnlistD
 is updated; playback usually keeps working.
 
 ## Licence
 
-Unlisted is distributed under the GNU Affero General Public License, version 3
+UnlistD is distributed under the GNU Affero General Public License, version 3
 only. The text is in [LICENSE](LICENSE), and [NOTICE](NOTICE) says which parts
 came from where.
 
 ## Credits
 
-Unlisted stands on other people's work.
+UnlistD stands on other people's work.
 
 **Where the code came from**
 
 - [RustTube](https://github.com/throwin5s/RustTube) by throwin5s is the app
-  Unlisted was forked from. Its embedded player, local library, cloud sync and
+  UnlistD was forked from. Its embedded player, local library, cloud sync and
   statistics are the base everything here is built on.
 - [tubetui](https://github.com/polblancoo/tubetui) by polblancoo is where the
   YouTube request and the response parsers in `crates/youtube` were ported

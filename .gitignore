@@ -7,7 +7,7 @@
 /.freebuff/
 /.screens/
 # Sync snapshots are user data and must never be committed
-unlisted-sync.json
-.unlisted-sync.json.tmp
+unlistd-sync.json
+.unlistd-sync.json.tmp
 rusttube-sync.json
 .rusttube-sync.json.tmp

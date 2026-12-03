@@ -4038,7 +4038,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
 
 [[package]]
-name = "unlisted"
+name = "unlistd"
 version = "0.3.15"
 dependencies = [
  "cc",
@@ -4061,7 +4061,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
- "unlisted-youtube",
+ "unlistd-youtube",
  "uuid",
  "webview2-com",
  "windows-core",
@@ -4070,7 +4070,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "unlisted-youtube"
+name = "unlistd-youtube"
 version = "0.1.0"
 dependencies = [
  "futures-util",

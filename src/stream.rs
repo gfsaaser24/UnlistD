@@ -222,13 +222,13 @@ fn watch_url(id: &str) -> String {
 }
 
 pub fn timing_enabled() -> bool {
-    std::env::var_os("UNLISTED_TIMING").is_some()
+    std::env::var_os("UNLISTD_TIMING").is_some()
 }
 
 fn log_timing(label: &str, started: Instant) {
     if timing_enabled() {
         eprintln!(
-            "[unlisted timing] {label}: {:.2}s",
+            "[unlistd timing] {label}: {:.2}s",
             started.elapsed().as_secs_f64()
         );
     }
@@ -238,7 +238,7 @@ fn log_timing(label: &str, started: Instant) {
 /// stream. Async because the playlist is fetched over HTTP; yt-dlp and
 /// Streamlink run on a blocking thread.
 pub async fn resolve(id: &str, options: Options) -> Result<Resolved, NoStream> {
-    let force_ytdlp = std::env::var_os("UNLISTED_DISABLE_INNERTUBE").is_some();
+    let force_ytdlp = std::env::var_os("UNLISTD_DISABLE_INNERTUBE").is_some();
     resolve_with(id, options, force_ytdlp).await
 }
 
@@ -298,7 +298,7 @@ async fn resolve_with(
         Some(manifest) => Some(manifest),
         None => {
             let request = request.clone();
-            let legacy = std::env::var_os("UNLISTED_LEGACY_YTDLP").is_some();
+            let legacy = std::env::var_os("UNLISTD_LEGACY_YTDLP").is_some();
             tokio::task::spawn_blocking(move || manifest_blocking(&request, legacy))
                 .await
                 .ok()
@@ -485,7 +485,7 @@ fn streamlink_program(
 /// video id, which reaches the app from the sync file and library imports too
 /// and ends up on this command line.
 fn streamlink_args(id: &str, max_height: u32) -> Option<Vec<String>> {
-    if !unlisted_youtube::is_video_id(id) {
+    if !unlistd_youtube::is_video_id(id) {
         return None;
     }
     Some(vec![
@@ -1565,7 +1565,7 @@ https://host/avc1-1440p30/index.m3u8
     /// its own.
     #[cfg(windows)]
     fn streamlink_stub(name: &str, body: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("unlisted-stream-{name}-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("unlistd-stream-{name}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let stub = dir.join("streamlink.cmd");
         std::fs::write(&stub, body).unwrap();
@@ -1604,7 +1604,7 @@ https://host/avc1-1440p30/index.m3u8
             assert_eq!(url, None, "{name}");
         }
         // No such program.
-        let missing = std::env::temp_dir().join(format!("unlisted-stream-missing-{}", uuid::Uuid::new_v4()));
+        let missing = std::env::temp_dir().join(format!("unlistd-stream-missing-{}", uuid::Uuid::new_v4()));
         assert_eq!(
             streamlink_url(&missing.join("streamlink.exe"), "dQw4w9WgXcQ", 1080, Duration::from_secs(20)),
             None
@@ -1754,7 +1754,7 @@ https://host/avc1-1440p30/index.m3u8
 
     #[test]
     fn copies_of_the_session_left_by_an_earlier_run_are_deleted_and_nothing_else_is() {
-        let folder = std::env::temp_dir().join(format!("unlisted-stream-copies-{}", uuid::Uuid::new_v4()));
+        let folder = std::env::temp_dir().join(format!("unlistd-stream-copies-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&folder).unwrap();
         let left = folder.join(session_copy_name());
         for file in [left.clone(), folder.join("cookies.txt"), folder.join("session.json")] {
@@ -1772,7 +1772,7 @@ https://host/avc1-1440p30/index.m3u8
     /// once, still deletes the copy it was handed.
     #[test]
     fn a_signed_lookup_dropped_before_it_runs_deletes_the_copy() {
-        let path = std::env::temp_dir().join(format!("unlisted-stream-unpolled-{}.txt", uuid::Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("unlistd-stream-unpolled-{}.txt", uuid::Uuid::new_v4()));
         std::fs::write(&path, "cookies").unwrap();
         let lookup = resolve_signed("dQw4w9WgXcQ", 720, false, CookieCopy::new(path.clone()));
         assert!(path.exists());
@@ -1792,7 +1792,7 @@ https://host/avc1-1440p30/index.m3u8
 
     #[test]
     fn the_copy_of_the_session_is_deleted_when_the_lookup_lets_go_of_it() {
-        let path = std::env::temp_dir().join(format!("unlisted-stream-copy-{}.txt", uuid::Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("unlistd-stream-copy-{}.txt", uuid::Uuid::new_v4()));
         std::fs::write(&path, "cookies").unwrap();
         drop(CookieCopy(path.clone()));
         assert!(!path.exists());

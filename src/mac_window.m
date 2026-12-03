@@ -8,7 +8,7 @@
 
 #import <Cocoa/Cocoa.h>
 
-void unlisted_set_traffic_lights_visible(int visible) {
+void unlistd_set_traffic_lights_visible(int visible) {
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
         NSWindow *window = [app keyWindow] ?: [app mainWindow];

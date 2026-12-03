@@ -2,7 +2,7 @@
 
 How video is found, started and played, plus downloads and controls. [Back to the README](../README.md)
 
-egui cannot decode video, so by default Unlisted links **libmpv** and renders its
+egui cannot decode video, so by default UnlistD links **libmpv** and renders its
 frames inside the app window through an OpenGL paint callback. Settings >
 Playback can instead open the stream in a normal **mpv** window. Both modes use
 mpv for decoding and yt-dlp for resolution; the external mode talks to mpv over
@@ -49,7 +49,7 @@ play/pause, 10-second skips, mute, a volume slider, fullscreen and a
 saves videos or adds them to a playlist. **Full-width player (hide Up next)**
 is in Settings > Playback. Speed, mute and quality persist in the settings
 table. When YouTube's watch page cannot be read or has
-no description, Unlisted asks the bundled yt-dlp for public metadata without
+no description, UnlistD asks the bundled yt-dlp for public metadata without
 interrupting playback.
 
 Hover previews use a separate muted, looping libmpv instance. After 140 ms the
@@ -75,7 +75,7 @@ Live streams play through the same built-in path, with no resume point, chapters
 or SponsorBlock lookup, and a stream that has not started shows when it is
 scheduled instead of trying to play. When
 [Streamlink](https://streamlink.github.io/) is installed (on `PATH` or next to
-the exe), Unlisted asks it for the URL of a live stream you open and falls back
+the exe), UnlistD asks it for the URL of a live stream you open and falls back
 to the built-in path if it has none within 8 seconds; it is run with
 `--no-config`, so its own cookies and headers are never sent. **Use Streamlink
 for live streams when installed** in Settings > Playback turns that off.
@@ -83,7 +83,7 @@ for live streams when installed** in Settings > Playback turns that off.
 On Windows, yt-dlp looks through every folder on `PATH` and fails a video when
 one of them is a link Windows will not let it walk through ("untrusted mount
 point", error 448), which another program's installer can leave there. At
-start Unlisted rewrites its own copy of `PATH`, naming the real folder each
+start UnlistD rewrites its own copy of `PATH`, naming the real folder each
 link leads to and dropping one that leads nowhere. Nothing on the machine is
 changed.
 
@@ -98,7 +98,7 @@ it).
 
 ### SponsorBlock
 
-On by default; Settings turns it off. Unlisted asks the public SponsorBlock API
+On by default; Settings turns it off. UnlistD asks the public SponsorBlock API
 (`sponsor.ajay.app`) which ranges in the current video are skippable and jumps
 over the categories you choose. The lookup does not name the video: it sends
 the first four characters of the SHA-256 of the video ID and picks its own
@@ -116,17 +116,17 @@ failure, and opened or shown in its folder once it is saved. Removing an entry
 from the list never deletes the saved file.
 
 Downloads need `ffmpeg`: YouTube serves picture and sound as separate files,
-and ffmpeg joins them. Put `ffmpeg.exe` next to `Unlisted.exe` or install it on
+and ffmpeg joins them. Put `ffmpeg.exe` next to `UnlistD.exe` or install it on
 `PATH`; without it the Download entry is disabled and says so.
 
-Files go to `Videos\Unlisted` in your user folder on Windows and
-`Movies/Unlisted` on macOS, named after the video's title. **Change folder…**
+Files go to `Videos\UnlistD` in your user folder on Windows and
+`Movies/UnlistD` on macOS, named after the video's title. **Change folder…**
 on the Downloads page picks another place; the choice stays on this device. The
 picture is capped at the quality you have set: H.264 with AAC in
 an MP4 up to 1080p, VP9 or AV1 above that. Live and upcoming videos cannot be
 downloaded.
 
-Closing Unlisted stops running downloads. They are listed as interrupted the
+Closing UnlistD stops running downloads. They are listed as interrupted the
 next time, and **Retry** continues from what was already fetched. Downloads are
 anonymous: `yt-dlp` is never given cookies or an account.
 

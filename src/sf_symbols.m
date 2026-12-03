@@ -28,7 +28,7 @@ static NSRect aspect_fit_rect(NSImage *image, CGFloat box) {
     return NSMakeRect((box - width) / 2.0, (box - height) / 2.0, width, height);
 }
 
-bool unlisted_render_sf_symbol(
+bool unlistd_render_sf_symbol(
     const char *name,
     uint32_t size,
     bool with_check,

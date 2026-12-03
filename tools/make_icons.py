@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Generate Unlisted's app icons without any third-party imaging library.
+"""Generate UnlistD's app icons without any third-party imaging library.
 
-Draws the logo in assets/brand/unlisted.svg: a black rounded square holding a
+Draws the logo in assets/brand/unlistd.svg: a black rounded square holding a
 list of two light bars with a blue play mark where the middle bar would be.
 Writes the PNG sizes, a multi-size .ico and an .icns.
 """
@@ -13,7 +13,7 @@ import zlib
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ICONS = os.path.join(ROOT, "icons")
 
-# The logo's own units: a 1024 square, as in assets/brand/unlisted.svg.
+# The logo's own units: a 1024 square, as in assets/brand/unlistd.svg.
 TILE = (0, 0, 0)
 EDGE = (43, 44, 49)
 BAR = (232, 232, 234)

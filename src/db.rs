@@ -2137,7 +2137,7 @@ pub fn list_playlist_items(conn: &Connection, playlist_id: &str) -> Vec<Playlist
 // A row the library has already is left as it is, a row the user removed here
 // (its tombstone) stays removed, and nothing is ever deleted. Unlike a Takeout
 // import, which the user starts with a file in hand, this one runs by itself,
-// so it must not undo what the user did in Unlisted.
+// so it must not undo what the user did in UnlistD.
 
 /// A video as the account import hands it to the library.
 #[derive(Clone, Debug, Default)]
@@ -2962,7 +2962,7 @@ pub fn export_payload(conn: &Connection, generated_by: &str) -> SyncPayload {
 pub fn merge_payload(conn: &mut Connection, payload: &SyncPayload) -> Result<MergeReport, String> {
     if payload.version > SYNC_VERSION {
         return Err(format!(
-            "The sync file was written by a newer version of Unlisted (format {}). Update this app instead of overwriting it.",
+            "The sync file was written by a newer version of UnlistD (format {}). Update this app instead of overwriting it.",
             payload.version
         ));
     }
@@ -3317,7 +3317,7 @@ pub fn read_library(path: &Path) -> Result<SyncPayload, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("The file could not be opened: {e}"))?;
     let size = file.metadata().map_err(|e| format!("The file could not be read: {e}"))?.len();
     if size > MAX_LIBRARY_BYTES {
-        return Err("This file is too large to be a Unlisted library.".into());
+        return Err("This file is too large to be a UnlistD library.".into());
     }
     let mut text = String::new();
     // Bounded as well: the file can grow after its size was asked for.
@@ -3326,7 +3326,7 @@ pub fn read_library(path: &Path) -> Result<SyncPayload, String> {
     // for an empty library. A real one always says which format it is.
     match serde_json::from_str::<SyncPayload>(&text) {
         Ok(payload) if read.is_ok() && payload.version > 0 => Ok(payload),
-        _ => Err("This file is not a Unlisted library.".into()),
+        _ => Err("This file is not a UnlistD library.".into()),
     }
 }
 
@@ -4668,7 +4668,7 @@ mod tests {
 
     /// A file in the temporary folder that no other test uses.
     fn temp_file(name: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("unlisted-db-test-{}-{name}", std::process::id()))
+        std::env::temp_dir().join(format!("unlistd-db-test-{}-{name}", std::process::id()))
     }
 
     /// Covers AE2: 250 channels in the file, 30 of them already followed.
@@ -4833,7 +4833,7 @@ mod tests {
             std::fs::write(&path, content).unwrap();
             read_library(&path).err()
         };
-        let refusal = Some("This file is not a Unlisted library.".to_string());
+        let refusal = Some("This file is not a UnlistD library.".to_string());
         assert_eq!(read("Channel Id,Channel Url,Channel Title\n"), refusal);
         assert_eq!(read(""), refusal);
         assert_eq!(read("[1, 2, 3]"), refusal);
@@ -4841,7 +4841,7 @@ mod tests {
         assert_eq!(read(r#"{"subscriptions": "none", "app": "other"}"#), refusal);
         assert_eq!(read(r#"{"app": "other", "items": []}"#), refusal);
 
-        // A library from a newer Unlisted is read, and refused by the merge.
+        // A library from a newer UnlistD is read, and refused by the merge.
         std::fs::write(&path, r#"{"version": 3, "subscriptions": []}"#).unwrap();
         let newer = read_library(&path).unwrap();
         assert!(merge_payload(&mut memory_db(), &newer).is_err());
@@ -4852,7 +4852,7 @@ mod tests {
         drop(file);
         let too_large = read_library(&path).err();
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(too_large, Some("This file is too large to be a Unlisted library.".to_string()));
+        assert_eq!(too_large, Some("This file is too large to be a UnlistD library.".to_string()));
 
         let missing = read_library(&path).err().unwrap();
         assert!(missing.starts_with("The file could not be opened"), "{missing}");

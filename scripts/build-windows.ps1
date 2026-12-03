@@ -1,4 +1,4 @@
-# Build, test or run Unlisted on Windows with the GNU toolchain.
+# Build, test or run UnlistD on Windows with the GNU toolchain.
 #
 #   .\scripts\build-windows.ps1 -Deps C:\path\to\deps build
 #   .\scripts\build-windows.ps1 -Deps C:\path\to\deps test
@@ -48,7 +48,7 @@ foreach ($need in @("mingw64\bin\gcc.exe", "libmpv\libmpv.dll.a", "libmpv\libmpv
 # Everything set below is undone at the end, so a second call from the same
 # shell starts from the real profile and PATH again.
 $touched = "PATH", "LIBMPV_DIR", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOME",
-    "OneDrive", "OneDriveConsumer", "OneDriveCommercial", "UNLISTED_SET"
+    "OneDrive", "OneDriveConsumer", "OneDriveCommercial", "UNLISTD_SET"
 $before = @{}
 foreach ($name in $touched) { $before[$name] = [Environment]::GetEnvironmentVariable($name, "Process") }
 
@@ -81,7 +81,7 @@ switch ($Action) {
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
     "probe" {
-        cargo run -q -p unlisted-youtube --example probe --features probe @cargoArgs -- @Rest
+        cargo run -q -p unlistd-youtube --example probe --features probe @cargoArgs -- @Rest
         exit $LASTEXITCODE
     }
     "run" {
@@ -111,10 +111,10 @@ switch ($Action) {
             # The profile folders hide OneDrive, but not a cloud client mounted as
             # a drive (Google Drive, pCloud). A profile with a sync mode saved is
             # never given one by the app, so the sandbox starts with sync off. It
-            # goes first, so a tester's own UNLISTED_SET can still turn sync on.
-            $env:UNLISTED_SET = (@("sync_mode=off", $env:UNLISTED_SET) | Where-Object { $_ }) -join ","
+            # goes first, so a tester's own UNLISTD_SET can still turn sync on.
+            $env:UNLISTD_SET = (@("sync_mode=off", $env:UNLISTD_SET) | Where-Object { $_ }) -join ","
         }
-        & (Join-Path $out "unlisted.exe") @Rest
+        & (Join-Path $out "unlistd.exe") @Rest
         exit $LASTEXITCODE
     }
 }

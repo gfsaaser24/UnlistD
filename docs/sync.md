@@ -4,22 +4,22 @@ Where the library lives, how devices are kept alike, and how to move data in and
 
 | Platform | Location |
 | --- | --- |
-| macOS | `~/Library/Application Support/Unlisted/unlisted.db` |
-| Windows | `%APPDATA%\Unlisted\unlisted.db` |
+| macOS | `~/Library/Application Support/UnlistD/unlistd.db` |
+| Windows | `%APPDATA%\UnlistD\unlistd.db` |
 
 ### Cloud sync
 
-Settings → Library → Cross-device sync writes **one** `unlisted-sync.json` snapshot into a
+Settings → Library → Cross-device sync writes **one** `unlistd-sync.json` snapshot into a
 cloud folder you already have, or any WebDAV collection. Your provider's own
-client moves the file; Unlisted only merges it. There is no Unlisted account and
+client moves the file; UnlistD only merges it. There is no UnlistD account and
 no server in between.
 
-Pick **Cloud account** and Unlisted lists the clients whose folders it finds on this
+Pick **Cloud account** and UnlistD lists the clients whose folders it finds on this
 machine: **Google Drive, OneDrive, iCloud Drive, Dropbox, Box, pCloud, Proton
 Drive, Nextcloud, MEGA, Tresorit, Yandex Disk, Jottacloud and Koofr**. It
 never asks for a password — signing in to the provider's desktop app is the whole
 setup — and it stores the *provider*, not a path, so the same choice means
-`Unlisted/unlisted-sync.json` inside that account on macOS and Windows alike.
+`UnlistD/unlistd-sync.json` inside that account on macOS and Windows alike.
 
 Because no path is stored, a second machine set to the same provider picks up the
 same file wherever that client mounts it (`~/Library/CloudStorage/…` on macOS, a
@@ -42,8 +42,8 @@ WebDAV covers Nextcloud/ownCloud-style servers.
 
 **MEGA without a desktop client** uses rclone: pick **rclone** and run the
 bundled wizard once per machine (`rclone config` → new remote → choose MEGA →
-email, password and 2FA code). Unlisted lists the remotes rclone already has as
-clickable chips and stores the path (e.g. `MegaUnlisted:Unlisted`) itself, so
+email, password and 2FA code). UnlistD lists the remotes rclone already has as
+clickable chips and stores the path (e.g. `MegaUnlistD:UnlistD`) itself, so
 there is nothing to retype or install, and it never stores your MEGA password.
 
 ### Merge rules
@@ -66,7 +66,7 @@ Settings → Library has three buttons. Each opens a file dialog and acts at onc
 **Import from Google Takeout** follows the channels you are subscribed to on
 YouTube. At [takeout.google.com](https://takeout.google.com) select **YouTube
 and YouTube Music** with subscriptions included, and export as **zip**. Give
-Unlisted the zip as it arrived, or the `subscriptions.csv` inside it; the
+UnlistD the zip as it arrived, or the `subscriptions.csv` inside it; the
 export can be in any language. The zip is read in memory and nothing is
 unpacked to disk. Channels you already follow are left as they are, a channel
 you had unsubscribed from is followed again, and the result reads like
@@ -87,41 +87,41 @@ cannot bring back something you deleted after the backup was made.
 The WebDAV password is stored locally in the app database, never in the synced
 snapshot. Use provider app passwords; a future version should move this to the
 OS keychain. rclone keeps its own credentials in `rclone.conf`, outside
-Unlisted — the app only stores the remote path.
+UnlistD — the app only stores the remote path.
 
 ## Moving from RustTube
 
-Unlisted was called RustTube until December 2026. The first time Unlisted
+UnlistD was called RustTube until December 2026. The first time UnlistD
 starts on a machine that ran RustTube, it moves what RustTube left behind:
 
 | What | From | To |
 | --- | --- | --- |
-| Library and settings | `%APPDATA%\RustTube` | `%APPDATA%\Unlisted` |
-| Database file | `rusttube.db` | `unlisted.db` |
-| YouTube sign-in | `%LOCALAPPDATA%\RustTube` | `%LOCALAPPDATA%\Unlisted` |
+| Library and settings | `%APPDATA%\RustTube` | `%APPDATA%\UnlistD` |
+| Database file | `rusttube.db` | `unlistd.db` |
+| YouTube sign-in | `%LOCALAPPDATA%\RustTube` | `%LOCALAPPDATA%\UnlistD` |
 
 On macOS the library moves from `~/Library/Application Support/RustTube`, and
 on Linux from `~/.local/share/rusttube`. A folder moves only while the new one
 does not exist yet, so this happens once. If a folder cannot be moved, usually
-because RustTube is still running, Unlisted says so and does not start;
+because RustTube is still running, UnlistD says so and does not start;
 nothing is changed, and starting it again after closing RustTube finishes the
 move.
 
-The sync file is now `Unlisted/unlisted-sync.json` in a cloud folder, and
-`unlisted-sync.json` everywhere else. While the old file
+The sync file is now `UnlistD/unlistd-sync.json` in a cloud folder, and
+`unlistd-sync.json` everywhere else. While the old file
 (`RustTube/rusttube-sync.json`, or `rusttube-sync.json`) is still there, every
 sync also reads it and writes the merged library back to it, so a device still
 running RustTube and an updated one keep exchanging changes. Once every device
-runs Unlisted, delete the old file and only the new one is kept. A WebDAV
+runs UnlistD, delete the old file and only the new one is kept. A WebDAV
 address that names its own file has no old file. With rclone, the folder the
-app picked for a remote, `<remote>:RustTube`, becomes `<remote>:Unlisted`, so an
+app picked for a remote, `<remote>:RustTube`, becomes `<remote>:UnlistD`, so an
 updated device and a newly set up one use the same folder; a path you typed
 yourself is kept.
 
-The installer puts the program in `%LOCALAPPDATA%\Programs\Unlisted`. An install
+The installer puts the program in `%LOCALAPPDATA%\Programs\UnlistD`. An install
 made under the old name stays in `%LOCALAPPDATA%\Programs\RustTube` with its
 RustTube shortcuts; move anything you added there, such as `ffmpeg.exe`, into
 the new folder, then delete the old folder and shortcuts. Videos downloaded before the rename stay in
 `Videos\RustTube` and still open from the Downloads page; new downloads go to
-`Videos\Unlisted` unless you chose a folder. The settings read from the
-environment for testing are now named `UNLISTED_` instead of `RUSTTUBE_`.
+`Videos\UnlistD` unless you chose a folder. The settings read from the
+environment for testing are now named `UNLISTD_` instead of `RUSTTUBE_`.

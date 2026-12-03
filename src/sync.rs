@@ -1,14 +1,14 @@
 //! Cross-device synchronisation.
 //!
-//! Unlisted stores one JSON snapshot in the storage you already have: the folder
+//! UnlistD stores one JSON snapshot in the storage you already have: the folder
 //! a cloud client (Google Drive, OneDrive, iCloud Drive, Dropbox, Box, Proton
 //! Drive, Nextcloud, MEGA and more) keeps in sync, any other synced folder, a
 //! WebDAV server, or an rclone remote (MEGA and anything else rclone speaks).
-//! There is no Unlisted account and no server of ours in the middle.
+//! There is no UnlistD account and no server of ours in the middle.
 //!
 //! Cloud mode stores the *provider*, not a path, so the same setup means the
 //! same place on macOS and Windows: whichever folder that client mounts, the
-//! snapshot lives in `Unlisted/unlisted-sync.json` inside it.
+//! snapshot lives in `UnlistD/unlistd-sync.json` inside it.
 //!
 //! A sync is always: pull -> merge into SQLite -> write merged snapshot back.
 //! Merging is record level (see `db::merge_payload`), so adding a subscription
@@ -21,9 +21,9 @@ use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-pub const SNAPSHOT_NAME: &str = "unlisted-sync.json";
-/// Folder Unlisted owns inside a cloud provider's mount.
-const CLOUD_SUBFOLDER: &str = "Unlisted";
+pub const SNAPSHOT_NAME: &str = "unlistd-sync.json";
+/// Folder UnlistD owns inside a cloud provider's mount.
+const CLOUD_SUBFOLDER: &str = "UnlistD";
 /// The file's name and the cloud folder before the app was renamed from
 /// RustTube. While a file under the old name exists, every sync reads it too
 /// and writes the merged library back to it as well as to the new one, so a
@@ -39,7 +39,7 @@ pub struct SyncSettings {
     /// Provider key for cloud mode, e.g. "gdrive". Portable across platforms.
     pub cloud: String,
     pub folder: String,
-    /// Remote path for the rclone transport, e.g. `mega:Unlisted`.
+    /// Remote path for the rclone transport, e.g. `mega:UnlistD`.
     pub rclone: String,
     pub webdav_url: String,
     pub webdav_user: String,
@@ -83,12 +83,12 @@ pub struct SyncPreset {
 }
 
 /// The rclone folder to sync with. The folder the app picked for a remote was
-/// `<remote>:RustTube` before the rename and is `<remote>:Unlisted` now; an old
+/// `<remote>:RustTube` before the rename and is `<remote>:UnlistD` now; an old
 /// pick is read as the new one, so an updated device and a fresh one meet in
 /// the same folder. A path the user typed is used as it is.
 fn rclone_target(saved: &str) -> String {
     match saved.trim().trim_end_matches('/').strip_suffix(":RustTube") {
-        Some(remote) if !remote.is_empty() && !remote.contains(['/', ':']) => format!("{remote}:Unlisted"),
+        Some(remote) if !remote.is_empty() && !remote.contains(['/', ':']) => format!("{remote}:UnlistD"),
         _ => saved.to_string(),
     }
 }
@@ -96,7 +96,7 @@ fn rclone_target(saved: &str) -> String {
 /// The folder the app picked for a remote before the rename, when `target` is
 /// the one it picks now.
 fn old_rclone_target(target: &str) -> Option<String> {
-    let remote = target.trim().trim_end_matches('/').strip_suffix(":Unlisted")?;
+    let remote = target.trim().trim_end_matches('/').strip_suffix(":UnlistD")?;
     (!remote.is_empty() && !remote.contains(['/', ':'])).then(|| format!("{remote}:RustTube"))
 }
 
@@ -172,7 +172,7 @@ impl SyncSettings {
 
 /// A cloud service whose desktop client keeps a normal folder (or mounted
 /// drive) on this machine. Being signed in to one of these is the whole setup:
-/// the snapshot lives in `Unlisted/` inside it.
+/// the snapshot lives in `UnlistD/` inside it.
 pub struct CloudMount {
     pub key: &'static str,
     pub label: &'static str,
@@ -209,9 +209,9 @@ fn cloud_folder_in(
         .map(|(_, _, path)| path.join(CLOUD_SUBFOLDER))
 }
 
-/// A cloud client Unlisted can find without being asked for a path. Signing in
+/// A cloud client UnlistD can find without being asked for a path. Signing in
 /// to its desktop app is the whole setup; the snapshot then lives in a
-/// `Unlisted` folder inside the mount.
+/// `UnlistD` folder inside the mount.
 struct Provider {
     key: &'static str,
     label: &'static str,
@@ -596,7 +596,7 @@ async fn push(settings: &SyncSettings, http: &Client, body: &str) -> Result<(), 
     }
 }
 
-/// The remote file Unlisted keeps, e.g. `mega:Unlisted/unlisted-sync.json`.
+/// The remote file UnlistD keeps, e.g. `mega:UnlistD/unlistd-sync.json`.
 fn rclone_file(target: &str) -> Result<String, String> {
     rclone_file_named(target, SNAPSHOT_NAME)
 }
@@ -604,17 +604,17 @@ fn rclone_file(target: &str) -> Result<String, String> {
 fn rclone_file_named(target: &str, name: &str) -> Result<String, String> {
     let target = target.trim().trim_end_matches('/');
     if target.is_empty() {
-        return Err("Set the rclone remote first, for example mega:Unlisted".into());
+        return Err("Set the rclone remote first, for example mega:UnlistD".into());
     }
     if !target.contains(':') {
-        return Err("The rclone path needs a remote name, for example mega:Unlisted".into());
+        return Err("The rclone path needs a remote name, for example mega:UnlistD".into());
     }
     Ok(format!("{target}/{name}"))
 }
 
 /// The rclone shipped inside the macOS bundle and the Windows package, falling
 /// back to PATH for development builds. rclone keeps its own remote config, so
-/// Unlisted never stores a MEGA password.
+/// UnlistD never stores a MEGA password.
 pub fn rclone_binary() -> PathBuf {
     crate::tools::locate("rclone")
         .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "rclone.exe" } else { "rclone" }))
@@ -706,7 +706,7 @@ fn rclone_push_blocking(target: &str, name: &str, body: &str) -> Result<(), Stri
     let _ = rclone_command().arg("mkdir").arg(&dir).output();
 
     // Upload from a file rather than stdin so rclone can retry by itself.
-    let tmp = std::env::temp_dir().join(format!("unlisted-sync-{}.json", uuid::Uuid::new_v4()));
+    let tmp = std::env::temp_dir().join(format!("unlistd-sync-{}.json", uuid::Uuid::new_v4()));
     std::fs::write(&tmp, body).map_err(|e| format!("Could not write {}: {e}", tmp.display()))?;
     let output = rclone_command()
         .args(["--quiet", "--retries", "1", "--contimeout", "15s", "--timeout", "60s"])
@@ -835,14 +835,14 @@ mod tests {
     #[test]
     fn expands_home_prefix() {
         let home = home_dir().expect("home");
-        let expanded = expand_path("~/Documents/Unlisted").unwrap();
-        assert_eq!(expanded, home.join("Documents/Unlisted"));
+        let expanded = expand_path("~/Documents/UnlistD").unwrap();
+        assert_eq!(expanded, home.join("Documents/UnlistD"));
         assert_eq!(expand_path("~").unwrap(), home);
     }
 
     #[test]
     fn keeps_absolute_paths() {
-        let path = if cfg!(target_os = "windows") { "C:\\Users\\me\\Sync" } else { "/tmp/unlisted-sync" };
+        let path = if cfg!(target_os = "windows") { "C:\\Users\\me\\Sync" } else { "/tmp/unlistd-sync" };
         assert_eq!(expand_path(path).unwrap().display().to_string(), path);
     }
 
@@ -853,18 +853,18 @@ mod tests {
 
     #[test]
     fn the_rclone_folder_the_app_picked_before_the_rename_is_read_as_the_new_one() {
-        assert_eq!(rclone_target("mega:RustTube"), "mega:Unlisted");
-        assert_eq!(rclone_target("MegaUnlisted:RustTube/"), "MegaUnlisted:Unlisted");
+        assert_eq!(rclone_target("mega:RustTube"), "mega:UnlistD");
+        assert_eq!(rclone_target("MegaUnlistD:RustTube/"), "MegaUnlistD:UnlistD");
         assert_eq!(rclone_target("mega:Backups/RustTube"), "mega:Backups/RustTube", "typed by the user");
-        assert_eq!(rclone_target("mega:Unlisted"), "mega:Unlisted");
-        assert_eq!(old_rclone_target("mega:Unlisted"), Some("mega:RustTube".to_string()));
-        assert_eq!(old_rclone_target("mega:Backups/Unlisted"), None);
+        assert_eq!(rclone_target("mega:UnlistD"), "mega:UnlistD");
+        assert_eq!(old_rclone_target("mega:UnlistD"), Some("mega:RustTube".to_string()));
+        assert_eq!(old_rclone_target("mega:Backups/UnlistD"), None);
     }
 
     #[test]
     fn a_webdav_address_that_names_its_file_has_no_old_file() {
         let webdav = |url: &str| SyncSettings { mode: "webdav".into(), webdav_url: url.into(), ..Default::default() };
-        assert!(old_file(&webdav("https://cloud.example.com/dav/unlisted-sync.json")).is_none());
+        assert!(old_file(&webdav("https://cloud.example.com/dav/unlistd-sync.json")).is_none());
         assert!(old_file(&webdav("https://cloud.example.com/dav/mine.json")).is_none());
         assert!(matches!(
             old_file(&webdav("https://cloud.example.com/dav/")),
@@ -887,7 +887,7 @@ mod tests {
     /// changes travel both ways for as long as the old file is there.
     #[tokio::test]
     async fn an_updated_device_and_one_still_called_rusttube_keep_exchanging_changes() {
-        let dir = std::env::temp_dir().join(format!("unlisted-sync-old-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("unlistd-sync-old-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let settings = SyncSettings { mode: "folder".into(), folder: dir.display().to_string(), ..Default::default() };
         let old = Mutex::new(db::open(&dir.join("old.db")).expect("db old"));
@@ -915,7 +915,7 @@ mod tests {
     /// RustTube keeps one file.
     #[tokio::test]
     async fn no_old_file_is_made_where_there_was_none() {
-        let dir = std::env::temp_dir().join(format!("unlisted-sync-new-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("unlistd-sync-new-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let settings = SyncSettings { mode: "folder".into(), folder: dir.display().to_string(), ..Default::default() };
         let conn = Mutex::new(db::open(&dir.join("a.db")).expect("db"));
@@ -927,7 +927,7 @@ mod tests {
 
     #[tokio::test]
     async fn folder_sync_round_trip_between_two_devices() {
-        let dir = std::env::temp_dir().join(format!("unlisted-sync-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("unlistd-sync-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let settings = SyncSettings {
             mode: "folder".into(),
@@ -1007,7 +1007,7 @@ mod tests {
 
     #[test]
     fn finds_cloud_mounts_by_their_platform_paths() {
-        let home = std::env::temp_dir().join(format!("unlisted-home-{}", uuid::Uuid::new_v4()));
+        let home = std::env::temp_dir().join(format!("unlistd-home-{}", uuid::Uuid::new_v4()));
         let mount = home.join("Library/CloudStorage/GoogleDrive-me@example.com/My Drive");
         std::fs::create_dir_all(&mount).expect("gdrive mount");
         std::fs::create_dir_all(home.join("pCloud Drive")).expect("pcloud mount");
@@ -1025,7 +1025,7 @@ mod tests {
 
     #[test]
     fn finds_the_newer_cloud_clients_too() {
-        let home = std::env::temp_dir().join(format!("unlisted-home-{}", uuid::Uuid::new_v4()));
+        let home = std::env::temp_dir().join(format!("unlistd-home-{}", uuid::Uuid::new_v4()));
         for folder in [
             "MEGA",
             "Nextcloud",
@@ -1061,7 +1061,7 @@ mod tests {
 
     #[test]
     fn prefers_the_live_mount_over_a_signed_out_leftover() {
-        let home = std::env::temp_dir().join(format!("unlisted-home-{}", uuid::Uuid::new_v4()));
+        let home = std::env::temp_dir().join(format!("unlistd-home-{}", uuid::Uuid::new_v4()));
         let live = home.join("Library/CloudStorage/ProtonDrive-me@example.com");
         let leftover =
             home.join("Library/CloudStorage/ProtonDrive-me@example.com (22-04-2024 13/57)");
@@ -1076,7 +1076,7 @@ mod tests {
 
     #[test]
     fn keeps_one_mount_per_provider() {
-        let home = std::env::temp_dir().join(format!("unlisted-home-{}", uuid::Uuid::new_v4()));
+        let home = std::env::temp_dir().join(format!("unlistd-home-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(home.join("Dropbox")).expect("dropbox");
         std::fs::create_dir_all(home.join("OneDrive")).expect("onedrive");
         let other = home.join("elsewhere");
@@ -1090,11 +1090,11 @@ mod tests {
 
     #[test]
     fn cloud_folder_lands_inside_the_provider_mount() {
-        let home = std::env::temp_dir().join(format!("unlisted-home-{}", uuid::Uuid::new_v4()));
+        let home = std::env::temp_dir().join(format!("unlistd-home-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(home.join("OneDrive")).expect("onedrive");
         assert_eq!(
             cloud_folder_in(&home, None, "onedrive"),
-            Some(home.join("OneDrive/Unlisted"))
+            Some(home.join("OneDrive/UnlistD"))
         );
         assert_eq!(cloud_folder_in(&home, None, "dropbox"), None, "not installed");
         std::fs::remove_dir_all(&home).ok();
@@ -1117,8 +1117,8 @@ mod tests {
     #[test]
     fn reads_rclone_remote_names() {
         assert_eq!(
-            parse_remotes("mega:\nMegaUnlisted:\n\n"),
-            vec!["mega".to_string(), "MegaUnlisted".to_string()]
+            parse_remotes("mega:\nMegaUnlistD:\n\n"),
+            vec!["mega".to_string(), "MegaUnlistD".to_string()]
         );
         assert!(parse_remotes("").is_empty());
     }
@@ -1126,20 +1126,20 @@ mod tests {
     #[test]
     fn builds_rclone_targets() {
         assert_eq!(
-            rclone_file("mega:Unlisted/").unwrap(),
-            "mega:Unlisted/unlisted-sync.json"
+            rclone_file("mega:UnlistD/").unwrap(),
+            "mega:UnlistD/unlistd-sync.json"
         );
         assert!(rclone_file("  ").is_err());
-        assert!(rclone_file("Unlisted").is_err(), "a remote name is required");
+        assert!(rclone_file("UnlistD").is_err(), "a remote name is required");
     }
 
     #[test]
     fn rclone_mode_needs_a_remote() {
         let mut settings = SyncSettings { mode: "rclone".into(), ..Default::default() };
         assert!(!settings.enabled());
-        settings.rclone = "mega:Unlisted".into();
+        settings.rclone = "mega:UnlistD".into();
         assert!(settings.enabled());
-        assert_eq!(settings.target(), "mega:Unlisted");
+        assert_eq!(settings.target(), "mega:UnlistD");
     }
 
     #[tokio::test]
@@ -1149,7 +1149,7 @@ mod tests {
             eprintln!("rclone is not installed; skipping");
             return;
         }
-        let dir = std::env::temp_dir().join(format!("unlisted-rclone-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("unlistd-rclone-{}", uuid::Uuid::new_v4()));
         let target = format!(":local:{}", dir.join("remote").display());
 
         assert_eq!(rclone_pull(&target, SNAPSHOT_NAME).await.expect("empty pull"), None);
@@ -1173,10 +1173,10 @@ mod tests {
     #[test]
     fn builds_webdav_urls() {
         let mut settings = SyncSettings { mode: "webdav".into(), ..Default::default() };
-        settings.webdav_url = "https://cloud.example.com/remote.php/dav/files/me/Unlisted/".into();
+        settings.webdav_url = "https://cloud.example.com/remote.php/dav/files/me/UnlistD/".into();
         let (dir, file) = webdav_urls(&settings).unwrap();
-        assert_eq!(dir, "https://cloud.example.com/remote.php/dav/files/me/Unlisted");
-        assert_eq!(file, "https://cloud.example.com/remote.php/dav/files/me/Unlisted/unlisted-sync.json");
+        assert_eq!(dir, "https://cloud.example.com/remote.php/dav/files/me/UnlistD");
+        assert_eq!(file, "https://cloud.example.com/remote.php/dav/files/me/UnlistD/unlistd-sync.json");
 
         settings.webdav_url = "https://cloud.example.com/dav/custom-name.json".into();
         let (_, file) = webdav_urls(&settings).unwrap();

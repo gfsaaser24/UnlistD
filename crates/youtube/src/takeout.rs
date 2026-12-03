@@ -489,7 +489,7 @@ mod tests {
     fn a_file_is_read_as_what_its_content_is() {
         let csv = format!("{0},http://www.youtube.com/channel/{0},From A File\n", id(7));
         let archive = zip_of(&[("Takeout/YouTube and YouTube Music/subscriptions/subscriptions.csv", csv.as_bytes())]);
-        let path = std::env::temp_dir().join(format!("unlisted-takeout-test-{}.csv", std::process::id()));
+        let path = std::env::temp_dir().join(format!("unlistd-takeout-test-{}.csv", std::process::id()));
         std::fs::write(&path, archive).unwrap();
         let channels = read_subscriptions(&path);
         std::fs::remove_file(&path).unwrap();

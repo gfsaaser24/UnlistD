@@ -22,27 +22,27 @@ pub const MAX_RUNNING: usize = 2;
 /// YouTube offers this client no format with picture and sound in one file,
 /// so every download is two files that ffmpeg joins.
 pub const FFMPEG_NOTICE: &str =
-    "Downloads need ffmpeg: put ffmpeg.exe next to Unlisted.exe or install it on PATH.";
+    "Downloads need ffmpeg: put ffmpeg.exe next to UnlistD.exe or install it on PATH.";
 
 /// What yt-dlp prints while it downloads. `download:` names the kind of line
-/// the template is for and is not printed; `unlisted` is, and marks the line.
+/// the template is for and is not printed; `unlistd` is, and marks the line.
 const PROGRESS_TEMPLATE: &str =
-    "download:unlisted %(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s";
+    "download:unlistd %(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s";
 
 /// The files Open hands to the system's player. Anything else a finished
 /// entry points at is only ever shown in its folder.
 const MEDIA_EXTENSIONS: [&str; 6] = ["mp4", "mkv", "webm", "m4a", "mp3", "opus"];
 
-const TEMP_PREFIX: &str = ".unlisted-";
+const TEMP_PREFIX: &str = ".unlistd-";
 
 /// The longest failure reason kept, in characters.
 const ERROR_LENGTH: usize = 200;
 
-/// Where downloads go until the user chooses a folder: `Videos\Unlisted` in
-/// the user's profile on Windows, `Movies/Unlisted` in the home folder
+/// Where downloads go until the user chooses a folder: `Videos\UnlistD` in
+/// the user's profile on Windows, `Movies/UnlistD` in the home folder
 /// elsewhere.
 pub fn default_folder() -> PathBuf {
-    default_folder_named("Unlisted")
+    default_folder_named("UnlistD")
 }
 
 /// The default from before the app was renamed. Downloads saved there stay
@@ -101,7 +101,7 @@ pub fn ytdlp_args(
     max_height: u32,
     ffmpeg: &Path,
 ) -> Result<Vec<OsString>, String> {
-    if !unlisted_youtube::is_video_id(video_id) {
+    if !unlistd_youtube::is_video_id(video_id) {
         return Err("Invalid video ID".to_string());
     }
     let mut home = OsString::from("home:");
@@ -145,7 +145,7 @@ pub struct Progress {
 pub fn parse_progress(line: &str) -> Option<Progress> {
     let line = line.trim();
     let line = line.strip_prefix("download:").unwrap_or(line);
-    let mut fields = line.strip_prefix("unlisted ")?.split('|');
+    let mut fields = line.strip_prefix("unlistd ")?.split('|');
     let percent = fields.next()?.trim().strip_suffix('%')?.trim().parse::<f32>().ok()?;
     let speed = known(fields.next()?);
     let eta = known(fields.next()?);
@@ -175,7 +175,7 @@ pub fn error_text(line: &str) -> Option<String> {
     let mut text = line.trim().strip_prefix("ERROR:")?.trim();
     if let Some((_, rest)) = text.strip_prefix('[').and_then(|tagged| tagged.split_once("] ")) {
         text = match rest.split_once(": ") {
-            Some((id, reason)) if unlisted_youtube::is_video_id(id) => reason,
+            Some((id, reason)) if unlistd_youtube::is_video_id(id) => reason,
             _ => rest,
         };
     }
@@ -217,7 +217,7 @@ pub fn next_to_start(rows: &[Download], running: usize) -> Option<&Download> {
 fn prepare_folder(folder: &Path, temp: &Path) -> Result<(), String> {
     std::fs::create_dir_all(temp).map_err(|err| {
         format!(
-            "Unlisted cannot write to the download folder {}: {err}. Choose another folder on the Downloads page.",
+            "UnlistD cannot write to the download folder {}: {err}. Choose another folder on the Downloads page.",
             folder.display()
         )
     })
@@ -225,7 +225,7 @@ fn prepare_folder(folder: &Path, temp: &Path) -> Result<(), String> {
 
 /// Delete an entry's temp folder with everything in it, and say whether it is
 /// gone. Only a folder directly inside the download folder and named
-/// `.unlisted-<number>` is ever deleted; anything else is left alone.
+/// `.unlistd-<number>` is ever deleted; anything else is left alone.
 pub fn remove_temp(folder: &Path, temp: &Path) -> bool {
     let numbered = temp
         .file_name()
@@ -493,7 +493,7 @@ mod tests {
     }
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("unlisted-downloads-{name}-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("unlistd-downloads-{name}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -533,7 +533,7 @@ mod tests {
                 "--newline",
                 "--progress",
                 "--progress-template",
-                "download:unlisted %(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
+                "download:unlistd %(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
                 "--print",
                 "after_move:filepath",
                 "--ffmpeg-location",
@@ -541,7 +541,7 @@ mod tests {
                 "-P",
                 "home:downloads",
                 "-P",
-                &format!("temp:downloads{separator}.unlisted-7"),
+                &format!("temp:downloads{separator}.unlistd-7"),
                 "-o",
                 "%(title)s [%(id)s].%(ext)s",
                 "--windows-filenames",
@@ -575,21 +575,21 @@ mod tests {
     #[test]
     fn a_progress_line_gives_percent_speed_and_time_left() {
         assert_eq!(
-            parse_progress("download:unlisted  42.3%|1.2MiB/s|00:31"),
+            parse_progress("download:unlistd  42.3%|1.2MiB/s|00:31"),
             Some(Progress { percent: 42.3, speed: "1.2MiB/s".into(), eta: "00:31".into() })
         );
         // As yt-dlp 2026.08.19 wrote them: the template's "download:" names the
         // kind of line and is not printed.
         assert_eq!(
-            parse_progress("unlisted   0.5%| 143.69KiB/s|00:01"),
+            parse_progress("unlistd   0.5%| 143.69KiB/s|00:01"),
             Some(Progress { percent: 0.5, speed: "143.69KiB/s".into(), eta: "00:01".into() })
         );
         assert_eq!(
-            parse_progress("unlisted 100.0%|388.57KiB/s|NA\r"),
+            parse_progress("unlistd 100.0%|388.57KiB/s|NA\r"),
             Some(Progress { percent: 100.0, speed: "388.57KiB/s".into(), eta: String::new() })
         );
         assert_eq!(
-            parse_progress("unlisted   3.0%|Unknown B/s|Unknown"),
+            parse_progress("unlistd   3.0%|Unknown B/s|Unknown"),
             Some(Progress { percent: 3.0, speed: String::new(), eta: String::new() })
         );
     }
@@ -600,10 +600,10 @@ mod tests {
             "",
             "[download] Destination: Me at the zoo.f160.mp4",
             "[Merger] Merging formats into \"Me at the zoo.mp4\"",
-            "unlisted is also a word a title can start with",
-            "unlisted  N/A%|1.2MiB/s|00:31",
-            "unlisted 42.3%",
-            "C:\\Videos\\Unlisted\\Me at the zoo.mp4",
+            "unlistd is also a word a title can start with",
+            "unlistd  N/A%|1.2MiB/s|00:31",
+            "unlistd 42.3%",
+            "C:\\Videos\\UnlistD\\Me at the zoo.mp4",
         ] {
             assert_eq!(parse_progress(line), None, "{line}");
         }
@@ -614,7 +614,7 @@ mod tests {
         let file = std::env::temp_dir().join("Tom & Jerry, the 'best' one.mp4");
         let line = format!("{}\r", file.display());
         assert_eq!(printed_path(&line), Some(file));
-        assert_eq!(printed_path("unlisted  42.3%|1.2MiB/s|00:31"), None);
+        assert_eq!(printed_path("unlistd  42.3%|1.2MiB/s|00:31"), None);
         assert_eq!(printed_path("Me at the zoo.mp4"), None);
         assert_eq!(printed_path(""), None);
     }
@@ -630,7 +630,7 @@ mod tests {
             Some("unable to open for writing: [Errno 13] Permission denied".to_string())
         );
         assert_eq!(error_text("WARNING: [youtube] Falling back to generic n function search"), None);
-        assert_eq!(error_text("unlisted  42.3%|1.2MiB/s|00:31"), None);
+        assert_eq!(error_text("unlistd  42.3%|1.2MiB/s|00:31"), None);
         assert_eq!(error_text("ERROR:"), None);
     }
 
@@ -691,7 +691,7 @@ mod tests {
 
     #[test]
     fn the_temp_folder_is_named_from_the_row() {
-        assert_eq!(temp_dir(Path::new("downloads"), 7), Path::new("downloads").join(".unlisted-7"));
+        assert_eq!(temp_dir(Path::new("downloads"), 7), Path::new("downloads").join(".unlistd-7"));
     }
 
     #[test]
@@ -714,14 +714,14 @@ mod tests {
         let folder = base.join("downloads");
         let kept = [
             // Not inside the download folder.
-            base.join("elsewhere").join(".unlisted-7"),
+            base.join("elsewhere").join(".unlistd-7"),
             // Inside it, but not directly.
-            folder.join("nested").join(".unlisted-7"),
+            folder.join("nested").join(".unlistd-7"),
             // Directly inside it, but not a temp folder's name.
             folder.join("Holiday videos"),
-            folder.join(".unlisted-"),
-            folder.join(".unlisted-7a"),
-            folder.join(".unlisted-update"),
+            folder.join(".unlistd-"),
+            folder.join(".unlistd-7a"),
+            folder.join(".unlistd-update"),
         ];
         for dir in &kept {
             std::fs::create_dir_all(dir).unwrap();
@@ -730,18 +730,18 @@ mod tests {
             assert!(dir.join("keep.txt").is_file(), "{}", dir.display());
         }
         // A path that only reads as a child of the download folder.
-        let sideways = folder.join("..").join("elsewhere").join(".unlisted-7");
+        let sideways = folder.join("..").join("elsewhere").join(".unlistd-7");
         assert!(!remove_temp(&folder, &sideways));
         assert!(!remove_temp(&folder, &folder));
         assert!(!remove_temp(&folder, &base));
-        assert!(base.join("elsewhere").join(".unlisted-7").join("keep.txt").is_file());
+        assert!(base.join("elsewhere").join(".unlistd-7").join("keep.txt").is_file());
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn a_missing_download_folder_is_created() {
         let base = scratch("create");
-        let folder = base.join("Videos").join("Unlisted");
+        let folder = base.join("Videos").join("UnlistD");
         assert_eq!(prepare_folder(&folder, &temp_dir(&folder, 3)), Ok(()));
         assert!(temp_dir(&folder, 3).is_dir());
         let _ = std::fs::remove_dir_all(&base);
@@ -753,7 +753,7 @@ mod tests {
         // Nothing can be created underneath a file.
         let file = base.join("not a folder");
         std::fs::write(&file, b"").unwrap();
-        let folder = file.join("Unlisted");
+        let folder = file.join("UnlistD");
         let error = prepare_folder(&folder, &temp_dir(&folder, 3)).unwrap_err();
         assert!(error.contains("cannot write to the download folder"), "{error}");
         assert!(error.contains(&folder.display().to_string()), "{error}");
@@ -762,8 +762,8 @@ mod tests {
 
     #[test]
     fn a_download_in_the_old_default_folder_opens_only_while_the_default_is_in_use() {
-        let base = std::env::temp_dir().join(format!("unlisted-downloads-old-{}", uuid::Uuid::new_v4()));
-        let (default, old, chosen) = (base.join("Unlisted"), base.join("RustTube"), base.join("Chosen"));
+        let base = std::env::temp_dir().join(format!("unlistd-downloads-old-{}", uuid::Uuid::new_v4()));
+        let (default, old, chosen) = (base.join("UnlistD"), base.join("RustTube"), base.join("Chosen"));
         std::fs::create_dir_all(&old).unwrap();
         std::fs::write(old.join("Me at the zoo.mp4"), b"video").unwrap();
         std::fs::write(old.join("Setup.exe"), b"program").unwrap();
@@ -826,19 +826,19 @@ mod tests {
         assert_eq!(blocked(false, true, true), Some("This video has not started yet."));
         assert_eq!(
             blocked(false, false, false),
-            Some("Downloads need ffmpeg: put ffmpeg.exe next to Unlisted.exe or install it on PATH.")
+            Some("Downloads need ffmpeg: put ffmpeg.exe next to UnlistD.exe or install it on PATH.")
         );
         // What the video is comes first: ffmpeg would not help.
         assert_eq!(blocked(true, false, false), Some("A live stream cannot be downloaded."));
     }
 
     #[test]
-    fn downloads_go_to_a_unlisted_folder_in_the_users_videos() {
+    fn downloads_go_to_a_unlistd_folder_in_the_users_videos() {
         let folder = default_folder();
         if cfg!(windows) {
-            assert!(folder.ends_with(Path::new("Videos").join("Unlisted")), "{}", folder.display());
+            assert!(folder.ends_with(Path::new("Videos").join("UnlistD")), "{}", folder.display());
         } else {
-            assert!(folder.ends_with(Path::new("Movies").join("Unlisted")), "{}", folder.display());
+            assert!(folder.ends_with(Path::new("Movies").join("UnlistD")), "{}", folder.display());
         }
     }
 
@@ -847,7 +847,7 @@ mod tests {
     // Run by hand on a machine with yt-dlp, ffmpeg and a network:
     // `cargo test <name> -- --ignored --nocapture`.
 
-    /// The row every real download is given. Its temp folder is `.unlisted-7`.
+    /// The row every real download is given. Its temp folder is `.unlistd-7`.
     const REAL_ROW: i64 = 7;
 
     /// A download by the worker the app starts, with the real yt-dlp and
@@ -886,7 +886,7 @@ mod tests {
 
         /// Where the worker keeps this download's unfinished files.
         fn temp(&self) -> PathBuf {
-            self.folder.join(format!(".unlisted-{REAL_ROW}"))
+            self.folder.join(format!(".unlistd-{REAL_ROW}"))
         }
     }
 

@@ -1,9 +1,9 @@
 [package]
-name = "unlisted-youtube"
+name = "unlistd-youtube"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Unlisted's direct YouTube client: requests, response parsing and the types the app shows"
+description = "UnlistD's direct YouTube client: requests, response parsing and the types the app shows"
 license = "AGPL-3.0-only"
 publish = false
 

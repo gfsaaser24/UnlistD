@@ -1,16 +1,16 @@
-//! Signing in to YouTube inside Unlisted's own window.
+//! Signing in to YouTube inside UnlistD's own window.
 //!
 //! The Account card opens Google's sign-in page in an Edge WebView2 placed
 //! over the content area. The view has a profile folder of its own inside the
 //! session folder, never the user's Edge profile. Once the view's cookies hold
-//! a YouTube sign-in, they go to [`unlisted_youtube::YouTube::sign_in`], which
+//! a YouTube sign-in, they go to [`unlistd_youtube::YouTube::sign_in`], which
 //! keeps youtube.com's cookies only, and the view and its profile folder are
 //! removed.
 //!
 //! Nothing here prints, logs or formats a cookie: [`ViewCookie`] cannot be
 //! printed, and the errors say what failed without what was read.
 
-use unlisted_youtube::{SessionState, browser_sign_in};
+use unlistd_youtube::{SessionState, browser_sign_in};
 use serde_json::{Value, json};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -35,12 +35,12 @@ pub const LIMIT: Duration = Duration::from_secs(10 * 60);
 /// The name of the view's profile folder inside the session folder.
 const PROFILE: &str = "view-profile";
 
-/// `%LOCALAPPDATA%\Unlisted\session`, which does not roam. Sign-in is refused
+/// `%LOCALAPPDATA%\UnlistD\session`, which does not roam. Sign-in is refused
 /// when `LOCALAPPDATA` is not an absolute folder: a relative one would put the
 /// session wherever the app happened to start.
 pub fn session_folder(local_app_data: Option<&OsStr>) -> Result<PathBuf, String> {
     match local_app_data.map(Path::new) {
-        Some(base) if base.is_absolute() => Ok(base.join("Unlisted").join("session")),
+        Some(base) if base.is_absolute() => Ok(base.join("UnlistD").join("session")),
         _ => Err("Signing in needs a per-user folder for the session (LOCALAPPDATA), and this \
                   Windows account has none."
             .to_string()),
@@ -152,7 +152,7 @@ pub struct AccountCard {
 }
 
 /// What signing in brings into the library, and the promise that it only adds.
-const IMPORTS: &str = "While you are signed in, Unlisted brings your subscriptions, Watch later, liked \
+const IMPORTS: &str = "While you are signed in, UnlistD brings your subscriptions, Watch later, liked \
                        videos, playlists and watch history into its library: after you sign in, then \
                        at launch once twelve hours have passed. It only adds. Nothing you have here is \
                        changed or removed, and nothing you removed here comes back.";
@@ -173,12 +173,12 @@ pub fn account_card(state: SessionState, available: bool) -> AccountCard {
         SessionState::Private => AccountCard {
             mode: "Private",
             lines: vec![
-                "Signing in is optional. Without it Unlisted works as it does now, and nothing it \
+                "Signing in is optional. Without it UnlistD works as it does now, and nothing it \
                  sends says who you are.",
                 "While you are signed in, Google sees what you watch.",
-                "Using your Google account with a third-party app such as Unlisted carries a risk \
+                "Using your Google account with a third-party app such as UnlistD carries a risk \
                  to that account: Google may restrict an account it sees used this way.",
-                "Google's sign-in page opens inside Unlisted. Once you are signed in, Unlisted reads \
+                "Google's sign-in page opens inside UnlistD. Once you are signed in, UnlistD reads \
                  the YouTube cookies from that page and keeps them on this computer only.",
                 IMPORTS,
             ],
@@ -366,7 +366,7 @@ mod tests {
     #[test]
     fn the_session_folder_is_under_an_absolute_local_app_data() {
         let folder = session_folder(Some(OsStr::new(BASE))).expect("an absolute folder");
-        assert_eq!(folder, Path::new(BASE).join("Unlisted").join("session"));
+        assert_eq!(folder, Path::new(BASE).join("UnlistD").join("session"));
     }
 
     #[test]
@@ -381,7 +381,7 @@ mod tests {
 
     #[test]
     fn the_view_profile_is_a_direct_child_of_the_session_folder() {
-        let session = Path::new(BASE).join("Unlisted").join("session");
+        let session = Path::new(BASE).join("UnlistD").join("session");
         let profile = view_profile(&session);
         assert_eq!(profile.parent(), Some(session.as_path()));
         assert_eq!(profile.file_name(), Some(OsStr::new("view-profile")));
@@ -389,7 +389,7 @@ mod tests {
 
     #[test]
     fn removing_the_profile_refuses_any_other_folder() {
-        let session = Path::new(BASE).join("Unlisted").join("session");
+        let session = Path::new(BASE).join("UnlistD").join("session");
         // Each is refused before anything is deleted.
         let refused = |path: &Path| remove_view_profile(&session, path).is_err();
         assert!(refused(&session));
@@ -404,7 +404,7 @@ mod tests {
 
     #[test]
     fn removing_the_profile_deletes_it_and_what_is_in_it() {
-        let session = std::env::temp_dir().join(format!("unlisted-signin-test-{}", std::process::id())).join("session");
+        let session = std::env::temp_dir().join(format!("unlistd-signin-test-{}", std::process::id())).join("session");
         let profile = view_profile(&session);
         std::fs::create_dir_all(profile.join("EBWebView").join("Default")).expect("folders");
         std::fs::write(profile.join("EBWebView").join("Default").join("Cookies"), "fake").expect("a file");
@@ -497,7 +497,7 @@ mod tests {
             "Signing in is optional.",
             "While you are signed in, Google sees what you watch.",
             "carries a risk to that account",
-            "Unlisted reads the YouTube cookies from that page",
+            "UnlistD reads the YouTube cookies from that page",
             "It only adds.",
         ] {
             assert!(text.contains(statement), "{statement}");
