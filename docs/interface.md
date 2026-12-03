@@ -115,10 +115,13 @@ OpenAI-compatible endpoint, a local server included. Each provider keeps its
 own key and model, so choosing another provider never sends it a key that is
 not its own. Keys stay in the local database and are never synced.
 
-Under **Summarize** is a field for anything else you want from the video: a
-checklist of the steps, every tool it mentions, a translation, an answer to a
-question. **Ask** (or Ctrl+Enter) sends your words with the transcript; the
-answer shows where the summary does, and only summaries are cached.
+Under **Summarize** is a chat with the video. Ask for anything: a checklist of
+the steps, every tool it mentions, a translation, an answer to a question, and
+then follow up. **Ask** (or Ctrl+Enter) sends the whole conversation with the
+transcript, since the provider remembers nothing between requests. Each
+video's chat is kept in the local database, so it is there when you come back;
+**Clear** deletes it. Chats, like summaries and notes, stay on this device and
+are never synced or exported.
 
 **Browse models** in Settings lists what the provider offers, with a search.
 OpenRouter's list shows each model's context and price per million tokens and

@@ -230,8 +230,9 @@ impl SummaryConfig {
 /// How every request about a video is framed. The user's own words, or the
 /// summary request, come with it.
 const SYSTEM_PROMPT: &str = "\
-You answer requests about one YouTube video. You get only its caption \
-transcript, with timestamps like [12:34], and its title and channel.
+You answer requests about one YouTube video, in a conversation that may go \
+on. You get only its caption transcript, with timestamps like [12:34], and \
+its title and channel, below.
 
 Use only what the transcript says. Point to the moment with its [timestamp] \
 when that helps. If the transcript does not answer the request, say so \
@@ -260,38 +261,60 @@ pub async fn summarize(
     title: &str,
     channel: &str,
 ) -> Result<String, String> {
-    ask(youtube, config, video_id, title, channel, SUMMARY_REQUEST).await
+    chat(youtube, config, video_id, title, channel, &[], SUMMARY_REQUEST).await
 }
 
-/// Anything the user asks about a video: a summary, a list, a translation, a
-/// question. The request goes with the transcript, title and channel.
-pub async fn ask(
+/// The next answer in a conversation about a video. `history` is every turn
+/// so far, oldest first; `request` is the new one. The video's title, channel
+/// and transcript go with every request, since the providers remember nothing
+/// between calls.
+pub async fn chat(
     youtube: &YouTube,
     config: &SummaryConfig,
     video_id: &str,
     title: &str,
     channel: &str,
+    history: &[db::ChatMessage],
     request: &str,
 ) -> Result<String, String> {
     let request = request.trim();
     if request.is_empty() {
         return Err("Type what you want to know about this video first.".into());
     }
-    let transcript = youtube.transcript(video_id).await?;
-    complete(config, messages(title, channel, &transcript, request), ANSWER_TOKENS).await
+    let transcript = transcript(youtube, video_id).await?;
+    complete(config, messages(title, channel, &transcript, history, request), ANSWER_TOKENS).await
 }
 
-fn messages(title: &str, channel: &str, transcript: &str, request: &str) -> Value {
-    let transcript = clip(transcript, TRANSCRIPT_LIMIT);
-    serde_json::json!([
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {
-            "role": "user",
-            "content": format!(
-                "{request}\n\nTitle: {title}\nChannel: {channel}\n\nTranscript:\n{transcript}"
-            )
+/// The transcript of the last video asked about, so a conversation does not
+/// fetch the captions again for every message.
+static LAST_TRANSCRIPT: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+async fn transcript(youtube: &YouTube, video_id: &str) -> Result<String, String> {
+    if let Ok(last) = LAST_TRANSCRIPT.lock() {
+        if let Some((_, text)) = last.as_ref().filter(|(id, _)| id == video_id) {
+            return Ok(text.clone());
         }
-    ])
+    }
+    let text = youtube.transcript(video_id).await?;
+    if let Ok(mut last) = LAST_TRANSCRIPT.lock() {
+        *last = Some((video_id.to_string(), text.clone()));
+    }
+    Ok(text)
+}
+
+/// The framing and the video go first, as the system message; then the
+/// conversation so far; then the new request.
+fn messages(title: &str, channel: &str, transcript: &str, history: &[db::ChatMessage], request: &str) -> Value {
+    let transcript = clip(transcript, TRANSCRIPT_LIMIT);
+    let mut messages = vec![serde_json::json!({
+        "role": "system",
+        "content": format!("{SYSTEM_PROMPT}\n\nTitle: {title}\nChannel: {channel}\n\nTranscript:\n{transcript}"),
+    })];
+    for turn in history.iter().filter(|turn| turn.role == "user" || turn.role == "assistant") {
+        messages.push(serde_json::json!({"role": turn.role, "content": turn.content}));
+    }
+    messages.push(serde_json::json!({"role": "user", "content": request}));
+    Value::Array(messages)
 }
 
 /// A one-line round trip used by Settings → Test connection. It verifies the
@@ -687,12 +710,18 @@ mod tests {
     }
 
     #[test]
-    fn the_request_and_the_transcript_go_together_after_the_framing() {
-        let messages = messages("A title", "A channel", "[0:01] hello", "List every tool mentioned");
-        assert_eq!(messages[0]["role"], "system");
-        let user = messages[1]["content"].as_str().unwrap();
-        assert!(user.starts_with("List every tool mentioned\n\nTitle: A title\nChannel: A channel"));
-        assert!(user.ends_with("Transcript:\n[0:01] hello"));
+    fn a_conversation_sends_the_video_first_then_every_turn_then_the_new_request() {
+        let history = [
+            db::ChatMessage { role: "user".into(), content: "What tools?".into() },
+            db::ChatMessage { role: "assistant".into(), content: "A hammer.".into() },
+        ];
+        let messages = messages("A title", "A channel", "[0:01] hello", &history, "Where is it used?");
+        let roles: Vec<&str> = messages.as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "user"]);
+        let system = messages[0]["content"].as_str().unwrap();
+        assert!(system.contains("Title: A title\nChannel: A channel"));
+        assert!(system.ends_with("Transcript:\n[0:01] hello"));
+        assert_eq!(messages[3]["content"], "Where is it used?");
     }
 
     #[test]

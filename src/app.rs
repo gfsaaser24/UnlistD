@@ -136,6 +136,8 @@ enum Msg {
     AiTest(Result<String, String>),
     /// The models a provider listed for the model picker.
     AiModels(crate::summary::Provider, Result<Vec<crate::summary::ModelInfo>, String>),
+    /// The answer in a video's chat; it is already stored when it arrives.
+    ChatReply(String, Result<String, String>),
     Stream(String, u32, Result<Resolved, stream::NoStream>),
     /// What some of the channels of a feed refresh answered.
     FeedBatch(Vec<(String, Result<ChannelFeed, String>)>),
@@ -1728,9 +1730,12 @@ pub struct App {
     summary_open: bool,
     /// What the user asks of the video, typed under Summarize.
     ai_prompt: String,
-    /// The text in the summary panel answers `ai_prompt`, not Summarize, so
-    /// it is not the cached summary.
-    summary_is_answer: bool,
+    /// The conversation about one video: its id, its turns as stored, whether
+    /// an answer is on its way, and why the last request failed.
+    chat_for: String,
+    chat: Vec<db::ChatMessage>,
+    chat_waiting: bool,
+    chat_error: Option<String>,
     notes: Load<Vec<db::VideoNote>>,
     notes_for: String,
     note_draft: String,
@@ -2097,7 +2102,10 @@ impl App {
             summary_for: String::new(),
             summary_open: false,
             ai_prompt: String::new(),
-            summary_is_answer: false,
+            chat_for: String::new(),
+            chat: Vec::new(),
+            chat_waiting: false,
+            chat_error: None,
             notes: Load::Idle,
             notes_for: String::new(),
             note_draft: String::new(),
@@ -4899,6 +4907,18 @@ impl App {
                 self.ctx.request_repaint();
             }
             Msg::AiTest(result) => self.ai_test = loaded(result),
+            Msg::ChatReply(id, result) => {
+                if self.chat_for == id {
+                    self.chat_waiting = false;
+                    match result {
+                        Ok(text) => {
+                            self.chat.push(db::ChatMessage { role: "assistant".into(), content: text });
+                            self.chat_error = None;
+                        }
+                        Err(err) => self.chat_error = Some(err),
+                    }
+                }
+            }
             Msg::AiModels(provider, result) => {
                 if matches!(self.ai_models, Some((asked, _)) if asked == provider) {
                     self.ai_models = Some((provider, loaded(result)));
@@ -9591,9 +9611,8 @@ impl App {
             None
         };
 
-        let mut ask = false;
         ui.horizontal_wrapped(|ui| {
-            let label = if ready.is_some() && !self.summary_is_answer {
+            let label = if ready.is_some() {
                 "Regenerate summary"
             } else {
                 "Summarize with AI"
@@ -9601,7 +9620,7 @@ impl App {
             if t::quiet_button(ui, label).clicked() {
                 // A cached summary from an earlier session should open without
                 // spending the user's credits again.
-                self.open_summary(card, ready.is_some() && !self.summary_is_answer);
+                self.open_summary(card, ready.is_some());
             }
             if loading {
                 t::spinner(ui);
@@ -9629,25 +9648,6 @@ impl App {
             }
         });
 
-        if self.settings.ai_enabled {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let field = ui.add(
-                    egui::TextEdit::multiline(&mut self.ai_prompt)
-                        .margin(t::FIELD_MARGIN)
-                        .desired_rows(1)
-                        .hint_text("Ask anything about this video: a list of the tools it uses, the steps as a checklist, a translation…")
-                        .desired_width((ui.available_width() - 64.0).max(160.0)),
-                );
-                let sent = field.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter) && input.modifiers.command);
-                if (t::quiet_button(ui, "Ask").clicked() || sent) && !loading {
-                    ask = true;
-                }
-            });
-        }
-        if ask {
-            self.ask_about(card);
-        }
 
         if let Some(err) = failed {
             ui.add_space(6.0);
@@ -9658,8 +9658,8 @@ impl App {
         }
 
         if self.summary_open && current {
-            let cached = || self.with_db(|conn| db::load_summary(conn, &card.id)).flatten();
-            if let Some(text) = ready.or_else(|| if self.summary_is_answer { None } else { cached() })
+            if let Some(text) = ready
+                .or_else(|| self.with_db(|conn| db::load_summary(conn, &card.id)).flatten())
             {
                 ui.add_space(6.0);
                 t::panel_frame()
@@ -9673,6 +9673,76 @@ impl App {
                         });
                     });
             }
+        }
+
+        if self.settings.ai_enabled {
+            self.watch_chat(ui, card);
+        }
+    }
+
+    /// The conversation about this video: every turn so far, kept on this
+    /// device, and a field for the next one. The model gets the whole
+    /// conversation with the transcript each time.
+    fn watch_chat(&mut self, ui: &mut Ui, card: &VideoCard) {
+        if self.chat_for != card.id {
+            self.chat_for = card.id.clone();
+            self.chat = self.with_db(|conn| db::chat_messages(conn, &card.id)).unwrap_or_default();
+            self.chat_waiting = false;
+            self.chat_error = None;
+        }
+        ui.add_space(10.0);
+        if !self.chat.is_empty() {
+            t::panel_frame().inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::vertical().id_salt("video-chat").max_height(420.0).stick_to_bottom(true).show(ui, |ui| {
+                    for turn in &self.chat {
+                        let you = turn.role == "user";
+                        ui.label(
+                            RichText::new(if you { "You" } else { "AI" })
+                                .font(t::semibold(11.5))
+                                .color(if you { t::dim() } else { t::accent_soft() }),
+                        );
+                        ui.add(egui::Label::new(RichText::new(&turn.content).size(12.3)).wrap());
+                        ui.add_space(8.0);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+        }
+        let mut send = false;
+        ui.horizontal(|ui| {
+            let field = ui.add(
+                egui::TextEdit::multiline(&mut self.ai_prompt)
+                    .margin(t::FIELD_MARGIN)
+                    .desired_rows(1)
+                    .hint_text(if self.chat.is_empty() {
+                        "Ask anything about this video: the tools it uses, the steps as a checklist, a translation…"
+                    } else {
+                        "Ask a follow-up"
+                    })
+                    .desired_width((ui.available_width() - 140.0).max(160.0)),
+            );
+            let enter = field.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter) && input.modifiers.command);
+            if (t::quiet_button(ui, "Ask").clicked() || enter) && !self.chat_waiting {
+                send = true;
+            }
+            if !self.chat.is_empty() && t::quiet_button(ui, "Clear").clicked() {
+                let _ = self.with_db(|conn| db::clear_chat(conn, &card.id));
+                self.chat.clear();
+                self.chat_error = None;
+            }
+        });
+        if self.chat_waiting {
+            ui.horizontal(|ui| {
+                t::spinner(ui);
+                ui.label(RichText::new("Thinking…").size(11.0).color(t::dim_2()));
+            });
+        }
+        if let Some(err) = &self.chat_error {
+            ui.label(RichText::new(err).size(12.0).color(t::DANGER));
+        }
+        if send {
+            self.send_chat(card);
         }
     }
 
@@ -9754,14 +9824,12 @@ impl App {
                 self.summary_for = card.id.clone();
                 self.summary = Load::Ready(cached);
                 self.summary_open = true;
-                self.summary_is_answer = false;
                 return;
             }
         }
         self.summary_for = card.id.clone();
         self.summary = Load::Loading;
         self.summary_open = true;
-        self.summary_is_answer = false;
         let youtube = self.youtube.clone();
         let db_handle = self.db.clone();
         let id = card.id.clone();
@@ -9778,13 +9846,11 @@ impl App {
         });
     }
 
-    /// Sends what the user typed under Summarize, with the transcript. The
-    /// answer shows where a summary does and is not cached: the same question
-    /// can be asked again.
-    fn ask_about(&mut self, card: &VideoCard) {
+    /// Adds what the user typed to the video's chat, stores it, and asks the
+    /// provider with the whole conversation. The answer is stored too.
+    fn send_chat(&mut self, card: &VideoCard) {
         let request = self.ai_prompt.trim().to_string();
         if request.is_empty() {
-            self.toast("Type what you want to know about this video first.");
             return;
         }
         let Some(config) = self.ai_config() else {
@@ -9792,15 +9858,23 @@ impl App {
             self.open_settings(SettingsLink::AiSummaries);
             return;
         };
-        self.summary_for = card.id.clone();
-        self.summary = Load::Loading;
-        self.summary_open = true;
-        self.summary_is_answer = true;
+        let history = self.chat.clone();
+        let _ = self.with_db(|conn| db::add_chat_message(conn, &card.id, "user", &request));
+        self.chat.push(db::ChatMessage { role: "user".into(), content: request.clone() });
+        self.ai_prompt.clear();
+        self.chat_waiting = true;
+        self.chat_error = None;
         let youtube = self.youtube.clone();
+        let db_handle = self.db.clone();
         let (id, title, channel) = (card.id.clone(), card.title.clone(), card.channel_name.clone());
         self.spawn(async move {
-            let result = crate::summary::ask(&youtube, &config, &id, &title, &channel, &request).await;
-            Msg::Summary(id, result)
+            let result = crate::summary::chat(&youtube, &config, &id, &title, &channel, &history, &request).await;
+            if let Ok(text) = &result {
+                if let Ok(conn) = db_handle.lock() {
+                    let _ = db::add_chat_message(&conn, &id, "assistant", text);
+                }
+            }
+            Msg::ChatReply(id, result)
         });
     }
 
