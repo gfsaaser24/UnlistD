@@ -627,6 +627,18 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
             created_at INTEGER NOT NULL DEFAULT 0
         );
 
+        -- The conversation with an AI provider about one video, in order. Kept
+        -- on this device only, like summaries and notes: it is never synced.
+        CREATE TABLE IF NOT EXISTS video_chats (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            video_id   TEXT NOT NULL,
+            provider   TEXT NOT NULL DEFAULT '',
+            role       TEXT NOT NULL,
+            content    TEXT NOT NULL,
+            created_at INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS video_chats_by_video ON video_chats(video_id, id);
+
         -- When each synced preference was last changed here, so a merge can tell
         -- a real edit from another machine's default.
         CREATE TABLE IF NOT EXISTS settings_meta (
@@ -2602,6 +2614,45 @@ pub fn save_summary(
     Ok(())
 }
 
+// ---------------------------------------------------------------- video chats
+
+/// One turn of a chat about a video: `role` is "user" or "assistant", as the
+/// providers name them, and `provider` the AI provider it was asked of, so a
+/// conversation is only ever sent back to that provider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub provider: String,
+    pub role: String,
+    pub content: String,
+}
+
+pub fn chat_messages(conn: &Connection, video_id: &str) -> Vec<ChatMessage> {
+    let Ok(mut statement) =
+        conn.prepare("SELECT provider, role, content FROM video_chats WHERE video_id = ?1 ORDER BY id")
+    else {
+        return Vec::new();
+    };
+    statement
+        .query_map(params![video_id], |row| {
+            Ok(ChatMessage { provider: row.get(0)?, role: row.get(1)?, content: row.get(2)? })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+}
+
+pub fn add_chat_message(conn: &Connection, video_id: &str, turn: &ChatMessage) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO video_chats(video_id, provider, role, content, created_at) VALUES(?1, ?2, ?3, ?4, ?5)",
+        params![video_id, turn.provider, turn.role, turn.content, now_ms()],
+    )?;
+    Ok(())
+}
+
+pub fn clear_chat(conn: &Connection, video_id: &str) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM video_chats WHERE video_id = ?1", params![video_id])?;
+    Ok(())
+}
+
 // ----------------------------------------------------------------- statistics
 
 pub fn stats_overview(conn: &Connection) -> StatsOverview {
@@ -3504,6 +3555,20 @@ mod tests {
         save_summary(&conn, "v1", "A compact guide.", "test-model").unwrap();
         assert_eq!(load_summary(&conn, "v1").as_deref(), Some("A compact guide."));
         assert!(export_payload(&conn, "dev-a").searches.is_empty());
+    }
+
+    #[test]
+    fn a_chat_keeps_its_turns_in_order_per_video_until_cleared() {
+        let conn = memory_db();
+        let turn = |role: &str, content: &str| ChatMessage { provider: "groq".into(), role: role.into(), content: content.into() };
+        add_chat_message(&conn, "v1", &turn("user", "What tools?")).unwrap();
+        add_chat_message(&conn, "v2", &turn("user", "Elsewhere")).unwrap();
+        add_chat_message(&conn, "v1", &turn("assistant", "A hammer [1:02].")).unwrap();
+        let turns = chat_messages(&conn, "v1");
+        assert_eq!(turns, [turn("user", "What tools?"), turn("assistant", "A hammer [1:02].")]);
+        clear_chat(&conn, "v1").unwrap();
+        assert!(chat_messages(&conn, "v1").is_empty());
+        assert_eq!(chat_messages(&conn, "v2").len(), 1);
     }
 
     fn note_video(id: &str, title: &str) -> NoteVideo {

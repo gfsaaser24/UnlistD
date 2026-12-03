@@ -114,3 +114,31 @@ sends its caption text, title and channel name to the provider you chose:
 OpenAI-compatible endpoint, a local server included. Each provider keeps its
 own key and model, so choosing another provider never sends it a key that is
 not its own. Keys stay in the local database and are never synced.
+
+Under **Summarize** is a chat with the video. Ask for anything: a checklist of
+the steps, every tool it mentions, a translation, an answer to a question, and
+then follow up. **Ask** (or Ctrl+Enter) sends the whole conversation with the
+transcript, since the provider remembers nothing between requests. Each
+video's chat is kept in the local database, so it is there when you come back;
+**Clear** deletes it. Chats, like summaries and notes, stay on this device and
+are never synced or exported. A chat is only ever sent back to the provider it was
+asked of, and with Custom to the same address: switch either and the earlier
+turns stay on screen but are not
+sent to the new one. A long chat sends its latest turns, up to 40,000
+characters, with the transcript.
+
+**Browse models** in Settings lists what the provider offers, with a search.
+OpenRouter's list shows each model's context and price per million tokens and
+needs no key; OpenAI's, Groq's and a custom endpoint's need the key. A click
+puts the model in the Model field.
+
+| Provider | Starts with |
+| --- | --- |
+| OpenAI | `gpt-6-luna` |
+| OpenRouter | `openai/gpt-6-luna` |
+| Groq | `openai/gpt-oss-120b` (Groq shut `llama-3.3-70b-versatile` down in August 2026; a saved choice of it reads as this) |
+| Custom | `gpt-6-luna`, until you name the model your server runs |
+
+Current models think before they answer and refuse a `temperature`, so none is
+sent to OpenAI, OpenRouter or Groq, and each answer may use up to 8,000 tokens,
+thinking included. Up to 150,000 characters of transcript go with a request.

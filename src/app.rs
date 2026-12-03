@@ -134,6 +134,12 @@ enum Msg {
     Sponsor(String, Result<Vec<crate::sponsor::Segment>, String>),
     Recommendations(Vec<String>),
     AiTest(Result<String, String>),
+    /// The models a provider listed for the model picker.
+    AiModels(crate::summary::Provider, String, Result<Vec<crate::summary::ModelInfo>, String>),
+    /// The answer in a video's chat; it is already stored when it arrives.
+    /// The video, the conversation that asked, who answered (as
+    /// `summary::SummaryConfig::chat_owner` names it), and the answer.
+    ChatReply(String, u64, String, Result<String, String>),
     Stream(String, u32, Result<Resolved, stream::NoStream>),
     /// What some of the channels of a feed refresh answered.
     FeedBatch(Vec<(String, Result<ChannelFeed, String>)>),
@@ -1724,6 +1730,19 @@ pub struct App {
     summary: Load<String>,
     summary_for: String,
     summary_open: bool,
+    /// What the user asks of the video, typed under Summarize.
+    ai_prompt: String,
+    /// The conversation on screen: its video, its turns as stored, and why
+    /// the last request failed.
+    chat_for: String,
+    chat: Vec<db::ChatMessage>,
+    chat_error: Option<String>,
+    /// Each video whose chat has an answer on its way, with the conversation
+    /// it was asked in. A video's conversation number goes up at Clear, and
+    /// an answer from an earlier one is neither shown nor stored. One answer
+    /// at a time per video keeps the turns in the order they were asked.
+    chat_waiting: HashMap<String, u64>,
+    chat_conversation: HashMap<String, u64>,
     notes: Load<Vec<db::VideoNote>>,
     notes_for: String,
     note_draft: String,
@@ -1747,6 +1766,10 @@ pub struct App {
     recommended_pending: bool,
     gamepad: Option<gilrs::Gilrs>,
     ai_test: Load<String>,
+    /// The model picker: the provider's list and what filters it.
+    /// Keyed by the provider and, for a custom one, the address asked.
+    ai_models: Option<(crate::summary::Provider, String, Load<Vec<crate::summary::ModelInfo>>)>,
+    ai_model_search: String,
     /// Whose YouTube the app shows: what the session folder held at launch,
     /// as signing in and out changed it since.
     account: SessionState,
@@ -2086,6 +2109,12 @@ impl App {
             summary: Load::Idle,
             summary_for: String::new(),
             summary_open: false,
+            ai_prompt: String::new(),
+            chat_for: String::new(),
+            chat: Vec::new(),
+            chat_error: None,
+            chat_waiting: HashMap::new(),
+            chat_conversation: HashMap::new(),
             notes: Load::Idle,
             notes_for: String::new(),
             note_draft: String::new(),
@@ -2106,6 +2135,8 @@ impl App {
             recommended_pending: false,
             gamepad,
             ai_test: Load::Idle,
+            ai_models: None,
+            ai_model_search: String::new(),
             account: SessionState::Private,
             session_folder: Err(String::new()),
             account_note: None,
@@ -2399,6 +2430,22 @@ impl App {
         settings.has_ai_key = has_key;
         settings.ai_key.clear();
         self.ai_test = Load::Idle;
+        self.ai_models = None;
+    }
+
+    /// Asks the provider in Settings for its models. OpenRouter answers without
+    /// a key; the others need the one typed in or stored.
+    fn browse_ai_models(&mut self) {
+        let provider = self.settings.ai_provider;
+        let config = self.ai_config().unwrap_or_else(|| crate::summary::SummaryConfig {
+            provider,
+            endpoint: self.settings.ai_endpoint.trim().to_string(),
+            model: String::new(),
+            key: String::new(),
+        });
+        let endpoint = config.endpoint.clone();
+        self.ai_models = Some((provider, endpoint.clone(), Load::Loading));
+        self.spawn(async move { Msg::AiModels(provider, endpoint, crate::summary::list_models(&config).await) });
     }
 
     fn test_ai_connection(&mut self) {
@@ -4870,6 +4917,33 @@ impl App {
                 self.ctx.request_repaint();
             }
             Msg::AiTest(result) => self.ai_test = loaded(result),
+            Msg::ChatReply(id, conversation, owner, result) => {
+                if self.chat_waiting.get(&id) == Some(&conversation) {
+                    self.chat_waiting.remove(&id);
+                    let answer = result.map(|text| db::ChatMessage {
+                        provider: owner,
+                        role: "assistant".into(),
+                        content: text,
+                    });
+                    if let Ok(turn) = &answer {
+                        let _ = self.with_db(|conn| db::add_chat_message(conn, &id, turn));
+                    }
+                    if self.chat_for == id {
+                        match answer {
+                            Ok(turn) => {
+                                self.chat.push(turn);
+                                self.chat_error = None;
+                            }
+                            Err(err) => self.chat_error = Some(err),
+                        }
+                    }
+                }
+            }
+            Msg::AiModels(provider, endpoint, result) => {
+                if matches!(&self.ai_models, Some((asked, at, _)) if *asked == provider && *at == endpoint) {
+                    self.ai_models = Some((provider, endpoint, loaded(result)));
+                }
+            }
             Msg::Stream(id, height, result) => {
                 let waiting = self
                     .pending_play
@@ -9594,6 +9668,7 @@ impl App {
             }
         });
 
+
         if let Some(err) = failed {
             ui.add_space(6.0);
             ui.label(RichText::new(err).size(12.0).color(t::DANGER));
@@ -9618,6 +9693,94 @@ impl App {
                         });
                     });
             }
+        }
+
+        if self.settings.ai_enabled {
+            self.watch_chat(ui, card);
+        }
+    }
+
+    /// The conversation about this video: every turn so far, kept on this
+    /// device, and a field for the next one. The model gets the whole
+    /// conversation with the transcript each time.
+    fn watch_chat(&mut self, ui: &mut Ui, card: &VideoCard) {
+        if self.chat_for != card.id {
+            self.chat_for = card.id.clone();
+            self.chat = self.with_db(|conn| db::chat_messages(conn, &card.id)).unwrap_or_default();
+            self.chat_error = None;
+        }
+        ui.add_space(10.0);
+        if !self.chat.is_empty() {
+            t::panel_frame().inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::vertical().id_salt("video-chat").max_height(420.0).stick_to_bottom(true).show(ui, |ui| {
+                    for turn in &self.chat {
+                        let you = turn.role == "user";
+                        ui.label(
+                            RichText::new(if you { "You" } else { "AI" })
+                                .font(t::semibold(11.5))
+                                .color(if you { t::dim() } else { t::accent_soft() }),
+                        );
+                        ui.add(egui::Label::new(RichText::new(&turn.content).size(12.3)).wrap());
+                        ui.add_space(8.0);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+        }
+        // Only while a chat has turns does the notice need its destination.
+        if !self.chat.is_empty() {
+            let current = crate::summary::chat_owner(self.settings.ai_provider, &self.settings.ai_endpoint);
+            if self.chat.iter().any(|turn| turn.provider != current) {
+                ui.label(
+                    RichText::new("Turns asked of another provider or address stay here and are not sent to this one.")
+                        .size(11.0)
+                        .color(t::dim_2()),
+                );
+                ui.add_space(4.0);
+            }
+        }
+        let mut send = false;
+        ui.horizontal(|ui| {
+            let field = ui.add(
+                egui::TextEdit::multiline(&mut self.ai_prompt)
+                    .margin(t::FIELD_MARGIN)
+                    .desired_rows(1)
+                    .hint_text(if self.chat.is_empty() {
+                        "Ask anything about this video: the tools it uses, the steps as a checklist, a translation…"
+                    } else {
+                        "Ask a follow-up"
+                    })
+                    .desired_width((ui.available_width() - 140.0).max(160.0)),
+            );
+            let enter = field.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter) && input.modifiers.command);
+            let waiting = self.chat_waiting.contains_key(&card.id);
+            if (t::quiet_button(ui, "Ask").clicked() || enter) && !waiting {
+                send = true;
+            }
+            if !self.chat.is_empty() && t::quiet_button(ui, "Clear").clicked() {
+                match self.with_db(|conn| db::clear_chat(conn, &card.id)) {
+                    Some(Ok(())) => {
+                        self.chat.clear();
+                        self.chat_error = None;
+                        self.chat_waiting.remove(&card.id);
+                        *self.chat_conversation.entry(card.id.clone()).or_default() += 1;
+                    }
+                    _ => self.chat_error = Some("Couldn’t clear this chat; it is still saved.".into()),
+                }
+            }
+        });
+        if self.chat_waiting.contains_key(&card.id) {
+            ui.horizontal(|ui| {
+                t::spinner(ui);
+                ui.label(RichText::new("Thinking…").size(11.0).color(t::dim_2()));
+            });
+        }
+        if let Some(err) = &self.chat_error {
+            ui.label(RichText::new(err).size(12.0).color(t::DANGER));
+        }
+        if send {
+            self.send_chat(card);
         }
     }
 
@@ -9718,6 +9881,41 @@ impl App {
                 }
             }
             Msg::Summary(id, result)
+        });
+    }
+
+    /// Adds what the user typed to the video's chat, stores it, and asks the
+    /// provider with the whole conversation. The answer is stored too.
+    fn send_chat(&mut self, card: &VideoCard) {
+        let request = self.ai_prompt.trim().to_string();
+        if request.is_empty() {
+            return;
+        }
+        let Some(config) = self.ai_config() else {
+            self.toast("Add an API key in Settings → AI summaries.");
+            self.open_settings(SettingsLink::AiSummaries);
+            return;
+        };
+        // Only the turns asked of this destination go back to it: a chat begun
+        // with another provider, or another custom address such as a local
+        // server, is not sent somewhere new.
+        let owner = crate::summary::chat_owner(config.provider, &config.endpoint);
+        let history: Vec<db::ChatMessage> = self.chat.iter().filter(|turn| turn.provider == owner).cloned().collect();
+        let turn = db::ChatMessage { provider: owner.clone(), role: "user".into(), content: request.clone() };
+        if !matches!(self.with_db(|conn| db::add_chat_message(conn, &card.id, &turn)), Some(Ok(()))) {
+            self.chat_error = Some("Couldn’t save your message, so it was not sent.".into());
+            return;
+        }
+        self.chat.push(turn);
+        self.ai_prompt.clear();
+        let conversation = self.chat_conversation.get(&card.id).copied().unwrap_or_default();
+        self.chat_waiting.insert(card.id.clone(), conversation);
+        self.chat_error = None;
+        let youtube = self.youtube.clone();
+        let (id, title, channel) = (card.id.clone(), card.title.clone(), card.channel_name.clone());
+        self.spawn(async move {
+            let result = crate::summary::chat(&youtube, &config, &id, &title, &channel, &history, &request).await;
+            Msg::ChatReply(id, conversation, owner, result)
         });
     }
 
@@ -11931,7 +12129,7 @@ impl App {
             ui.label(RichText::new("AI summaries").font(t::semibold(15.0)));
             ui.label(
                 RichText::new(
-                    "Off by default. When you press Summarize, UnlistD sends the video's caption text, title and channel name to the provider below. Nothing is sent automatically, and summaries are cached locally.",
+                    "Off by default. When you press Summarize or ask something about a video, UnlistD sends the video's caption text, title and channel name, with your request, to the provider below. Nothing is sent automatically, and summaries are cached locally.",
                 )
                 .size(12.0)
                 .color(t::dim_2()),
@@ -11997,6 +12195,8 @@ impl App {
             ui.add_space(2.0);
             ui.label(RichText::new(provider.key_note()).size(11.0).color(t::dim_2()));
             ui.add_space(8.0);
+            self.ai_model_picker(ui, provider);
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if t::quiet_button(ui, "Test connection").clicked() {
                     self.test_ai_connection();
@@ -12032,6 +12232,81 @@ impl App {
                 }
             });
         });
+    }
+
+    /// "Browse models": the provider's own list, searchable, and a click puts
+    /// the model in the Model field.
+    fn ai_model_picker(&mut self, ui: &mut Ui, provider: crate::summary::Provider) {
+        let shown = matches!(&self.ai_models, Some((listed, at, _)) if *listed == provider
+            && (provider.endpoint().is_some() || at == self.settings.ai_endpoint.trim()));
+        ui.horizontal(|ui| {
+            let label = if shown { "Refresh models" } else { "Browse models" };
+            if t::quiet_button(ui, label).clicked() {
+                self.browse_ai_models();
+            }
+            if shown && t::quiet_button(ui, "Close").clicked() {
+                self.ai_models = None;
+            }
+        });
+        let Some((_, _, list)) = self.ai_models.as_ref().filter(|_| shown) else { return };
+        let mut picked = None;
+        match list {
+            Load::Idle => {}
+            Load::Loading => {
+                ui.horizontal(|ui| {
+                    t::spinner(ui);
+                    ui.label(RichText::new("Asking for the list of models…").size(11.0).color(t::dim_2()));
+                });
+            }
+            Load::Failed(err) => {
+                ui.label(RichText::new(err).size(11.0).color(t::DANGER));
+            }
+            Load::Ready(models) => {
+                ui.add_space(6.0);
+                let width = ui.available_width();
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.ai_model_search)
+                        .margin(t::FIELD_MARGIN)
+                        .hint_text(format!("Search {} models", models.len()))
+                        .desired_width(width),
+                );
+                let search = self.ai_model_search.trim().to_ascii_lowercase();
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().id_salt("ai-models").max_height(280.0).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let matching = models.iter().filter(|model| {
+                        search.is_empty()
+                            || model.id.to_ascii_lowercase().contains(&search)
+                            || model.name.to_ascii_lowercase().contains(&search)
+                    });
+                    for model in matching {
+                        let chosen = self.settings.ai_model.trim() == model.id;
+                        let title = if model.name.is_empty() { model.id.clone() } else { format!("{}  ·  {}", model.name, model.id) };
+                        let mut facts = Vec::new();
+                        if let Some(context) = model.context {
+                            facts.push(format!("{} tokens of context", t::format_compact(context)));
+                        }
+                        if let Some((input, output)) = model.price {
+                            facts.push(format!("${input:.2} in, ${output:.2} out per million tokens"));
+                        }
+                        let response = t::menu_item(ui, &title);
+                        if !facts.is_empty() {
+                            ui.label(RichText::new(facts.join("  ·  ")).size(11.0).color(t::dim_2()));
+                        }
+                        if chosen {
+                            ui.label(RichText::new("In use").size(11.0).color(t::accent_soft()));
+                        }
+                        if response.clicked() {
+                            picked = Some(model.id.clone());
+                        }
+                        ui.add_space(4.0);
+                    }
+                });
+            }
+        }
+        if let Some(id) = picked {
+            self.settings.ai_model = id;
+        }
     }
 
     /// The Cross-device sync card.

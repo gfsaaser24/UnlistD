@@ -20,6 +20,22 @@
 //!   other than 1) are not sent here.
 //! - Both, like OpenAI, mark `max_tokens` deprecated in favour of
 //!   `max_completion_tokens`.
+//!
+//! Read again on 2026-12-03:
+//!
+//! - OpenAI's current models (`gpt-6-luna`, `gpt-6.2-sol`, `gpt-6.2-astra`)
+//!   reason before they answer, are still served on chat completions, and
+//!   refuse `temperature`; their thinking spends from the same
+//!   `max_completion_tokens` as the answer. So no named provider is sent a
+//!   temperature, and the allowance is large.
+//! - Groq shut `llama-3.3-70b-versatile` down for ordinary accounts on
+//!   2026-08-16 and names `openai/gpt-oss-120b` (131,072 tokens of context) as
+//!   its replacement. A stored choice of the old model reads as the default.
+//! - OpenRouter lists its models at `GET /api/v1/models` (`data[]` with `id`,
+//!   `name`, `context_length` and `pricing.prompt`/`pricing.completion` in US
+//!   dollars per token, as strings); OpenAI and Groq at `GET /models` with the
+//!   key (`data[]` with `id`; Groq adds `active` and `context_window`). There
+//!   is no Rust SDK for any of them, so these are plain HTTPS requests.
 
 use crate::db;
 use rusqlite::Connection;
@@ -82,9 +98,9 @@ impl Provider {
     /// The model a provider starts with, until the user names another.
     pub fn default_model(self) -> &'static str {
         match self {
-            Self::OpenAi | Self::Custom => "gpt-4o-mini",
-            Self::OpenRouter => "openai/gpt-4o-mini",
-            Self::Groq => "llama-3.3-70b-versatile",
+            Self::OpenAi | Self::Custom => "gpt-6-luna",
+            Self::OpenRouter => "openai/gpt-6-luna",
+            Self::Groq => "openai/gpt-oss-120b",
         }
     }
 
@@ -147,11 +163,18 @@ pub fn stored_provider(conn: &Connection) -> Provider {
     db::get_setting(conn, PROVIDER_SETTING).and_then(|id| Provider::from_id(&id)).unwrap_or_default()
 }
 
-/// The model chosen for a provider, or the one it starts with.
+/// The model chosen for a provider, or the one it starts with. A model the
+/// provider has shut down reads as the default.
 pub fn stored_model(conn: &Connection, provider: Provider) -> String {
     db::get_setting(conn, provider.model_setting())
-        .filter(|model| !model.trim().is_empty())
+        .filter(|model| !model.trim().is_empty() && !retired(provider, model.trim()))
         .unwrap_or_else(|| provider.default_model().to_string())
+}
+
+/// Models a provider no longer serves to ordinary accounts, which an earlier
+/// build offered as the default.
+fn retired(provider: Provider, model: &str) -> bool {
+    matches!((provider, model), (Provider::Groq, "llama-3.3-70b-versatile"))
 }
 
 /// A provider's key, or an empty string when none is stored.
@@ -204,19 +227,32 @@ impl SummaryConfig {
     }
 }
 
+/// How every request about a video is framed. The user's own words, or the
+/// summary request, come with it.
 const SYSTEM_PROMPT: &str = "\
-You help someone watch long video-game walkthroughs, playthroughs and commentary \
-videos. You get only the caption transcript, with timestamps like [12:34].
+You answer requests about one YouTube video, in a conversation that may go \
+on. You get only its caption transcript, with timestamps like [12:34], and \
+its title and channel, below.
 
-Write a compact, spoiler-aware guide:
-1. A two-sentence overview of what the video covers.
-2. An ordered list of the 5-9 main beats, each starting with its [timestamp].
-3. \"Worth knowing\": collectibles, tough fights, missable items, backtracking, \
-or commentary worth hearing. Skip this section if the transcript has none.
-4. \"Skip to\": one or two timestamps where the good part starts.
+Use only what the transcript says. Point to the moment with its [timestamp] \
+when that helps. If the transcript does not answer the request, say so \
+instead of inventing it. No preamble, no closing pleasantries.";
 
-Use only what the transcript says. If something is unclear, say so instead of \
-inventing it. No preamble, no closing pleasantries.";
+/// What Summarize asks for.
+pub const SUMMARY_REQUEST: &str = "\
+Summarize this video:
+1. A two-sentence overview of what it covers.
+2. An ordered list of the 5-9 main points, each starting with its [timestamp].
+3. \"Worth knowing\": details someone skimming would miss. Leave this out if there are none.
+4. \"Skip to\": one or two timestamps where the most useful part starts.";
+
+/// The transcript sent with a request, in characters. Current models take far
+/// more; this keeps a very long video's request to a reasonable price.
+const TRANSCRIPT_LIMIT: usize = 150_000;
+
+/// The cap on an answer. A model that reasons first spends from the same
+/// allowance, so it is set well above the length of any answer.
+const ANSWER_TOKENS: u32 = 8_000;
 
 pub async fn summarize(
     youtube: &YouTube,
@@ -225,22 +261,91 @@ pub async fn summarize(
     title: &str,
     channel: &str,
 ) -> Result<String, String> {
-    let transcript = youtube.transcript(video_id).await?;
-    let transcript = clip(&transcript, 60_000);
-    complete(
-        config,
-        serde_json::json!([
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": format!(
-                    "Title: {title}\nChannel: {channel}\n\nTranscript:\n{transcript}"
-                )
-            }
-        ]),
-        900,
-    )
-    .await
+    chat(youtube, config, video_id, title, channel, &[], SUMMARY_REQUEST).await
+}
+
+/// The next answer in a conversation about a video. `history` is every turn
+/// so far, oldest first; `request` is the new one. The video's title, channel
+/// and transcript go with every request, since the providers remember nothing
+/// between calls.
+pub async fn chat(
+    youtube: &YouTube,
+    config: &SummaryConfig,
+    video_id: &str,
+    title: &str,
+    channel: &str,
+    history: &[db::ChatMessage],
+    request: &str,
+) -> Result<String, String> {
+    let request = request.trim();
+    if request.is_empty() {
+        return Err("Type what you want to know about this video first.".into());
+    }
+    let transcript = transcript(youtube, video_id).await?;
+    complete(config, messages(title, channel, &transcript, recent(history), request), ANSWER_TOKENS).await
+}
+
+/// Who a chat turn was asked of: the provider, and for a custom one its
+/// address too, so a chat held with one server is never sent to another.
+pub fn chat_owner(provider: Provider, endpoint: &str) -> String {
+    match provider {
+        Provider::Custom => format!("custom {}", endpoint.trim().trim_end_matches('/')),
+        named => named.id().to_string(),
+    }
+}
+
+/// The part of a long conversation that is sent: the latest turns, up to this
+/// many characters, so a chat that has gone on keeps fitting the model.
+const HISTORY_LIMIT: usize = 40_000;
+
+/// The latest turns of `history` whose text fits `HISTORY_LIMIT`, starting
+/// with a question so the conversation never opens on an answer.
+fn recent(history: &[db::ChatMessage]) -> &[db::ChatMessage] {
+    let mut size = 0;
+    let mut start = history.len();
+    for (index, turn) in history.iter().enumerate().rev() {
+        size += turn.content.chars().count();
+        if size > HISTORY_LIMIT {
+            break;
+        }
+        start = index;
+    }
+    while history.get(start).is_some_and(|turn| turn.role != "user") {
+        start += 1;
+    }
+    &history[start..]
+}
+
+/// The transcript of the last video asked about, so a conversation does not
+/// fetch the captions again for every message.
+static LAST_TRANSCRIPT: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+async fn transcript(youtube: &YouTube, video_id: &str) -> Result<String, String> {
+    if let Ok(last) = LAST_TRANSCRIPT.lock() {
+        if let Some((_, text)) = last.as_ref().filter(|(id, _)| id == video_id) {
+            return Ok(text.clone());
+        }
+    }
+    let text = youtube.transcript(video_id).await?;
+    if let Ok(mut last) = LAST_TRANSCRIPT.lock() {
+        *last = Some((video_id.to_string(), text.clone()));
+    }
+    Ok(text)
+}
+
+/// The framing and the video go first, as the system message; then the
+/// conversation so far; then the new request.
+fn messages(title: &str, channel: &str, transcript: &str, history: &[db::ChatMessage], request: &str) -> Value {
+    let transcript = clip(transcript, TRANSCRIPT_LIMIT);
+    let mut messages = vec![serde_json::json!({
+        "role": "system",
+        "content": format!("{SYSTEM_PROMPT}\n\nTitle: {title}\nChannel: {channel}\n\nTranscript:\n{transcript}"),
+    })];
+    for turn in history.iter().filter(|turn| turn.role == "user" || turn.role == "assistant") {
+        messages.push(serde_json::json!({"role": turn.role, "content": turn.content}));
+    }
+    messages.push(serde_json::json!({"role": "user", "content": request}));
+    Value::Array(messages)
 }
 
 /// A one-line round trip used by Settings → Test connection. It verifies the
@@ -259,15 +364,19 @@ pub async fn test(config: &SummaryConfig) -> Result<String, String> {
 
 /// The cap on the test's answer. A model that reasons first spends from the
 /// same allowance, and with only a few tokens it would answer nothing.
-const TEST_TOKENS: u32 = 256;
+const TEST_TOKENS: u32 = 2_000;
 
-/// The request for one completion. Only fields every provider accepts.
+/// The request for one completion. Only fields every provider accepts for
+/// its current models: the named providers get no `temperature`, which
+/// reasoning models refuse; a custom endpoint, often a local server, keeps it.
 fn request_body(config: &SummaryConfig, messages: Value, max_tokens: u32) -> Value {
     let mut body = serde_json::json!({
         "model": config.model,
-        "temperature": 0.3,
         "messages": messages,
     });
+    if config.provider == Provider::Custom {
+        body["temperature"] = 0.3.into();
+    }
     body[config.provider.token_limit_field()] = max_tokens.into();
     body
 }
@@ -276,7 +385,11 @@ fn request_body(config: &SummaryConfig, messages: Value, max_tokens: u32) -> Val
 /// provider's own words when it sent any, which name a wrong model or an
 /// exhausted quota better than the status does.
 fn failure(status: u16, body: &str) -> String {
+    let lower = body.to_ascii_lowercase();
     let hint = match status {
+        400 | 413 if lower.contains("context") && (lower.contains("length") || lower.contains("window") || lower.contains("exceed")) => {
+            "This video's transcript is longer than the model can read. Pick a model with a larger context in Settings → AI summaries."
+        }
         401 | 403 => "The API key was rejected.",
         402 => "The account has no credit left.",
         404 => "The endpoint or model was not found.",
@@ -314,38 +427,183 @@ async fn complete(
         return Err("Set an API endpoint in Settings → AI summaries.".into());
     }
 
-    let body = request_body(config, messages, max_tokens);
-
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(150))
         .connect_timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?;
-    let response = client
-        .post(format!("{endpoint}/chat/completions"))
-        .bearer_auth(config.key.trim())
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Could not reach the AI endpoint: {e}"))?;
+    let send = |max_tokens: u32| {
+        client
+            .post(format!("{endpoint}/chat/completions"))
+            .bearer_auth(config.key.trim())
+            .json(&request_body(config, messages.clone(), max_tokens))
+            .send()
+    };
+    let read = |response: reqwest::Response| async move {
+        let status = response.status().as_u16();
+        Ok::<_, String>((status, response.text().await.map_err(|e| e.to_string())?))
+    };
+    let reach = |e: reqwest::Error| format!("Could not reach the AI endpoint: {e}");
 
+    let (mut status, mut text) = read(send(max_tokens).await.map_err(reach)?).await?;
+    // An older model can write fewer tokens than the allowance asks for, and
+    // refuses the whole request; ask again with smaller caps.
+    for smaller in SMALLER_TOKENS {
+        if !(status == 400 && max_tokens > smaller && refuses_allowance(&text)) {
+            break;
+        }
+        (status, text) = read(send(smaller).await.map_err(reach)?).await?;
+    }
+    if !(200..300).contains(&status) {
+        return Err(failure(status, &text));
+    }
+
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|_| "The AI endpoint returned a non-JSON response.".to_string())?;
+    answer(&value)
+}
+
+/// The allowances asked for again, in turn, when a model refuses the larger one.
+const SMALLER_TOKENS: [u32; 2] = [4_096, 2_048];
+
+/// Whether a 400 answer refuses the size of the token allowance, as OpenAI,
+/// Groq and OpenRouter word it.
+fn refuses_allowance(body: &str) -> bool {
+    let body = body.to_ascii_lowercase();
+    ["max_tokens", "max_completion_tokens", "max output tokens", "maximum output"].iter().any(|said| body.contains(said))
+}
+
+/// The text of a completion. OpenRouter reports an error that happens while
+/// the model is writing inside a 200 answer, and a model that reasons can
+/// spend its whole allowance before it writes anything.
+fn answer(value: &Value) -> Result<String, String> {
+    if let Some(message) = value["error"]["message"].as_str() {
+        return Err(format!("The AI endpoint returned an error: {}", clip_line(message, 200)));
+    }
+    let choice = &value["choices"][0];
+    match choice["message"]["content"].as_str().map(str::trim).filter(|content| !content.is_empty()) {
+        Some(content) => Ok(content.to_string()),
+        None if choice["finish_reason"] == "length" => Err(
+            "The model used its whole allowance thinking and wrote nothing. Try a model that reasons less, \
+             or ask for something shorter."
+                .into(),
+        ),
+        None => Err("The AI endpoint returned an empty answer.".into()),
+    }
+}
+
+/// A model a provider offers, for the model picker.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelInfo {
+    pub id: String,
+    /// The provider's display name, when it has one apart from the id.
+    pub name: String,
+    pub context: Option<u64>,
+    /// US dollars per million tokens in and out, when the provider says.
+    pub price: Option<(f64, f64)>,
+}
+
+/// The models the provider can answer with. OpenRouter lists its own without
+/// a key (it is sent when there is one); the others need the key.
+pub async fn list_models(config: &SummaryConfig) -> Result<Vec<ModelInfo>, String> {
+    let endpoint = config.base();
+    if endpoint.is_empty() {
+        return Err("Set an API endpoint first.".into());
+    }
+    let key = config.key.trim();
+    if key.is_empty() && config.provider != Provider::OpenRouter {
+        return Err("Enter an API key first; the list of models needs it.".into());
+    }
+    let url = match config.provider {
+        Provider::OpenRouter => format!("{endpoint}/models?output_modalities=text"),
+        _ => format!("{endpoint}/models"),
+    };
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut request = client.get(url);
+    if !key.is_empty() {
+        request = request.bearer_auth(key);
+    }
+    let response = request.send().await.map_err(|e| format!("Could not reach the AI endpoint: {e}"))?;
     let status = response.status();
     let text = response.text().await.map_err(|e| e.to_string())?;
     if !status.is_success() {
         return Err(failure(status.as_u16(), &text));
     }
+    let value: Value =
+        serde_json::from_str(&text).map_err(|_| "The AI endpoint returned a non-JSON response.".to_string())?;
+    Ok(parse_models(config.provider, &value))
+}
 
-    let value: Value = serde_json::from_str(&text)
-        .map_err(|_| "The AI endpoint returned a non-JSON response.".to_string())?;
-    value
-        .get("choices")
-        .and_then(|choices| choices.get(0))
-        .and_then(|choice| choice.get("message"))
-        .and_then(|message| message.get("content"))
-        .and_then(|content| content.as_str())
-        .map(|content| content.trim().to_string())
-        .filter(|content| !content.is_empty())
-        .ok_or_else(|| "The AI endpoint returned an empty summary.".to_string())
+/// Words in the ids of models that do not write text: speech, transcription,
+/// images, embeddings, moderation.
+const NOT_FOR_TEXT: [&str; 13] = [
+    "whisper", "tts", "transcribe", "audio", "realtime", "image", "dall-e", "embedding", "moderation", "guard",
+    "sora", "orpheus", "playai",
+];
+
+/// OpenAI models served only on its Responses API, which this does not use:
+/// the "pro" models, Codex, deep research and computer use.
+fn responses_only(id: &str) -> bool {
+    id.ends_with("-pro")
+        || id.contains("-pro-")
+        || ["codex", "deep-research", "computer-use"].iter().any(|word| id.contains(word))
+}
+
+fn parse_models(provider: Provider, value: &Value) -> Vec<ModelInfo> {
+    let per_million = |price: &Value| price.as_str().and_then(|price| price.parse::<f64>().ok()).map(|price| price * 1e6);
+    let mut models: Vec<ModelInfo> = value["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|model| {
+            let id = model["id"].as_str()?.to_string();
+            if model["active"] == false {
+                return None;
+            }
+            // OpenRouter names the endpoints a model is served on; one that
+            // lists them without chat completions (a batch-only variant)
+            // cannot answer here.
+            if let Some(endpoints) = model["endpoints"].as_array().filter(|endpoints| !endpoints.is_empty()) {
+                let chat = endpoints.iter().any(|endpoint| {
+                    endpoint.as_str().or_else(|| endpoint["path"].as_str()).is_some_and(|path| path.ends_with("/chat/completions"))
+                });
+                if !chat {
+                    return None;
+                }
+            }
+            if id.ends_with(":batch") {
+                return None;
+            }
+            if provider != Provider::OpenRouter {
+                let lower = id.to_ascii_lowercase();
+                if NOT_FOR_TEXT.iter().any(|word| lower.contains(word)) {
+                    return None;
+                }
+                if provider == Provider::OpenAi && responses_only(&lower) {
+                    return None;
+                }
+            }
+            let price = match (per_million(&model["pricing"]["prompt"]), per_million(&model["pricing"]["completion"])) {
+                (Some(input), Some(output)) => Some((input, output)),
+                _ => None,
+            };
+            Some(ModelInfo {
+                name: model["name"].as_str().filter(|name| *name != id).unwrap_or_default().to_string(),
+                context: model["context_length"].as_u64().or_else(|| model["context_window"].as_u64()),
+                price,
+                id,
+            })
+        })
+        .collect();
+    models.sort_by(|a, b| {
+        let key = |model: &ModelInfo| if model.name.is_empty() { model.id.to_ascii_lowercase() } else { model.name.to_ascii_lowercase() };
+        key(a).cmp(&key(b))
+    });
+    models
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -435,8 +693,8 @@ mod tests {
     #[test]
     fn a_request_names_the_model_and_sends_nothing_groq_refuses() {
         let body = request_body(&config(Provider::Groq), serde_json::json!([]), 1);
-        assert_eq!(body["model"], "llama-3.3-70b-versatile");
-        for refused in ["logprobs", "logit_bias", "top_logprobs", "n"] {
+        assert_eq!(body["model"], "openai/gpt-oss-120b");
+        for refused in ["logprobs", "logit_bias", "top_logprobs", "n", "temperature"] {
             assert!(body.get(refused).is_none());
         }
     }
@@ -492,7 +750,7 @@ mod tests {
         let conn = memory_db();
         migrate_settings(&conn).unwrap();
         assert_eq!(stored_provider(&conn), Provider::OpenAi);
-        assert_eq!(stored_model(&conn, Provider::OpenAi), "gpt-4o-mini");
+        assert_eq!(stored_model(&conn, Provider::OpenAi), "gpt-6-luna");
         assert_eq!(stored_key(&conn, Provider::OpenAi), "");
     }
 
@@ -512,5 +770,142 @@ mod tests {
         let conn = memory_db();
         db::set_setting(&conn, PROVIDER_SETTING, "mistral").unwrap();
         assert_eq!(stored_provider(&conn), Provider::OpenAi);
+    }
+
+    #[test]
+    fn reasoning_models_get_no_temperature_and_a_custom_endpoint_keeps_it() {
+        for provider in [Provider::OpenAi, Provider::OpenRouter, Provider::Groq] {
+            assert!(request_body(&config(provider), serde_json::json!([]), 1).get("temperature").is_none());
+        }
+        assert_eq!(request_body(&config(Provider::Custom), serde_json::json!([]), 1)["temperature"], 0.3);
+    }
+
+    #[test]
+    fn a_groq_model_that_was_shut_down_reads_as_the_default() {
+        let conn = memory_db();
+        db::set_setting(&conn, Provider::Groq.model_setting(), "llama-3.3-70b-versatile").unwrap();
+        assert_eq!(stored_model(&conn, Provider::Groq), "openai/gpt-oss-120b");
+        db::set_setting(&conn, Provider::Groq.model_setting(), "qwen/qwen3.8-27b").unwrap();
+        assert_eq!(stored_model(&conn, Provider::Groq), "qwen/qwen3.8-27b");
+    }
+
+    fn turn(role: &str, content: &str) -> db::ChatMessage {
+        db::ChatMessage { provider: "groq".into(), role: role.into(), content: content.into() }
+    }
+
+    #[test]
+    fn a_custom_chat_belongs_to_its_address() {
+        assert_eq!(chat_owner(Provider::Groq, "http://ignored"), "groq");
+        assert_eq!(chat_owner(Provider::Custom, " http://localhost:11434/v1/ "), "custom http://localhost:11434/v1");
+        assert_ne!(chat_owner(Provider::Custom, "http://localhost:11434/v1"), chat_owner(Provider::Custom, "https://hosted.example/v1"));
+    }
+
+    #[test]
+    fn the_history_limit_counts_characters_not_bytes() {
+        let wide = "é".repeat(HISTORY_LIMIT / 2 + 1);
+        let history = [turn("user", &wide), turn("assistant", "ok")];
+        assert_eq!(recent(&history).len(), 2, "under the limit in characters, over it in bytes");
+    }
+
+    #[test]
+    fn a_long_conversation_sends_only_its_latest_turns_starting_with_a_question() {
+        let long = "x".repeat(HISTORY_LIMIT / 3);
+        let history = [
+            turn("user", &long), turn("assistant", &long), turn("user", &long), turn("assistant", "short"),
+            turn("user", "latest"), turn("assistant", "answer"),
+        ];
+        let sent = recent(&history);
+        assert_eq!(sent.len(), 4);
+        assert_eq!(sent[0].role, "user");
+        assert_eq!(recent(&history[4..]).len(), 2, "a short conversation goes whole");
+    }
+
+    #[test]
+    fn a_conversation_sends_the_video_first_then_every_turn_then_the_new_request() {
+        let history = [turn("user", "What tools?"), turn("assistant", "A hammer.")];
+        let messages = messages("A title", "A channel", "[0:01] hello", &history, "Where is it used?");
+        let roles: Vec<&str> = messages.as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "user"]);
+        let system = messages[0]["content"].as_str().unwrap();
+        assert!(system.contains("Title: A title\nChannel: A channel"));
+        assert!(system.ends_with("Transcript:\n[0:01] hello"));
+        assert_eq!(messages[3]["content"], "Where is it used?");
+    }
+
+    #[test]
+    fn an_answer_reads_the_text_and_names_what_went_wrong() {
+        let ok = serde_json::json!({"choices": [{"message": {"content": "  Done. "}, "finish_reason": "stop"}]});
+        assert_eq!(answer(&ok), Ok("Done.".to_string()));
+        let thought = serde_json::json!({"choices": [{"message": {"content": ""}, "finish_reason": "length"}]});
+        assert!(answer(&thought).unwrap_err().contains("whole allowance thinking"));
+        let late = serde_json::json!({"error": {"code": 502, "message": "Provider went away"}});
+        assert!(answer(&late).unwrap_err().contains("Provider went away"));
+    }
+
+    #[test]
+    fn openrouter_models_carry_their_name_context_and_price_per_million() {
+        let value = serde_json::json!({"data": [
+            {"id": "openai/gpt-6-luna", "name": "OpenAI: GPT-6 Luna", "context_length": 1050000,
+             "pricing": {"prompt": "0.0000001", "completion": "0.0000005"}},
+            {"id": "deepseek/deepseek-v4.1-flash", "name": "DeepSeek: DeepSeek V4.1 Flash", "context_length": 1048576,
+             "pricing": {"prompt": "0.0000000505", "completion": "0.00000048"}}
+        ]});
+        let models = parse_models(Provider::OpenRouter, &value);
+        assert_eq!(models[0].id, "deepseek/deepseek-v4.1-flash", "sorted by name");
+        assert_eq!(models[1].context, Some(1_050_000));
+        let (input, output) = models[1].price.unwrap();
+        assert!((input - 0.1).abs() < 1e-9 && (output - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn groq_and_openai_lists_keep_only_active_models_that_write_text() {
+        let value = serde_json::json!({"data": [
+            {"id": "openai/gpt-oss-120b", "active": true, "context_window": 131072},
+            {"id": "whisper-large-v3", "active": true},
+            {"id": "old-model", "active": false},
+            {"id": "gpt-6-luna"},
+            {"id": "text-embedding-3-small"}
+        ]});
+        let ids: Vec<String> = parse_models(Provider::Groq, &value).into_iter().map(|model| model.id).collect();
+        assert_eq!(ids, ["gpt-6-luna", "openai/gpt-oss-120b"]);
+        assert_eq!(parse_models(Provider::Groq, &value)[1].context, Some(131_072));
+    }
+
+    #[test]
+    fn a_refused_allowance_is_recognised_and_other_refusals_are_not() {
+        let openai = r#"{"error":{"message":"max_tokens is too large: 8000. This model supports at most 4096 completion tokens"}}"#;
+        assert!(refuses_allowance(openai));
+        assert!(refuses_allowance(r#"{"error":{"message":"Invalid value for max_completion_tokens"}}"#));
+        assert!(!refuses_allowance(r#"{"error":{"message":"The model does not exist"}}"#));
+    }
+
+    #[test]
+    fn openais_responses_only_models_are_left_out_and_search_models_kept() {
+        let value = serde_json::json!({"data": [
+            {"id": "o3-pro"}, {"id": "gpt-6.2-pro-2026-11-01"}, {"id": "gpt-6-codex"},
+            {"id": "o4-deep-research"}, {"id": "gpt-4o-search-preview"}, {"id": "gpt-6-luna"}
+        ]});
+        let ids: Vec<String> = parse_models(Provider::OpenAi, &value).into_iter().map(|model| model.id).collect();
+        assert_eq!(ids, ["gpt-4o-search-preview", "gpt-6-luna"]);
+    }
+
+    #[test]
+    fn batch_only_and_speech_models_are_left_out() {
+        let openrouter = serde_json::json!({"data": [
+            {"id": "openai/gpt-6.2-astra:batch", "name": "Astra (batch)", "endpoints": ["/api/v1/batches"]},
+            {"id": "openai/gpt-6.2-astra", "name": "Astra", "endpoints": ["/api/v1/chat/completions", "/api/v1/responses"]},
+            {"id": "google/gemma-2-27b-it", "name": "Gemma 2 27B"}
+        ]});
+        let ids: Vec<String> = parse_models(Provider::OpenRouter, &openrouter).into_iter().map(|model| model.id).collect();
+        assert_eq!(ids, ["openai/gpt-6.2-astra", "google/gemma-2-27b-it"]);
+        let groq = serde_json::json!({"data": [{"id": "canopylabs/orpheus-v1-english"}, {"id": "openai/gpt-oss-20b"}]});
+        let ids: Vec<String> = parse_models(Provider::Groq, &groq).into_iter().map(|model| model.id).collect();
+        assert_eq!(ids, ["openai/gpt-oss-20b"]);
+    }
+
+    #[test]
+    fn a_transcript_too_long_for_the_model_says_what_to_do() {
+        let body = r#"{"error":{"code":400,"message":"This endpoint's maximum context length is 8192 tokens. However, you requested about 41000 tokens."}}"#;
+        assert!(failure(400, body).starts_with("This video's transcript is longer than the model can read."));
     }
 }

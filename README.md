@@ -67,7 +67,7 @@ you are on nobody's list.
 | **Saved, playlists, queue** | A save button on every video, local playlists with watched progress, and a queue that survives a restart. |
 | **Notes** | A Markdown note and tags for any video, gathered on one page. |
 | **Downloads** | Save a video to disk, two at a time, with progress, cancel and retry. |
-| **AI summaries** | Off until you turn them on. Your own key for OpenAI, OpenRouter, Groq or any compatible endpoint, a local one included. |
+| **AI summaries and questions** | Off until you turn them on. Summarize a video, or chat with it: ask for anything in your own words and follow up, with each video's conversation kept on your machine. Your own key for OpenAI, OpenRouter, Groq or any compatible endpoint, a local one included, with a model picker for each. |
 | **History and statistics** | Resume points, watch time by day and by channel, and a streak. |
 | **Sync** | One file in Google Drive, OneDrive, iCloud Drive, Dropbox or nine other providers, a plain folder, WebDAV, or rclone. |
 | **Your account, if you want it** | Sign in once and UnlistD copies your subscriptions, playlists, Watch later, Liked videos and history into the local library. It never writes anything back. |
