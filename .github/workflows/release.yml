@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag, for example v0.2.0"
+        description: "Release tag, for example v0.4.0. Run this from main: the tag is made on the commit that was built"
         required: true
         default: "v0.4.0"
       macos:
@@ -26,6 +26,14 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || inputs.macos
     runs-on: macos-15
     steps:
+      # The tag is made on the commit that was built, and GitHub will not let
+      # this token tag a commit whose workflow files differ from main's.
+      - name: Releases are started from main
+        if: github.event_name == 'workflow_dispatch' && github.ref != format('refs/heads/{0}', github.event.repository.default_branch)
+        run: |
+          echo "Start the release from ${{ github.event.repository.default_branch }}, not ${{ github.ref_name }}."
+          exit 1
+
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -123,6 +131,12 @@ jobs:
       run:
         shell: pwsh
     steps:
+      - name: Releases are started from main
+        if: github.event_name == 'workflow_dispatch' && github.ref != format('refs/heads/{0}', github.event.repository.default_branch)
+        run: |
+          Write-Host "Start the release from ${{ github.event.repository.default_branch }}, not ${{ github.ref_name }}."
+          exit 1
+
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
