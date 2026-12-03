@@ -1,12 +1,12 @@
 # Known limitations
 
-What Unlisted does not do, or does not do well yet. [Back to the README](../README.md)
+What UnlistD does not do, or does not do well yet. [Back to the README](../README.md)
 
 - Metadata comes from endpoints YouTube does not document and changes without
-  notice. A page YouTube has reshaped shows an error until Unlisted is updated.
+  notice. A page YouTube has reshaped shows an error until UnlistD is updated.
   Playback still works when detail calls fail.
 - Nothing is written to YouTube: no likes, no commenting, no subscribing or
-  playlist editing there, and Unlisted does not report what you watch to the
+  playlist editing there, and UnlistD does not report what you watch to the
   account's history. Comments can be read. Local playlists and the saved queue cover
   watching order; YouTube playlists can be searched and played but not edited.
 - Signing in, and with it the account import and playing as you past the

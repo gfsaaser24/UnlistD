@@ -9,7 +9,7 @@
 //!
 //! Windows cannot replace a running `.exe` or its loaded DLLs. There the update
 //! is unpacked in a temp folder and a tiny PowerShell helper waits for this
-//! process to exit, copies the new files over the folder Unlisted.exe was
+//! process to exit, copies the new files over the folder UnlistD.exe was
 //! launched from (not a new sibling folder), and starts the new build.
 //!
 //! That hand-over is fail-safe: the helper touches a ready file before it waits,
@@ -20,14 +20,14 @@
 
 use std::path::{Path, PathBuf};
 
-const WINDOWS_EXE: &str = "Unlisted.exe";
+const WINDOWS_EXE: &str = "UnlistD.exe";
 
 // This build only ever updates from its own fork: a release of the original
 // project would replace the app with a different program.
 pub const REPO_OWNER: &str = "gfsaaser24";
-pub const REPO_NAME: &str = "Unlisted";
-const LATEST_RELEASE: &str = "https://api.github.com/repos/gfsaaser24/Unlisted/releases/latest";
-const RELEASE_DOWNLOADS: &str = "https://github.com/gfsaaser24/Unlisted/releases/download/";
+pub const REPO_NAME: &str = "UnlistD";
+const LATEST_RELEASE: &str = "https://api.github.com/repos/gfsaaser24/UnlistD/releases/latest";
+const RELEASE_DOWNLOADS: &str = "https://github.com/gfsaaser24/UnlistD/releases/download/";
 
 /// A published release that is newer than this build.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,10 +61,10 @@ struct ApiAsset {
 
 /// The version this process believes it is running.
 ///
-/// `UNLISTED_FAKE_VERSION` lets the update path be exercised against a real
+/// `UNLISTD_FAKE_VERSION` lets the update path be exercised against a real
 /// release without waiting for a newer one to be published.
 pub fn current_version() -> String {
-    std::env::var("UNLISTED_FAKE_VERSION")
+    std::env::var("UNLISTD_FAKE_VERSION")
         .ok()
         .map(|value| value.trim().trim_start_matches('v').to_string())
         .filter(|value| !value.is_empty())
@@ -95,7 +95,7 @@ pub fn asset_name(version: &str) -> String {
 }
 
 fn asset_name_for(platform: &str, version: &str) -> String {
-    format!("Unlisted-{version}-{platform}.zip")
+    format!("UnlistD-{version}-{platform}.zip")
 }
 
 fn platform_slug() -> &'static str {
@@ -122,7 +122,7 @@ pub enum Found {
 
 pub async fn check() -> Result<Found, String> {
     let client = reqwest::Client::builder()
-        .user_agent(format!("Unlisted/{}", current_version()))
+        .user_agent(format!("UnlistD/{}", current_version()))
         .timeout(std::time::Duration::from_secs(10))
         .connect_timeout(std::time::Duration::from_secs(6))
         .build()
@@ -183,7 +183,7 @@ pub enum Failure {
     /// GitHub answered but would not serve the update: rate limit, server error,
     /// or no asset for this platform yet.
     Refused,
-    /// Unlisted's own folder cannot be written by this user.
+    /// UnlistD's own folder cannot be written by this user.
     ReadOnlyInstall,
     /// The Windows helper never confirmed it had started.
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -205,16 +205,16 @@ impl Failure {
                 "GitHub didn't send the update just now. Wait a minute, then try again."
             }
             Failure::ReadOnlyInstall => {
-                "Unlisted can't write to its own folder, so the update wasn't installed. Move Unlisted to a folder you can write to, then try again."
+                "UnlistD can't write to its own folder, so the update wasn't installed. Move UnlistD to a folder you can write to, then try again."
             }
             Failure::NoHelper => {
-                "The update helper didn't start, so Unlisted kept running and nothing was changed. Try again."
+                "The update helper didn't start, so UnlistD kept running and nothing was changed. Try again."
             }
             Failure::Swap => {
-                "The update couldn't be installed, so Unlisted is still on the version you had. Try again."
+                "The update couldn't be installed, so UnlistD is still on the version you had. Try again."
             }
             Failure::Restart => {
-                "Unlisted is updated, but it couldn't reopen itself. Quit Unlisted and open it again."
+                "UnlistD is updated, but it couldn't reopen itself. Quit UnlistD and open it again."
             }
         }
     }
@@ -252,7 +252,7 @@ fn describe(err: &self_update::errors::Error) -> String {
 /// "can't write to `<path>`", with the folder named so the fix is obvious.
 fn read_only(path: &Path) -> String {
     format!(
-        "Unlisted can't write to {}, so the update wasn't installed. Move Unlisted to a folder you can write to, then try again.",
+        "UnlistD can't write to {}, so the update wasn't installed. Move UnlistD to a folder you can write to, then try again.",
         path.display()
     )
 }
@@ -260,7 +260,7 @@ fn read_only(path: &Path) -> String {
 // --------------------------------------------------------------------- install
 
 /// True when this build can replace itself: a macOS `.app` bundle, or the
-/// packaged `Unlisted.exe` on Windows, which delegates the swap to a helper
+/// packaged `UnlistD.exe` on Windows, which delegates the swap to a helper
 /// once this process exits.
 pub fn can_self_install() -> bool {
     if cfg!(windows) {
@@ -271,7 +271,7 @@ pub fn can_self_install() -> bool {
 }
 
 /// The folder the packaged Windows build runs from. The name is checked
-/// exactly so a development build (`unlisted.exe` in `target/debug`) can never
+/// exactly so a development build (`unlistd.exe` in `target/debug`) can never
 /// overwrite itself with a release.
 fn windows_install_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
@@ -304,7 +304,7 @@ pub fn install(release: &Release) -> Result<(), String> {
     {
         if !can_self_install() {
             return Err(
-                "Unlisted is not running from an app bundle, so it cannot update itself.".into(),
+                "UnlistD is not running from an app bundle, so it cannot update itself.".into(),
             );
         }
         install_into(release, None)
@@ -327,11 +327,11 @@ fn install_into(release: &Release, bundle: Option<&Path>) -> Result<(), String> 
     builder
         .repo_owner(REPO_OWNER)
         .repo_name(REPO_NAME)
-        .bin_name("Unlisted")
+        .bin_name("UnlistD")
         .current_version(&current)
         // A GUI app has no terminal to answer self_update's "continue?" prompt.
         .no_confirm(true)
-        .bundle_path_in_archive("Unlisted.app")
+        .bundle_path_in_archive("UnlistD.app")
         // Release assets are named by hand in the workflow, so pick the exact
         // one instead of relying on self_update's target substring matching.
         .asset_matcher(move |assets: &[self_update::update::ReleaseAsset]| {
@@ -388,11 +388,11 @@ fn await_helper_ready(
 
 /// Unpack the release beside a temp folder, then hand the swap to a helper that
 /// runs after this process has exited. The new files land in the same folder as
-/// the running `Unlisted.exe`; nothing is left lying around as a second install.
+/// the running `UnlistD.exe`; nothing is left lying around as a second install.
 #[cfg(windows)]
 fn install_windows(release: &Release) -> Result<(), String> {
     let install = windows_install_dir().ok_or_else(|| {
-        "Unlisted is not running as Unlisted.exe, so it cannot replace itself.".to_string()
+        "UnlistD is not running as UnlistD.exe, so it cannot replace itself.".to_string()
     })?;
     let url = release.asset_url.clone().ok_or_else(|| {
         format!(
@@ -407,11 +407,11 @@ fn install_windows(release: &Release) -> Result<(), String> {
 
     // Fail while the app is still open if the install folder cannot be written;
     // otherwise the helper would exit and leave the user with no window at all.
-    let probe = install.join(".unlisted-update-probe");
+    let probe = install.join(".unlistd-update-probe");
     std::fs::write(&probe, b"ok").map_err(|_| read_only(&install))?;
     let _ = std::fs::remove_file(&probe);
 
-    let work = std::env::temp_dir().join(format!("Unlisted-update-{}", release.version));
+    let work = std::env::temp_dir().join(format!("UnlistD-update-{}", release.version));
     // A previous attempt may have left an archive or a half-unpacked folder.
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).map_err(|_| Failure::Swap.message().to_string())?;
@@ -485,7 +485,7 @@ fn install_windows(release: &Release) -> Result<(), String> {
 fn download_blocking(url: &str, path: &Path) -> Result<(), String> {
     let offline = || Failure::Offline.message().to_string();
     let client = reqwest::blocking::Client::builder()
-        .user_agent(format!("Unlisted/{}", current_version()))
+        .user_agent(format!("UnlistD/{}", current_version()))
         .timeout(std::time::Duration::from_secs(600))
         .build()
         .map_err(|_| offline())?;
@@ -499,8 +499,8 @@ fn download_blocking(url: &str, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The folder in an unpacked release that actually holds `Unlisted.exe`. The
-/// release zip has one `Unlisted/` wrapper, but a future layout can nest a
+/// The folder in an unpacked release that actually holds `UnlistD.exe`. The
+/// release zip has one `UnlistD/` wrapper, but a future layout can nest a
 /// little without breaking the update.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn staged_root(unpacked: &Path) -> Option<PathBuf> {
@@ -529,7 +529,7 @@ fn staged_root(unpacked: &Path) -> Option<PathBuf> {
 struct SwapPlan<'a> {
     /// Unpacked release to copy from.
     staging: &'a Path,
-    /// The folder the running `Unlisted.exe` lives in.
+    /// The folder the running `UnlistD.exe` lives in.
     install: &'a Path,
     /// Holds the files that are installed now until the copy has worked.
     backup: &'a Path,
@@ -537,7 +537,7 @@ struct SwapPlan<'a> {
     ready: &'a Path,
     /// Process to wait for. Zero means it is already gone (tests only).
     pid: u32,
-    /// Start Unlisted again afterwards. Off only in tests.
+    /// Start UnlistD again afterwards. Off only in tests.
     launch: bool,
     /// Copy attempts, and the pause between them: antivirus or a slow shutdown
     /// can hold a file for a moment, so retrying is routine.
@@ -573,7 +573,7 @@ const SWAP_SCRIPT: &str = r#"$ErrorActionPreference = 'SilentlyContinue'
 # Handshake: the app waits for this file, so it only quits once the helper is
 # really running and the swap is going to happen.
 Set-Content -LiteralPath @@READY@@ -Value 'ready'
-# Unlisted.exe and libmpv are still loaded by the old process; wait for it to go.
+# UnlistD.exe and libmpv are still loaded by the old process; wait for it to go.
 @@WAIT@@
 Start-Sleep -Milliseconds 500
 $src = @@SRC@@
@@ -688,7 +688,7 @@ pub async fn download(release: &Release) -> Result<PathBuf, String> {
 
     let offline = || Failure::Offline.message().to_string();
     let client = reqwest::Client::builder()
-        .user_agent(format!("Unlisted/{}", current_version()))
+        .user_agent(format!("UnlistD/{}", current_version()))
         .timeout(std::time::Duration::from_secs(300))
         .build()
         .map_err(|_| offline())?;
@@ -699,7 +699,7 @@ pub async fn download(release: &Release) -> Result<PathBuf, String> {
     let bytes = response.bytes().await.map_err(|_| offline())?;
     std::fs::write(&archive, &bytes).map_err(|_| Failure::Swap.message().to_string())?;
 
-    let target = dir.join(format!("Unlisted-{}", release.version));
+    let target = dir.join(format!("UnlistD-{}", release.version));
     let _ = std::fs::remove_dir_all(&target);
     std::fs::create_dir_all(&target).map_err(|_| Failure::Swap.message().to_string())?;
     // bsdtar ships with macOS and with Windows 10+, and reads zip archives, so
@@ -752,7 +752,7 @@ mod tests {
     fn release_json(version: &str, asset_url: &str) -> String {
         serde_json::json!({
             "tag_name": format!("v{version}"),
-            "html_url": "https://github.com/gfsaaser24/Unlisted/releases/tag/x",
+            "html_url": "https://github.com/gfsaaser24/UnlistD/releases/tag/x",
             "body": "notes",
             "assets": [{ "name": asset_name(version), "browser_download_url": asset_url }],
         })
@@ -769,7 +769,7 @@ mod tests {
     #[test]
     fn updates_come_from_this_fork_only() {
         assert_eq!(REPO_OWNER, "gfsaaser24");
-        assert!(LATEST_RELEASE.contains("/repos/gfsaaser24/Unlisted/"));
+        assert!(LATEST_RELEASE.contains("/repos/gfsaaser24/UnlistD/"));
         assert!(!LATEST_RELEASE.contains("throwin5s"));
     }
 
@@ -780,9 +780,9 @@ mod tests {
         assert_eq!(release.asset_url.as_deref(), Some(own.as_str()));
 
         for foreign in [
-            "https://github.com/throwin5s/RustTube/releases/download/v9.0.0/Unlisted.zip",
-            "https://example.com/gfsaaser24/Unlisted/releases/download/v9.0.0/Unlisted.zip",
-            "http://github.com/gfsaaser24/Unlisted/releases/download/v9.0.0/Unlisted.zip",
+            "https://github.com/throwin5s/RustTube/releases/download/v9.0.0/UnlistD.zip",
+            "https://example.com/gfsaaser24/UnlistD/releases/download/v9.0.0/UnlistD.zip",
+            "http://github.com/gfsaaser24/UnlistD/releases/download/v9.0.0/UnlistD.zip",
         ] {
             let release = newer(release_from_response(200, &release_json("9.0.0", foreign), "0.3.15"));
             assert_eq!(release.asset_url, None, "{foreign}");
@@ -792,7 +792,7 @@ mod tests {
     #[test]
     fn a_repository_that_shows_no_release_is_not_called_up_to_date() {
         assert_eq!(release_from_response(404, "{\"message\":\"Not Found\"}", "0.3.15"), Ok(Found::Unpublished));
-        let same = release_json("0.3.15", "https://github.com/gfsaaser24/Unlisted/releases/download/v0.3.15/x.zip");
+        let same = release_json("0.3.15", "https://github.com/gfsaaser24/UnlistD/releases/download/v0.3.15/x.zip");
         assert_eq!(release_from_response(200, &same, "0.3.15"), Ok(Found::Current));
         assert!(release_from_response(500, "", "0.3.15").is_err());
     }
@@ -818,11 +818,11 @@ mod tests {
     fn assets_are_named_per_platform() {
         assert_eq!(
             asset_name_for("macos-arm64", "0.3.0"),
-            "Unlisted-0.3.0-macos-arm64.zip"
+            "UnlistD-0.3.0-macos-arm64.zip"
         );
         assert_eq!(
             asset_name_for("windows-x64", "0.3.0"),
-            "Unlisted-0.3.0-windows-x64.zip"
+            "UnlistD-0.3.0-windows-x64.zip"
         );
     }
 
@@ -833,7 +833,7 @@ mod tests {
     #[ignore = "downloads a real release from GitHub"]
     fn installs_a_published_release_into_a_bundle() {
         // Pretend to be ancient, so the newest release always counts as newer.
-        std::env::set_var("UNLISTED_FAKE_VERSION", "0.0.1");
+        std::env::set_var("UNLISTD_FAKE_VERSION", "0.0.1");
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -841,14 +841,14 @@ mod tests {
         let release = newer(rt.block_on(check()));
         assert!(release.asset_name.is_some(), "release has a macOS asset");
 
-        let root = std::env::temp_dir().join(format!("unlisted-update-{}", std::process::id()));
-        let bundle = root.join("Unlisted.app");
+        let root = std::env::temp_dir().join(format!("unlistd-update-{}", std::process::id()));
+        let bundle = root.join("UnlistD.app");
         std::fs::create_dir_all(bundle.join("Contents/MacOS")).expect("make bundle");
-        std::fs::write(bundle.join("Contents/MacOS/Unlisted"), b"stub").expect("stub exe");
+        std::fs::write(bundle.join("Contents/MacOS/UnlistD"), b"stub").expect("stub exe");
 
         install_into(&release, Some(&bundle)).expect("install the release");
 
-        let installed = bundle.join("Contents/MacOS/Unlisted");
+        let installed = bundle.join("Contents/MacOS/UnlistD");
         let size = std::fs::metadata(&installed).expect("new executable").len();
         assert!(size > 1_000_000, "bundle should hold the real binary, got {size}");
         assert!(
@@ -860,21 +860,21 @@ mod tests {
 
     #[test]
     fn bundle_detection_walks_up_from_the_executable() {
-        let exe = Path::new("/Applications/Unlisted.app/Contents/MacOS/Unlisted");
+        let exe = Path::new("/Applications/UnlistD.app/Contents/MacOS/UnlistD");
         assert_eq!(
             bundle_in(exe),
-            Some(Path::new("/Applications/Unlisted.app"))
+            Some(Path::new("/Applications/UnlistD.app"))
         );
         assert_eq!(
-            bundle_in(Path::new("/Users/someone/target/debug/unlisted")),
+            bundle_in(Path::new("/Users/someone/target/debug/unlistd")),
             None
         );
     }
 
     #[test]
     fn finds_the_exe_inside_the_release_wrapper() {
-        let root = std::env::temp_dir().join(format!("unlisted-staged-{}", std::process::id()));
-        let inner = root.join("Unlisted");
+        let root = std::env::temp_dir().join(format!("unlistd-staged-{}", std::process::id()));
+        let inner = root.join("UnlistD");
         std::fs::create_dir_all(&inner).expect("staging");
         std::fs::write(inner.join(WINDOWS_EXE), b"exe").expect("exe");
 
@@ -885,10 +885,10 @@ mod tests {
     #[test]
     fn swap_script_replaces_the_install_folder_in_place() {
         let plan = SwapPlan::new(
-            Path::new(r"C:\Temp\Unlisted-update\Unlisted"),
-            Path::new(r"C:\Apps\Unlisted"),
-            Path::new(r"C:\Temp\Unlisted-update\previous"),
-            Path::new(r"C:\Temp\Unlisted-update\helper-ready"),
+            Path::new(r"C:\Temp\UnlistD-update\UnlistD"),
+            Path::new(r"C:\Apps\UnlistD"),
+            Path::new(r"C:\Temp\UnlistD-update\previous"),
+            Path::new(r"C:\Temp\UnlistD-update\helper-ready"),
             1234,
         );
         let script = swap_script(&plan);
@@ -898,7 +898,7 @@ mod tests {
         );
         assert!(script.contains("Wait-Process -Id 1234"));
         assert!(script.contains("Copy-Item -Path (Join-Path $src '*')"));
-        assert!(script.contains(r"C:\Apps\Unlisted"));
+        assert!(script.contains(r"C:\Apps\UnlistD"));
         assert!(script.contains("Start-Process -FilePath"));
         assert!(script.contains(WINDOWS_EXE));
         assert!(script.contains("Copy-Item -Path (Join-Path $backup '*')"));
@@ -909,15 +909,15 @@ mod tests {
     #[test]
     fn swap_script_signals_before_it_waits_for_the_app() {
         let plan = SwapPlan::new(
-            Path::new(r"C:\Temp\Unlisted-update\Unlisted"),
-            Path::new(r"C:\Apps\Unlisted"),
-            Path::new(r"C:\Temp\Unlisted-update\previous"),
-            Path::new(r"C:\Temp\Unlisted-update\helper-ready"),
+            Path::new(r"C:\Temp\UnlistD-update\UnlistD"),
+            Path::new(r"C:\Apps\UnlistD"),
+            Path::new(r"C:\Temp\UnlistD-update\previous"),
+            Path::new(r"C:\Temp\UnlistD-update\helper-ready"),
             1234,
         );
         let script = swap_script(&plan);
         let ready = script
-            .find(r"Set-Content -LiteralPath 'C:\Temp\Unlisted-update\helper-ready'")
+            .find(r"Set-Content -LiteralPath 'C:\Temp\UnlistD-update\helper-ready'")
             .expect("helper touches its ready file");
         let wait = script.find("Wait-Process -Id 1234").expect("helper waits");
         assert!(
@@ -931,10 +931,10 @@ mod tests {
     #[test]
     fn swap_script_rolls_back_and_reopens_the_app_when_the_copy_fails() {
         let plan = SwapPlan::new(
-            Path::new(r"C:\Temp\Unlisted-update\Unlisted"),
-            Path::new(r"C:\Apps\Unlisted"),
-            Path::new(r"C:\Temp\Unlisted-update\previous"),
-            Path::new(r"C:\Temp\Unlisted-update\helper-ready"),
+            Path::new(r"C:\Temp\UnlistD-update\UnlistD"),
+            Path::new(r"C:\Apps\UnlistD"),
+            Path::new(r"C:\Temp\UnlistD-update\previous"),
+            Path::new(r"C:\Temp\UnlistD-update\helper-ready"),
             1234,
         );
         let script = swap_script(&plan);
@@ -954,7 +954,7 @@ mod tests {
     /// running and the swap is going to happen.
     #[test]
     fn helper_handshake_waits_for_the_ready_file() {
-        let root = std::env::temp_dir().join(format!("unlisted-ready-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("unlistd-ready-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("handshake dir");
         let ready = root.join("helper-ready");
@@ -983,7 +983,7 @@ mod tests {
     /// screen for the whole timeout.
     #[test]
     fn helper_handshake_gives_up_when_the_helper_exits() {
-        let ready = std::env::temp_dir().join(format!("unlisted-gone-{}", std::process::id()));
+        let ready = std::env::temp_dir().join(format!("unlistd-gone-{}", std::process::id()));
         let _ = std::fs::remove_file(&ready);
         let start = std::time::Instant::now();
         assert!(!await_helper_ready(
@@ -999,7 +999,7 @@ mod tests {
 
     #[test]
     fn helper_handshake_times_out_without_a_signal() {
-        let ready = std::env::temp_dir().join(format!("unlisted-silent-{}", std::process::id()));
+        let ready = std::env::temp_dir().join(format!("unlistd-silent-{}", std::process::id()));
         let _ = std::fs::remove_file(&ready);
         assert!(!await_helper_ready(
             &ready,
@@ -1083,9 +1083,9 @@ mod tests {
 
     #[test]
     fn a_read_only_install_names_the_folder() {
-        let message = read_only(Path::new("/Applications/Unlisted.app"));
-        assert!(message.contains("/Applications/Unlisted.app"));
-        assert!(message.contains("Move Unlisted"));
+        let message = read_only(Path::new("/Applications/UnlistD.app"));
+        assert!(message.contains("/Applications/UnlistD.app"));
+        assert!(message.contains("Move UnlistD"));
         assert!(message.ends_with('.'));
     }
 
@@ -1095,14 +1095,14 @@ mod tests {
             launch: false,
             ..SwapPlan::new(
                 Path::new("/tmp/O'Brien/new"),
-                Path::new("/Applications/O'Brien/Unlisted"),
+                Path::new("/Applications/O'Brien/UnlistD"),
                 Path::new("/tmp/O'Brien/previous"),
                 Path::new("/tmp/O'Brien/ready"),
                 7,
             )
         };
         let script = swap_script(&plan);
-        assert!(script.contains("'/Applications/O''Brien/Unlisted'"));
+        assert!(script.contains("'/Applications/O''Brien/UnlistD'"));
         assert!(!script.contains("Start-Process"));
     }
 
@@ -1124,9 +1124,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_helper_replaces_files_in_the_existing_folder() {
-        let root = std::env::temp_dir().join(format!("unlisted-swap-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("unlistd-swap-{}", std::process::id()));
         let install = root.join("install");
-        let staging = root.join("staging").join("Unlisted");
+        let staging = root.join("staging").join("UnlistD");
         std::fs::create_dir_all(&install).expect("install dir");
         std::fs::create_dir_all(&staging).expect("staging dir");
         std::fs::write(install.join(WINDOWS_EXE), b"old exe").expect("old exe");
@@ -1172,13 +1172,13 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_helper_keeps_the_install_intact_when_the_copy_fails() {
-        let root = std::env::temp_dir().join(format!("unlisted-rollback-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("unlistd-rollback-{}", std::process::id()));
         let install = root.join("install");
         std::fs::create_dir_all(&install).expect("install dir");
         std::fs::write(install.join(WINDOWS_EXE), b"old exe").expect("old exe");
         std::fs::write(install.join("libmpv-2.dll"), b"old dll").expect("old dll");
         // Nothing was unpacked, so there is nothing to copy from.
-        let staging = root.join("staging").join("Unlisted");
+        let staging = root.join("staging").join("UnlistD");
 
         let ready = root.join("helper-ready");
         let backup = root.join("previous");

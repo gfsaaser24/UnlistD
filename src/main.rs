@@ -26,9 +26,9 @@ fn main() -> eframe::Result<()> {
     tools::mend_path();
     // Before anything opens the library: the folders still named RustTube.
     if let Err(message) = rename::move_old_folders() {
-        eprintln!("[unlisted] {message}");
+        eprintln!("[unlistd] {message}");
         rfd::MessageDialog::new()
-            .set_title("Unlisted")
+            .set_title("UnlistD")
             .set_description(message)
             .set_level(rfd::MessageLevel::Error)
             .show();
@@ -41,8 +41,8 @@ fn main() -> eframe::Result<()> {
     let viewport = egui::ViewportBuilder::default()
         .with_inner_size(window_size())
         .with_min_inner_size([900.0, 560.0])
-        .with_title("Unlisted")
-        .with_app_id("unlisted")
+        .with_title("UnlistD")
+        .with_app_id("unlistd")
         .with_fullsize_content_view(true)
         .with_titlebar_shown(false)
         .with_title_shown(false)
@@ -57,7 +57,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "Unlisted",
+        "UnlistD",
         options,
         Box::new(|cc| {
             #[cfg(target_os = "windows")]
@@ -67,7 +67,7 @@ fn main() -> eframe::Result<()> {
     )
 }
 
-/// Windows 11 rounds decorated windows by itself. Unlisted has no frame on
+/// Windows 11 rounds decorated windows by itself. UnlistD has no frame on
 /// Windows (the top bar draws its own caption buttons), so the window opts into
 /// DWM's rounding explicitly. On Windows 10 the attribute is simply ignored.
 #[cfg(target_os = "windows")]
@@ -95,11 +95,11 @@ fn round_window_corners(cc: &eframe::CreationContext<'_>) {
 }
 
 /// The window's first size: 1200 by 740, or for a capture the size
-/// `UNLISTED_WINDOW=<width>x<height>` names, so a frame can be taken at the
+/// `UNLISTD_WINDOW=<width>x<height>` names, so a frame can be taken at the
 /// smallest and at a large size. The minimum size still applies.
 fn window_size() -> [f32; 2] {
-    std::env::var_os("UNLISTED_SHOT")
-        .and_then(|_| std::env::var("UNLISTED_WINDOW").ok())
+    std::env::var_os("UNLISTD_SHOT")
+        .and_then(|_| std::env::var("UNLISTD_WINDOW").ok())
         .and_then(|value| {
             let (width, height) = value.trim().split_once('x')?;
             Some([width.parse().ok()?, height.parse().ok()?])

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Unlisted's direct YouTube client.
+//! UnlistD's direct YouTube client.
 //!
 //! Everything the app asks YouTube for metadata goes through this crate, and
 //! the types it shows come from here. It has no GUI dependency, so it builds

@@ -1,5 +1,5 @@
 //! The app was called RustTube until December 2026. Its folders carried that
-//! name, and this moves them to the new one the first time Unlisted starts,
+//! name, and this moves them to the new one the first time UnlistD starts,
 //! before anything reads them: the library and settings, the YouTube session,
 //! and the database file inside the library folder.
 //!
@@ -16,15 +16,15 @@ use std::path::{Path, PathBuf};
 fn data_folders() -> Option<(PathBuf, PathBuf)> {
     if cfg!(target_os = "windows") {
         let base = PathBuf::from(std::env::var_os("APPDATA")?);
-        Some((base.join("RustTube"), base.join("Unlisted")))
+        Some((base.join("RustTube"), base.join("UnlistD")))
     } else {
         let home = PathBuf::from(std::env::var_os("HOME")?);
         if cfg!(target_os = "macos") {
             let base = home.join("Library/Application Support");
-            Some((base.join("RustTube"), base.join("Unlisted")))
+            Some((base.join("RustTube"), base.join("UnlistD")))
         } else {
             let base = home.join(".local/share");
-            Some((base.join("rusttube"), base.join("unlisted")))
+            Some((base.join("rusttube"), base.join("unlistd")))
         }
     }
 }
@@ -35,7 +35,7 @@ fn session_folders() -> Option<(PathBuf, PathBuf)> {
         return None;
     }
     let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-    Some((base.join("RustTube"), base.join("Unlisted")))
+    Some((base.join("RustTube"), base.join("UnlistD")))
 }
 
 /// Moves what RustTube left behind. Called first in `main`, which must not
@@ -44,7 +44,7 @@ fn session_folders() -> Option<(PathBuf, PathBuf)> {
 pub fn move_old_folders() -> Result<(), String> {
     for (old, new) in [data_folders(), session_folders()].into_iter().flatten() {
         if move_folder(&old, &new).map_err(|err| cannot_move(&old, &err))? {
-            eprintln!("[unlisted] moved {} to {}", old.display(), new.display());
+            eprintln!("[unlistd] moved {} to {}", old.display(), new.display());
         }
     }
     if let Some((_, new)) = data_folders() {
@@ -55,8 +55,8 @@ pub fn move_old_folders() -> Result<(), String> {
 
 fn cannot_move(path: &Path, err: &str) -> String {
     format!(
-        "Unlisted could not move your RustTube library from {} ({err}).\n\n\
-         Close RustTube if it is still running, then start Unlisted again. \
+        "UnlistD could not move your RustTube library from {} ({err}).\n\n\
+         Close RustTube if it is still running, then start UnlistD again. \
          Nothing was changed.",
         path.display()
     )
@@ -74,10 +74,10 @@ fn move_folder(old: &Path, new: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
-/// `rusttube.db` and its journal files become `unlisted.db` and theirs, when
-/// there is no `unlisted.db` yet.
+/// `rusttube.db` and its journal files become `unlistd.db` and theirs, when
+/// there is no `unlistd.db` yet.
 fn rename_database(folder: &Path) -> std::io::Result<()> {
-    if folder.join("unlisted.db").exists() || !folder.join("rusttube.db").exists() {
+    if folder.join("unlistd.db").exists() || !folder.join("rusttube.db").exists() {
         return Ok(());
     }
     // The journals first: a database that moved without its write-ahead log
@@ -85,7 +85,7 @@ fn rename_database(folder: &Path) -> std::io::Result<()> {
     for suffix in ["-wal", "-shm", "-journal", ""] {
         let old = folder.join(format!("rusttube.db{suffix}"));
         if old.exists() {
-            std::fs::rename(&old, folder.join(format!("unlisted.db{suffix}")))?;
+            std::fs::rename(&old, folder.join(format!("unlistd.db{suffix}")))?;
         }
     }
     Ok(())
@@ -96,7 +96,7 @@ mod tests {
     use super::*;
 
     fn temp(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("unlisted-rename-{}-{name}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("unlistd-rename-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("a temp folder");
         root
@@ -105,7 +105,7 @@ mod tests {
     #[test]
     fn the_old_folder_moves_with_everything_in_it() {
         let root = temp("move");
-        let (old, new) = (root.join("RustTube"), root.join("Unlisted"));
+        let (old, new) = (root.join("RustTube"), root.join("UnlistD"));
         std::fs::create_dir_all(old.join("skins/mine")).unwrap();
         std::fs::write(old.join("rusttube.db"), b"library").unwrap();
         std::fs::write(old.join("skins/mine/skin.json"), b"{}").unwrap();
@@ -120,14 +120,14 @@ mod tests {
     #[test]
     fn a_new_folder_that_exists_is_never_touched() {
         let root = temp("both");
-        let (old, new) = (root.join("RustTube"), root.join("Unlisted"));
+        let (old, new) = (root.join("RustTube"), root.join("UnlistD"));
         std::fs::create_dir_all(&old).unwrap();
         std::fs::create_dir_all(&new).unwrap();
         std::fs::write(old.join("rusttube.db"), b"old").unwrap();
-        std::fs::write(new.join("unlisted.db"), b"new").unwrap();
+        std::fs::write(new.join("unlistd.db"), b"new").unwrap();
 
         assert_eq!(move_folder(&old, &new), Ok(false));
-        assert_eq!(std::fs::read(new.join("unlisted.db")).unwrap(), b"new");
+        assert_eq!(std::fs::read(new.join("unlistd.db")).unwrap(), b"new");
         assert!(old.join("rusttube.db").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -135,8 +135,8 @@ mod tests {
     #[test]
     fn nothing_to_move_is_not_an_error() {
         let root = temp("none");
-        assert_eq!(move_folder(&root.join("RustTube"), &root.join("Unlisted")), Ok(false));
-        assert!(!root.join("Unlisted").exists());
+        assert_eq!(move_folder(&root.join("RustTube"), &root.join("UnlistD")), Ok(false));
+        assert!(!root.join("UnlistD").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -148,7 +148,7 @@ mod tests {
         }
         rename_database(&root).unwrap();
         for suffix in ["", "-wal", "-shm"] {
-            assert_eq!(std::fs::read_to_string(root.join(format!("unlisted.db{suffix}"))).unwrap(), suffix);
+            assert_eq!(std::fs::read_to_string(root.join(format!("unlistd.db{suffix}"))).unwrap(), suffix);
             assert!(!root.join(format!("rusttube.db{suffix}")).exists());
         }
         let _ = std::fs::remove_dir_all(&root);
@@ -158,9 +158,9 @@ mod tests {
     fn a_database_under_the_new_name_wins() {
         let root = temp("db-both");
         std::fs::write(root.join("rusttube.db"), b"old").unwrap();
-        std::fs::write(root.join("unlisted.db"), b"new").unwrap();
+        std::fs::write(root.join("unlistd.db"), b"new").unwrap();
         rename_database(&root).unwrap();
-        assert_eq!(std::fs::read(root.join("unlisted.db")).unwrap(), b"new");
+        assert_eq!(std::fs::read(root.join("unlistd.db")).unwrap(), b"new");
         assert!(root.join("rusttube.db").exists());
         let _ = std::fs::remove_dir_all(&root);
     }

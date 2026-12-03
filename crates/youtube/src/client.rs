@@ -451,7 +451,7 @@ mod tests {
 
     /// A folder for one test's session. The test removes it.
     fn session_folder(test: &str) -> PathBuf {
-        let folder = std::env::temp_dir().join(format!("unlisted-client-{}-{test}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("unlistd-client-{}-{test}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         folder
     }

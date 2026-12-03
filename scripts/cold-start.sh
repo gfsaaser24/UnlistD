@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Measure cold click -> first decoded frame with a fresh Unlisted process per run.
+# Measure cold click -> first decoded frame with a fresh UnlistD process per run.
 #
 # The in-memory stream cache and the app's hover prefetch are per-process, so
 # each run starts the built binary again. The fixed search query makes the
@@ -24,7 +24,7 @@ Options:
       --fallback   force the yt-dlp fallback (current fast client)
       --legacy     force the pre-InnerTube yt-dlp client path, for the old
                    ~3.2 s before-style measurement
-      --no-build   use the existing target/debug/unlisted binary
+      --no-build   use the existing target/debug/unlistd binary
   -h, --help       show this help
 EOF
 }
@@ -70,7 +70,7 @@ if ((BUILD)); then
     cargo build --quiet
 fi
 
-BIN="$ROOT/target/debug/unlisted"
+BIN="$ROOT/target/debug/unlistd"
 if [[ ! -x "$BIN" ]]; then
     echo "Missing $BIN; run without --no-build first." >&2
     exit 1
@@ -79,14 +79,14 @@ fi
 EXTRA_ENV=()
 case "$MODE" in
     fallback)
-        EXTRA_ENV+=(UNLISTED_DISABLE_INNERTUBE=1)
+        EXTRA_ENV+=(UNLISTD_DISABLE_INNERTUBE=1)
         ;;
     legacy)
-        EXTRA_ENV+=(UNLISTED_DISABLE_INNERTUBE=1 UNLISTED_LEGACY_YTDLP=1)
+        EXTRA_ENV+=(UNLISTD_DISABLE_INNERTUBE=1 UNLISTD_LEGACY_YTDLP=1)
         ;;
 esac
 
-LOGS="$(mktemp -d "${TMPDIR:-/tmp}/unlisted-cold-start.XXXXXX")"
+LOGS="$(mktemp -d "${TMPDIR:-/tmp}/unlistd-cold-start.XXXXXX")"
 TIMES="$LOGS/times.txt"
 : >"$TIMES"
 
@@ -98,7 +98,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "Unlisted cold start: mode=$MODE runs=$RUNS video=$VIDEO_ID"
+echo "UnlistD cold start: mode=$MODE runs=$RUNS video=$VIDEO_ID"
 echo "Each run launches a fresh process; click -> first frame is read from the app log."
 echo
 
@@ -107,15 +107,15 @@ for ((run = 1; run <= RUNS; run++)); do
     rm -f "$log"
 
     if ((${#EXTRA_ENV[@]})); then
-        env UNLISTED_TIMING=1 \
-            UNLISTED_AUTOPLAY=1 \
-            "UNLISTED_SHOT_QUERY=$QUERY" \
+        env UNLISTD_TIMING=1 \
+            UNLISTD_AUTOPLAY=1 \
+            "UNLISTD_SHOT_QUERY=$QUERY" \
             "${EXTRA_ENV[@]}" \
             "$BIN" >"$log" 2>&1 &
     else
-        env UNLISTED_TIMING=1 \
-            UNLISTED_AUTOPLAY=1 \
-            "UNLISTED_SHOT_QUERY=$QUERY" \
+        env UNLISTD_TIMING=1 \
+            UNLISTD_AUTOPLAY=1 \
+            "UNLISTD_SHOT_QUERY=$QUERY" \
             "$BIN" >"$log" 2>&1 &
     fi
     APP_PID=$!

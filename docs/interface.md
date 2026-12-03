@@ -1,6 +1,6 @@
 # Interface
 
-How Unlisted looks and what each page does. [Back to the README](../README.md)
+How UnlistD looks and what each page does. [Back to the README](../README.md)
 
 Drawn by egui itself: no HTML, no CSS, no icon font. The default look is a
 quiet black workspace: the canvas and the sidebar are black, one raised plane
@@ -21,14 +21,14 @@ search and sync state; and a scrolling content area.
 Player and status icons can be replaced without rebuilding. A skin is a folder
 under the app data directory:
 
-- macOS: `~/Library/Application Support/Unlisted/skins/`
-- Windows: `%APPDATA%\Unlisted\skins\`
-- Linux: `~/.local/share/unlisted/skins/`
+- macOS: `~/Library/Application Support/UnlistD/skins/`
+- Windows: `%APPDATA%\UnlistD\skins\`
+- Linux: `~/.local/share/unlistd/skins/`
 
 Each folder contains `skin.json` and white-on-transparent PNG masks. Pick it in
 Settings → Interface → Icon skin, then use **Rescan skins** after adding or
-editing one. `UNLISTED_SKINS_DIR` points at a portable skins folder and
-`UNLISTED_ICON_SKIN=<name>` forces a skin for one launch. Missing entries fall
+editing one. `UNLISTD_SKINS_DIR` points at a portable skins folder and
+`UNLISTD_ICON_SKIN=<name>` forces a skin for one launch. Missing entries fall
 back to the bundled Lucide glyphs.
 
 On macOS the dropdown also offers **SF Symbols (macOS)**. That mode asks AppKit

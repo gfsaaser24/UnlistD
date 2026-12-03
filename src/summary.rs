@@ -23,7 +23,7 @@
 
 use crate::db;
 use rusqlite::Connection;
-use unlisted_youtube::YouTube;
+use unlistd_youtube::YouTube;
 use serde_json::Value;
 use std::time::Duration;
 
@@ -102,10 +102,10 @@ impl Provider {
     /// format each frame.
     pub fn key_note(self) -> &'static str {
         match self {
-            Self::OpenAi => "Get your OpenAI key at platform.openai.com/api-keys. Each provider keeps its own key, so switching never sends one provider another's. Keys are stored locally in Unlisted's database, never in the synced file.",
-            Self::OpenRouter => "Get your OpenRouter key at openrouter.ai/settings/keys. Each provider keeps its own key, so switching never sends one provider another's. Keys are stored locally in Unlisted's database, never in the synced file.",
-            Self::Groq => "Get your Groq key at console.groq.com/keys. Each provider keeps its own key, so switching never sends one provider another's. Keys are stored locally in Unlisted's database, never in the synced file.",
-            Self::Custom => "Any OpenAI-compatible API works, including a local server. The key is stored locally in Unlisted's database, never in the synced file, and is sent only to the endpoint above.",
+            Self::OpenAi => "Get your OpenAI key at platform.openai.com/api-keys. Each provider keeps its own key, so switching never sends one provider another's. Keys are stored locally in UnlistD's database, never in the synced file.",
+            Self::OpenRouter => "Get your OpenRouter key at openrouter.ai/settings/keys. Each provider keeps its own key, so switching never sends one provider another's. Keys are stored locally in UnlistD's database, never in the synced file.",
+            Self::Groq => "Get your Groq key at console.groq.com/keys. Each provider keeps its own key, so switching never sends one provider another's. Keys are stored locally in UnlistD's database, never in the synced file.",
+            Self::Custom => "Any OpenAI-compatible API works, including a local server. The key is stored locally in UnlistD's database, never in the synced file, and is sent only to the endpoint above.",
         }
     }
 

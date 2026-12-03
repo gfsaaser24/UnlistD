@@ -707,10 +707,10 @@ fn startup_options(
         options.push(("mute", "yes".to_string()));
         options.push(("aid", "no".to_string()));
         options.push(("loop-file", "inf".to_string()));
-    } else if let Some(log) = std::env::var_os("UNLISTED_MPV_DEBUG") {
-        // Debug aid: UNLISTED_MPV_DEBUG=<file> writes mpv's log there and
+    } else if let Some(log) = std::env::var_os("UNLISTD_MPV_DEBUG") {
+        // Debug aid: UNLISTD_MPV_DEBUG=<file> writes mpv's log there and
         // keeps the decoder in use and the dropped frames on the picture,
-        // where a UNLISTED_SHOT frame shows them.
+        // where a UNLISTD_SHOT frame shows them.
         options.push(("log-file", log.to_string_lossy().into_owned()));
         options.push(("osd-level", "3".to_string()));
         options.push((

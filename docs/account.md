@@ -6,7 +6,7 @@ Signing in is optional. This page says what it does, what it reads, and what hap
 
 YouTube sometimes refuses every anonymous request from a network until the
 viewer signs in ("Sign in to confirm you're not a bot"). Nothing anonymous gets
-past that, so Unlisted does not keep trying: hovers and previews stop asking
+past that, so UnlistD does not keep trying: hovers and previews stop asking
 for streams for half an hour, which also lets the refusal lift sooner.
 
 If you are signed in (below), a video you open is then asked for with your
@@ -20,18 +20,18 @@ to Settings → Account.
 
 ## Signing in
 
-Signing in is optional; Unlisted works without an account. On Windows,
+Signing in is optional; UnlistD works without an account. On Windows,
 Settings → Account has a **Sign in to YouTube** button, after plain statements
 of what signing in means: while you are signed in Google sees what you watch,
 and using a Google account with a third-party app carries a risk to that
 account.
 
-The button opens Google's own sign-in page inside the Unlisted window, in a
+The button opens Google's own sign-in page inside the UnlistD window, in a
 Microsoft Edge WebView2 (the runtime comes with Windows 10 and 11). You sign in
 there as you would in a browser. When the page has gone on to YouTube's home
-page, Unlisted reads the view's YouTube cookies, checks them with one request
+page, UnlistD reads the view's YouTube cookies, checks them with one request
 to YouTube, and keeps only YouTube's cookies in
-`%LOCALAPPDATA%\Unlisted\session` (`cookies.txt` and `session.json`), which
+`%LOCALAPPDATA%\UnlistD\session` (`cookies.txt` and `session.json`), which
 does not roam. The view had a browser profile of its own in that folder,
 never your Edge profile; it is deleted as soon as the view closes. Cancel, or
 leave the page, to stop; the page also closes after 10 minutes without a
@@ -42,7 +42,7 @@ The session is not part of cloud sync, the library export or the settings.
 valid at Google until you remove it from the devices listed in your Google
 account.
 
-While you are signed in, Unlisted imports the account into its own library:
+While you are signed in, UnlistD imports the account into its own library:
 
 - **Subscriptions**: every channel the account follows, into Subscriptions. A
   channel you follow already keeps its row; only a missing name or picture is
@@ -63,7 +63,7 @@ Liked videos included) and the latest 2,000 entries of the history; the result
 line says when a cap cut a list short, and which step failed and why.
 
 The import only adds. Nothing in the library is changed or removed, and
-nothing you removed in Unlisted comes back: an unsubscribed channel, a deleted
+nothing you removed in UnlistD comes back: an unsubscribed channel, a deleted
 playlist, a video taken out of Saved, a playlist or History stays removed. An
 imported playlist gets an id made from its YouTube id (`yt-<id>`), so a later
 import adds to it instead of making a copy. The import only reads the account;

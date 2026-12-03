@@ -34,7 +34,7 @@ mod ipc {
     }
 
     pub fn endpoint() -> PathBuf {
-        std::env::temp_dir().join(format!("unlisted-mpv-{}.sock", std::process::id()))
+        std::env::temp_dir().join(format!("unlistd-mpv-{}.sock", std::process::id()))
     }
 
     pub fn cleanup(path: &Path) {
@@ -54,7 +54,7 @@ mod ipc {
     }
 
     pub fn endpoint() -> PathBuf {
-        PathBuf::from(format!(r"\\.\pipe\unlisted-mpv-{}", std::process::id()))
+        PathBuf::from(format!(r"\\.\pipe\unlistd-mpv-{}", std::process::id()))
     }
 
     pub fn cleanup(_path: &Path) {}
@@ -105,7 +105,7 @@ pub struct Player {
 }
 
 /// Pick the mpv executable to launch. A configured path wins; otherwise try a
-/// player shipped next to Unlisted, then the usual Homebrew locations (Finder
+/// player shipped next to UnlistD, then the usual Homebrew locations (Finder
 /// apps do not inherit the shell PATH), then plain `mpv` on PATH.
 pub fn executable(configured: &str) -> PathBuf {
     let configured = configured.trim().trim_matches('"');
@@ -418,7 +418,7 @@ fn mpv_args(volume: i32, endpoint: &Path) -> Vec<String> {
         // mpv's own yt-dlp, its fallback when a stream fails, must not read
         // the user's yt-dlp configuration.
         "--ytdl-raw-options=ignore-config=".to_string(),
-        "--title=Unlisted".to_string(),
+        "--title=UnlistD".to_string(),
         format!("--volume={volume}"),
         format!("--input-ipc-server={}", endpoint.display()),
     ]
@@ -810,7 +810,7 @@ mod tests {
     #[cfg(unix)]
     fn silent_wav() -> PathBuf {
         let path =
-            std::env::temp_dir().join(format!("unlisted-external-{}.wav", std::process::id()));
+            std::env::temp_dir().join(format!("unlistd-external-{}.wav", std::process::id()));
         let sample_rate = 8_000u32;
         let samples = sample_rate * 4;
         let data_len = samples * 2;
@@ -961,9 +961,9 @@ mod tests {
     /// must not read the user's configuration either.
     #[test]
     fn external_mpv_keeps_its_ytdlp_away_from_the_users_configuration() {
-        let args = mpv_args(80, Path::new("unlisted-test.sock"));
+        let args = mpv_args(80, Path::new("unlistd-test.sock"));
         assert!(args.contains(&"--ytdl-raw-options=ignore-config=".to_string()), "{args:?}");
         assert!(args.contains(&"--volume=80".to_string()), "{args:?}");
-        assert!(args.contains(&"--input-ipc-server=unlisted-test.sock".to_string()), "{args:?}");
+        assert!(args.contains(&"--input-ipc-server=unlistd-test.sock".to_string()), "{args:?}");
     }
 }

@@ -31,21 +31,21 @@ use std::time::Duration;
 pub enum Appearance {
     /// The default: black, hairlines, one blue.
     #[default]
-    Unlisted,
+    UnlistD,
     /// The look before it: blue-grey surfaces and a red accent.
     Classic,
     Oled,
     YouTube,
 }
 
-thread_local! { static APPEARANCE: std::cell::Cell<Appearance> = const { std::cell::Cell::new(Appearance::Unlisted) }; }
+thread_local! { static APPEARANCE: std::cell::Cell<Appearance> = const { std::cell::Cell::new(Appearance::UnlistD) }; }
 
 impl Appearance {
-    pub const ALL: [Appearance; 4] = [Self::Unlisted, Self::Classic, Self::Oled, Self::YouTube];
+    pub const ALL: [Appearance; 4] = [Self::UnlistD, Self::Classic, Self::Oled, Self::YouTube];
 
     pub fn key(self) -> &'static str {
         match self {
-            Self::Unlisted => "unlisted",
+            Self::UnlistD => "unlistd",
             Self::Classic => "classic",
             Self::Oled => "oled",
             Self::YouTube => "youtube",
@@ -54,7 +54,7 @@ impl Appearance {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Unlisted => "Unlisted",
+            Self::UnlistD => "UnlistD",
             Self::Classic => "Classic",
             Self::Oled => "OLED black",
             Self::YouTube => "YouTube dark",
@@ -66,7 +66,7 @@ impl Appearance {
     pub fn load(key: &str) -> Self {
         // The default look was stored as "rusttube" before the app was renamed.
         if key == "rusttube" {
-            return Self::Unlisted;
+            return Self::UnlistD;
         }
         Self::ALL.into_iter().find(|appearance| appearance.key() == key).unwrap_or_default()
     }
@@ -85,7 +85,7 @@ macro_rules! tone {
         $(#[$doc])*
         pub fn $name() -> Color32 {
             let rgb: u32 = match APPEARANCE.get() {
-                Appearance::Unlisted => $default,
+                Appearance::UnlistD => $default,
                 Appearance::Classic => $classic,
                 Appearance::Oled => $oled,
                 Appearance::YouTube => $youtube,
@@ -879,7 +879,7 @@ pub fn steady_text(ui: &mut Ui, text: &str, font: FontId, color: Color32) -> Res
 
 /// The active skin lives in egui's temp data so `paint_icon` stays a free
 /// function and every call site picks up a new skin automatically.
-const SKIN_DATA_ID: &str = "unlisted.icon-skin";
+const SKIN_DATA_ID: &str = "unlistd.icon-skin";
 
 /// Stable names used by `skin.json` and the built-in Lucide fallback.
 pub const ICON_KEYS: &[&str] = &[
@@ -944,7 +944,7 @@ mod sf_native {
     use std::os::raw::{c_char, c_uchar};
 
     extern "C" {
-        fn unlisted_render_sf_symbol(
+        fn unlistd_render_sf_symbol(
             name: *const c_char,
             size: u32,
             with_check: bool,
@@ -956,7 +956,7 @@ mod sf_native {
         let name = CString::new(name).ok()?;
         let mut pixels = vec![0u8; (size * size * 4) as usize];
         let ok = unsafe {
-            unlisted_render_sf_symbol(name.as_ptr(), size, with_check, pixels.as_mut_ptr())
+            unlistd_render_sf_symbol(name.as_ptr(), size, with_check, pixels.as_mut_ptr())
         };
         if !ok {
             return None;
@@ -1887,7 +1887,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("unlisted-skin-{}-{stamp}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("unlistd-skin-{}-{stamp}", std::process::id()));
         let dir = root.join("reel");
         std::fs::create_dir_all(&dir).unwrap();
         image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 255, 255, 255]))
