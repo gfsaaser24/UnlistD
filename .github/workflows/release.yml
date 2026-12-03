@@ -6,9 +6,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag, for example v0.2.0"
+        description: "Release tag, for example v0.4.0. Run this from main: the tag is made on the commit that was built"
         required: true
-        default: "v0.3.0"
+        default: "v0.4.0"
+      macos:
+        description: "Also build the macOS app (macOS minutes cost ten times as much in a private repository)"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -18,8 +22,18 @@ env:
 
 jobs:
   macos:
+    # A tag push builds both; started by hand, macOS can be left out.
+    if: github.event_name != 'workflow_dispatch' || inputs.macos
     runs-on: macos-15
     steps:
+      # The tag is made on the commit that was built, and GitHub will not let
+      # this token tag a commit whose workflow files differ from main's.
+      - name: Releases are started from main
+        if: github.event_name == 'workflow_dispatch' && github.ref != format('refs/heads/{0}', github.event.repository.default_branch)
+        run: |
+          echo "Start the release from the default branch."
+          exit 1
+
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -83,8 +97,10 @@ jobs:
 
       - name: Compose release notes
         run: |
-          prev=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)
-          range="${prev:+$prev..}$TAG"
+          # HEAD, not the tag: a release started by hand has no tag yet, and
+          # the release step creates it on this commit.
+          prev=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)
+          range="${prev:+$prev..}HEAD"
           {
             echo 'Native macOS and Windows builds of UnlistD, with libmpv, yt-dlp and rclone bundled.'
             echo
@@ -101,6 +117,8 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG }}
+          # A new tag goes on the commit that was built, not the default branch.
+          target_commitish: ${{ github.sha }}
           name: UnlistD ${{ env.TAG }}
           body_path: release-notes.md
           generate_release_notes: true
@@ -113,6 +131,12 @@ jobs:
       run:
         shell: pwsh
     steps:
+      - name: Releases are started from main
+        if: github.event_name == 'workflow_dispatch' && github.ref != format('refs/heads/{0}', github.event.repository.default_branch)
+        run: |
+          Write-Host "Start the release from the default branch."
+          exit 1
+
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -239,11 +263,18 @@ jobs:
           Get-Item "UnlistD-$version-windows-x64-setup.exe" | Select-Object Name, Length
 
       - name: Compose release notes
+        env:
+          WITH_MACOS: ${{ github.event_name != 'workflow_dispatch' || inputs.macos }}
         run: |
+          $macos = $env:WITH_MACOS -eq 'true'
           $notes = @(
-            'Native macOS and Windows builds of UnlistD, with libmpv, yt-dlp and rclone bundled.',
-            '',
-            '- **macOS (Apple silicon):** unzip and move `UnlistD.app` to Applications. The build is unsigned, so the first launch needs right-click → Open (or `xattr -dr com.apple.quarantine UnlistD.app`).',
+            $(if ($macos) { 'Native macOS and Windows builds of UnlistD, with libmpv, yt-dlp and rclone bundled.' } else { 'A native Windows build of UnlistD, with libmpv, yt-dlp and rclone bundled.' }),
+            ''
+          )
+          if ($macos) {
+            $notes += '- **macOS (Apple silicon):** unzip and move `UnlistD.app` to Applications. The build is unsigned, so the first launch needs right-click → Open (or `xattr -dr com.apple.quarantine UnlistD.app`).'
+          }
+          $notes += @(
             '- **Windows (x64):** run `UnlistD-<version>-windows-x64-setup.exe`. It installs for your user without an administrator prompt and adds UnlistD to the Start menu. Or unzip the folder from the `.zip` and run `UnlistD.exe`. The build is unsigned, so SmartScreen may ask for More info → Run anyway.',
             '',
             'Embedded playback renders through libmpv inside UnlistD; Settings > Playback can open a separate mpv window.',
@@ -251,13 +282,17 @@ jobs:
             "## What changed in $env:TAG"
           )
           $notes | Set-Content release-notes.md
-          $prev = git describe --tags --abbrev=0 "$env:TAG^" 2>$null
-          $range = if ($prev) { "$prev..$env:TAG" } else { $env:TAG }
+          # HEAD, not the tag: a release started by hand has no tag yet, and
+          # the release step creates it on this commit.
+          $prev = git describe --tags --abbrev=0 HEAD^ 2>$null
+          $range = if ($prev) { "$prev..HEAD" } else { "HEAD" }
           git log --no-merges --pretty=format:"- %s (%h)" $range | Add-Content release-notes.md
 
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG }}
+          # A new tag goes on the commit that was built, not the default branch.
+          target_commitish: ${{ github.sha }}
           name: UnlistD ${{ env.TAG }}
           body_path: release-notes.md
           generate_release_notes: true
