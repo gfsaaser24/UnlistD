@@ -137,7 +137,7 @@ enum Msg {
     /// The models a provider listed for the model picker.
     AiModels(crate::summary::Provider, String, Result<Vec<crate::summary::ModelInfo>, String>),
     /// The answer in a video's chat; it is already stored when it arrives.
-    ChatReply(String, u64, Result<String, String>),
+    ChatReply(String, u64, crate::summary::Provider, Result<String, String>),
     Stream(String, u32, Result<Resolved, stream::NoStream>),
     /// What some of the channels of a feed refresh answered.
     FeedBatch(Vec<(String, Result<ChannelFeed, String>)>),
@@ -4915,16 +4915,21 @@ impl App {
                 self.ctx.request_repaint();
             }
             Msg::AiTest(result) => self.ai_test = loaded(result),
-            Msg::ChatReply(id, conversation, result) => {
+            Msg::ChatReply(id, conversation, provider, result) => {
                 if self.chat_waiting.get(&id) == Some(&conversation) {
                     self.chat_waiting.remove(&id);
-                    if let Ok(text) = &result {
-                        let _ = self.with_db(|conn| db::add_chat_message(conn, &id, "assistant", text));
+                    let answer = result.map(|text| db::ChatMessage {
+                        provider: provider.id().into(),
+                        role: "assistant".into(),
+                        content: text,
+                    });
+                    if let Ok(turn) = &answer {
+                        let _ = self.with_db(|conn| db::add_chat_message(conn, &id, turn));
                     }
                     if self.chat_for == id {
-                        match result {
-                            Ok(text) => {
-                                self.chat.push(db::ChatMessage { role: "assistant".into(), content: text });
+                        match answer {
+                            Ok(turn) => {
+                                self.chat.push(turn);
                                 self.chat_error = None;
                             }
                             Err(err) => self.chat_error = Some(err),
@@ -9721,6 +9726,18 @@ impl App {
             });
             ui.add_space(6.0);
         }
+        let current = self.settings.ai_provider;
+        if self.chat.iter().any(|turn| turn.provider != current.id()) {
+            ui.label(
+                RichText::new(format!(
+                    "Turns asked of another provider stay here and are not sent to {}.",
+                    current.label()
+                ))
+                .size(11.0)
+                .color(t::dim_2()),
+            );
+            ui.add_space(4.0);
+        }
         let mut send = false;
         ui.horizontal(|ui| {
             let field = ui.add(
@@ -9877,12 +9894,17 @@ impl App {
             self.open_settings(SettingsLink::AiSummaries);
             return;
         };
-        let history = self.chat.clone();
-        if !matches!(self.with_db(|conn| db::add_chat_message(conn, &card.id, "user", &request)), Some(Ok(()))) {
+        // Only the turns asked of this provider go back to it: a chat begun
+        // with another one, a local server say, is not sent somewhere new.
+        let provider = config.provider;
+        let history: Vec<db::ChatMessage> =
+            self.chat.iter().filter(|turn| turn.provider == provider.id()).cloned().collect();
+        let turn = db::ChatMessage { provider: provider.id().into(), role: "user".into(), content: request.clone() };
+        if !matches!(self.with_db(|conn| db::add_chat_message(conn, &card.id, &turn)), Some(Ok(()))) {
             self.chat_error = Some("Couldn’t save your message, so it was not sent.".into());
             return;
         }
-        self.chat.push(db::ChatMessage { role: "user".into(), content: request.clone() });
+        self.chat.push(turn);
         self.ai_prompt.clear();
         let conversation = self.chat_conversation.get(&card.id).copied().unwrap_or_default();
         self.chat_waiting.insert(card.id.clone(), conversation);
@@ -9891,7 +9913,7 @@ impl App {
         let (id, title, channel) = (card.id.clone(), card.title.clone(), card.channel_name.clone());
         self.spawn(async move {
             let result = crate::summary::chat(&youtube, &config, &id, &title, &channel, &history, &request).await;
-            Msg::ChatReply(id, conversation, result)
+            Msg::ChatReply(id, conversation, provider, result)
         });
     }
 

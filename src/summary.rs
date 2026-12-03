@@ -282,7 +282,29 @@ pub async fn chat(
         return Err("Type what you want to know about this video first.".into());
     }
     let transcript = transcript(youtube, video_id).await?;
-    complete(config, messages(title, channel, &transcript, history, request), ANSWER_TOKENS).await
+    complete(config, messages(title, channel, &transcript, recent(history), request), ANSWER_TOKENS).await
+}
+
+/// The part of a long conversation that is sent: the latest turns, up to this
+/// many characters, so a chat that has gone on keeps fitting the model.
+const HISTORY_LIMIT: usize = 40_000;
+
+/// The latest turns of `history` whose text fits `HISTORY_LIMIT`, starting
+/// with a question so the conversation never opens on an answer.
+fn recent(history: &[db::ChatMessage]) -> &[db::ChatMessage] {
+    let mut size = 0;
+    let mut start = history.len();
+    for (index, turn) in history.iter().enumerate().rev() {
+        size += turn.content.len();
+        if size > HISTORY_LIMIT {
+            break;
+        }
+        start = index;
+    }
+    while history.get(start).is_some_and(|turn| turn.role != "user") {
+        start += 1;
+    }
+    &history[start..]
 }
 
 /// The transcript of the last video asked about, so a conversation does not
@@ -758,12 +780,26 @@ mod tests {
         assert_eq!(stored_model(&conn, Provider::Groq), "qwen/qwen3.8-27b");
     }
 
+    fn turn(role: &str, content: &str) -> db::ChatMessage {
+        db::ChatMessage { provider: "groq".into(), role: role.into(), content: content.into() }
+    }
+
+    #[test]
+    fn a_long_conversation_sends_only_its_latest_turns_starting_with_a_question() {
+        let long = "x".repeat(HISTORY_LIMIT / 3);
+        let history = [
+            turn("user", &long), turn("assistant", &long), turn("user", &long), turn("assistant", "short"),
+            turn("user", "latest"), turn("assistant", "answer"),
+        ];
+        let sent = recent(&history);
+        assert_eq!(sent.len(), 4);
+        assert_eq!(sent[0].role, "user");
+        assert_eq!(recent(&history[4..]).len(), 2, "a short conversation goes whole");
+    }
+
     #[test]
     fn a_conversation_sends_the_video_first_then_every_turn_then_the_new_request() {
-        let history = [
-            db::ChatMessage { role: "user".into(), content: "What tools?".into() },
-            db::ChatMessage { role: "assistant".into(), content: "A hammer.".into() },
-        ];
+        let history = [turn("user", "What tools?"), turn("assistant", "A hammer.")];
         let messages = messages("A title", "A channel", "[0:01] hello", &history, "Where is it used?");
         let roles: Vec<&str> = messages.as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect();
         assert_eq!(roles, ["system", "user", "assistant", "user"]);
