@@ -71,6 +71,8 @@ const MPV_FORMAT_DOUBLE: c_int = 5;
 
 const MPV_EVENT_END_FILE: c_int = 7;
 const MPV_EVENT_FILE_LOADED: c_int = 8;
+/// What `mpv_wait_event` returns when its wait ran out with nothing to report.
+const MPV_EVENT_NONE: c_int = 0;
 const MPV_EVENT_SHUTDOWN: c_int = 1;
 const MPV_EVENT_PROPERTY_CHANGE: c_int = 22;
 
@@ -397,9 +399,9 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn new(volume: i32, ctx: egui::Context) -> Self {
+    pub fn new(volume: i32, ctx: egui::Context, hardware_decoding: HardwareDecoding) -> Self {
         let volume = volume.clamp(0, 130);
-        let inner = Inner::start(volume, ctx, false);
+        let inner = Inner::start(volume, ctx, false, hardware_decoding);
         Self {
             inner,
             volume,
@@ -411,8 +413,8 @@ impl Player {
 
     /// A muted, looping renderer for the thumbnail hover preview. It is a
     /// separate mpv instance so it never interferes with the selected video.
-    pub fn new_preview(ctx: egui::Context) -> Self {
-        let inner = Inner::start(0, ctx, true);
+    pub fn new_preview(ctx: egui::Context, hardware_decoding: HardwareDecoding) -> Self {
+        let inner = Inner::start(0, ctx, true, hardware_decoding);
         Self {
             inner,
             volume: 0,
@@ -549,6 +551,14 @@ impl Player {
         }
     }
 
+    /// Writing `hwdec` while a video plays makes mpv reopen its decoder, so
+    /// the setting applies at once.
+    pub fn set_hardware_decoding(&mut self, setting: HardwareDecoding) {
+        if let Some(inner) = &self.inner {
+            inner.command(&["set", "hwdec", hwdec(setting, cfg!(target_os = "windows"))]);
+        }
+    }
+
     pub fn stop(&mut self) {
         self.now = None;
         if let Some(inner) = &self.inner {
@@ -579,14 +589,22 @@ impl Player {
         }
     }
 
-    /// Paint the current video frame into `rect`. Must be called from the UI
-    /// thread; the GL work happens in egui's paint callback.
+    /// Paint the current video frame into `rect` with the corners of a
+    /// picture. Must be called from the UI thread; the GL work happens in
+    /// egui's paint callback.
     pub fn paint(&self, ui: &egui::Ui, rect: egui::Rect) {
+        self.paint_with_radius(ui, rect, f32::from(crate::theme::RADIUS_CARD));
+    }
+
+    /// Paint the frame with corners of `radius` points. Any window's painter
+    /// can take it: eframe draws every viewport with one OpenGL context, so
+    /// the same frame shows in the pop-out window as in the main one.
+    pub fn paint_with_radius(&self, ui: &egui::Ui, rect: egui::Rect, radius: f32) {
         let Some(inner) = self.inner.clone() else {
             return;
         };
         let callback = CallbackFn::new(move |info, painter| {
-            inner.draw(painter.gl(), info);
+            inner.draw(painter.gl(), info, radius);
         });
         ui.painter().add(egui::PaintCallback {
             rect,
@@ -603,8 +621,114 @@ impl Drop for Player {
 
 // ------------------------------------------------------------------- setup
 
+/// The user's "Hardware decoding" setting. Both players follow it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HardwareDecoding {
+    /// The graphics card decodes when it can.
+    Auto,
+    /// The processor decodes.
+    Off,
+}
+
+/// What Windows starts with until the user chooses. Decoding on the graphics
+/// card has not been tried on real Windows hardware yet: if 1080p60 or 2160p60
+/// shows black or dropped frames there, make this `HardwareDecoding::Off`. The
+/// setting stays either way.
+const WINDOWS_DEFAULT: HardwareDecoding = HardwareDecoding::Auto;
+
+impl HardwareDecoding {
+    /// What a device starts with until the user chooses.
+    pub fn platform_default() -> Self {
+        if cfg!(target_os = "windows") {
+            WINDOWS_DEFAULT
+        } else {
+            HardwareDecoding::Auto
+        }
+    }
+
+    /// The stored value, or the platform's default for anything else.
+    pub fn from_setting(value: &str) -> Self {
+        match value {
+            "auto" => HardwareDecoding::Auto,
+            "off" => HardwareDecoding::Off,
+            _ => Self::platform_default(),
+        }
+    }
+
+    pub fn setting(self) -> &'static str {
+        match self {
+            HardwareDecoding::Auto => "auto",
+            HardwareDecoding::Off => "off",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            HardwareDecoding::Auto => "Auto",
+            HardwareDecoding::Off => "Off",
+        }
+    }
+}
+
+/// mpv's `hwdec` value for a setting on a platform.
+fn hwdec(setting: HardwareDecoding, windows: bool) -> &'static str {
+    match setting {
+        HardwareDecoding::Off => "no",
+        // D3D11VA output into an OpenGL FBO occasionally hands back a black
+        // frame, so on Windows the decoded frame is copied back to memory
+        // instead of being handed over on the graphics card.
+        HardwareDecoding::Auto if windows => "auto-copy",
+        HardwareDecoding::Auto => "auto-safe",
+    }
+}
+
+/// The options a player is created with. `preview` is the silent hover
+/// preview, which loops.
+fn startup_options(
+    volume: i32,
+    preview: bool,
+    hardware_decoding: HardwareDecoding,
+) -> Vec<(&'static str, String)> {
+    let hwdec_value = hwdec(hardware_decoding, cfg!(target_os = "windows"));
+    let mut options = vec![
+        ("vo", "libmpv".to_string()),
+        ("hwdec", hwdec_value.to_string()),
+        ("idle", "yes".to_string()),
+        ("keep-open", "no".to_string()),
+        ("terminal", "no".to_string()),
+        ("audio-display", "no".to_string()),
+        ("ytdl-format", "bv*[height<=?1080]+ba/b[height<=?1080]".to_string()),
+        // mpv's own yt-dlp, its fallback when a stream fails, must not read
+        // the user's yt-dlp configuration.
+        ("ytdl-raw-options", "ignore-config=".to_string()),
+        ("volume", volume.to_string()),
+    ];
+    if preview {
+        options.push(("mute", "yes".to_string()));
+        options.push(("aid", "no".to_string()));
+        options.push(("loop-file", "inf".to_string()));
+    } else if let Some(log) = std::env::var_os("RUSTTUBE_MPV_DEBUG") {
+        // Debug aid: RUSTTUBE_MPV_DEBUG=<file> writes mpv's log there and
+        // keeps the decoder in use and the dropped frames on the picture,
+        // where a RUSTTUBE_SHOT frame shows them.
+        options.push(("log-file", log.to_string_lossy().into_owned()));
+        options.push(("osd-level", "3".to_string()));
+        options.push((
+            "osd-status-msg",
+            "hwdec ${hwdec-current} | dropped ${frame-drop-count} | decoder dropped ${decoder-frame-drop-count} | ${estimated-vf-fps} fps | ${video-params/h}p ${video-codec}"
+                .to_string(),
+        ));
+    }
+    options
+}
+
 impl Inner {
-    fn start(volume: i32, ctx: egui::Context, preview: bool) -> Option<Arc<Inner>> {
+    fn start(
+        volume: i32,
+        ctx: egui::Context,
+        preview: bool,
+        hardware_decoding: HardwareDecoding,
+    ) -> Option<Arc<Inner>> {
         let mpv = unsafe { mpv_create() };
         if mpv.is_null() {
             return None;
@@ -629,24 +753,8 @@ impl Inner {
             media: Mutex::new(None),
             preview,
         });
-        inner.set_option("vo", "libmpv");
-        if cfg!(target_os = "windows") {
-            // D3D11VA output into an OpenGL FBO occasionally hands back a black
-            // frame; CPU decode at 1080p is fast enough to avoid the flashes.
-            inner.set_option("hwdec", "no");
-        } else {
-            inner.set_option("hwdec", "auto-safe");
-        }
-        inner.set_option("idle", "yes");
-        inner.set_option("keep-open", "no");
-        inner.set_option("terminal", "no");
-        inner.set_option("audio-display", "no");
-        inner.set_option("ytdl-format", "bv*[height<=?1080]+ba/b[height<=?1080]");
-        inner.set_option("volume", &volume.to_string());
-        if preview {
-            inner.set_option("mute", "yes");
-            inner.set_option("aid", "no");
-            inner.set_option("loop-file", "inf");
+        for (name, value) in startup_options(volume, preview, hardware_decoding) {
+            inner.set_option(name, &value);
         }
         if unsafe { mpv_initialize(mpv) } < 0 {
             return None;
@@ -749,7 +857,12 @@ impl Inner {
                 MPV_EVENT_SHUTDOWN => return,
                 _ => {}
             }
-            self.ctx.request_repaint();
+            // The wait times out five times a second with nothing to say;
+            // drawing the window for each of those kept a still page
+            // repainting forever.
+            if event.event_id != MPV_EVENT_NONE {
+                self.ctx.request_repaint();
+            }
             self.check_stall();
         }
     }
@@ -837,7 +950,7 @@ impl Inner {
         }
     }
 
-    fn draw(&self, gl: &Arc<glow::Context>, info: egui::PaintCallbackInfo) {
+    fn draw(&self, gl: &Arc<glow::Context>, info: egui::PaintCallbackInfo, radius: f32) {
         // Render the whole video even when scrolling clips part of it. Using
         // the clipped viewport here shrank the render target and made the
         // picture look cut off as it moved behind the scroll edge.
@@ -944,7 +1057,7 @@ impl Inner {
                 gl.uniform_2_f32(Some(&location), width as f32, height as f32);
             }
             if let Some(location) = state.gl.radius_uniform {
-                gl.uniform_1_f32(Some(&location), 8.0 * info.pixels_per_point);
+                gl.uniform_1_f32(Some(&location), radius * info.pixels_per_point);
             }
             if let Some(location) = state.gl.clip_pos_uniform {
                 gl.uniform_2_f32(
@@ -1308,5 +1421,55 @@ mod tests {
             }
         }
         assert_eq!(reloads, STALL_RETRIES);
+    }
+
+    /// Both players fall back to mpv's own yt-dlp when a stream fails, and
+    /// that yt-dlp must not read the user's configuration.
+    #[test]
+    fn both_players_keep_their_ytdlp_away_from_the_users_configuration() {
+        for preview in [false, true] {
+            let options = startup_options(80, preview, HardwareDecoding::Auto);
+            assert!(
+                options.contains(&("ytdl-raw-options", "ignore-config=".to_string())),
+                "preview {preview}: {options:?}"
+            );
+        }
+        // Only the hover preview is silent.
+        let muted = ("mute", "yes".to_string());
+        assert!(startup_options(80, true, HardwareDecoding::Auto).contains(&muted));
+        assert!(!startup_options(80, false, HardwareDecoding::Auto).contains(&muted));
+        assert!(startup_options(80, false, HardwareDecoding::Auto)
+            .contains(&("volume", "80".to_string())));
+    }
+
+    #[test]
+    fn hardware_decoding_maps_to_mpvs_hwdec_per_platform() {
+        // Windows copies decoded frames back; elsewhere mpv's safe list is
+        // used as before.
+        assert_eq!(hwdec(HardwareDecoding::Auto, true), "auto-copy");
+        assert_eq!(hwdec(HardwareDecoding::Auto, false), "auto-safe");
+        assert_eq!(hwdec(HardwareDecoding::Off, true), "no");
+        assert_eq!(hwdec(HardwareDecoding::Off, false), "no");
+    }
+
+    #[test]
+    fn both_players_are_started_with_the_hardware_decoding_setting() {
+        for preview in [false, true] {
+            assert!(
+                startup_options(80, preview, HardwareDecoding::Off)
+                    .contains(&("hwdec", "no".to_string())),
+                "preview {preview}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stored_choice_is_kept_and_anything_else_is_the_platforms_default() {
+        assert_eq!(HardwareDecoding::from_setting("auto"), HardwareDecoding::Auto);
+        assert_eq!(HardwareDecoding::from_setting("off"), HardwareDecoding::Off);
+        assert_eq!(
+            HardwareDecoding::from_setting(""),
+            HardwareDecoding::platform_default()
+        );
     }
 }

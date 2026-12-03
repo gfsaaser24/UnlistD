@@ -1,0 +1,26 @@
+RustTube
+
+RustTube as a whole is distributed under the GNU Affero General Public License,
+version 3 only (AGPL-3.0-only). The licence text is in LICENSE.
+
+It is version 3 only because RustTube contains code ported from tubetui, which
+is licensed under AGPL-3.0-only. The parts written for RustTube are offered
+under AGPL-3.0-or-later. Each source file in crates/youtube names its licence
+in an SPDX-License-Identifier line at the top.
+
+
+Code ported from other projects
+-------------------------------
+
+tubetui
+  https://github.com/polblancoo/tubetui
+  Licence: AGPL-3.0-only
+  Commit: 888e79cb7fa42469fc7ee8ba45b4cb5e51e5fd22
+
+  Ported from src/youtube.rs of that commit and modified in 2026:
+
+  crates/youtube/src/client.rs
+    The InnerTube request: the client context and the request headers.
+  crates/youtube/src/parse.rs
+    The JSON walker, the text reader, the readers for search results and
+    lockup entries, and the duration and age parsers.

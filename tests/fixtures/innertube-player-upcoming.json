@@ -1,0 +1,9 @@
+{
+  "playabilityStatus": {
+    "status": "LIVE_STREAM_OFFLINE"
+  },
+  "videoDetails": {
+    "isLiveContent": true,
+    "isUpcoming": true
+  }
+}

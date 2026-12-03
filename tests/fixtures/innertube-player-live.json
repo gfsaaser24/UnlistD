@@ -1,0 +1,12 @@
+{
+  "playabilityStatus": {
+    "status": "OK"
+  },
+  "streamingData": {
+    "hlsManifestUrl": "https://fixture.invalid/live/master.m3u8"
+  },
+  "videoDetails": {
+    "isLive": true,
+    "isLiveContent": true
+  }
+}

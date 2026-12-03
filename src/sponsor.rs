@@ -1,18 +1,34 @@
-//! Opt-in SponsorBlock skipping.
+//! SponsorBlock skipping, on by default.
 //!
-//! SponsorBlock is a community database of intro/outro/sponsor ranges. This is
-//! an extra third-party request, so the whole feature is off by default and the
-//! user picks which categories are skipped. Only the video id and the chosen
-//! category names are sent.
+//! SponsorBlock is a community database of intro/outro/sponsor ranges. Asking
+//! it about a video is a request to a third party, so the lookup never names
+//! the video: it sends the first four characters of the id's SHA-256 and picks
+//! its own video out of everything that shares them. The user chooses which
+//! categories are skipped, and can turn the whole feature off.
 
+use rusqlite::Connection;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::time::Duration;
+
+/// The service's own host. A mirror would see the same lookups, run by someone
+/// nobody here has checked.
+const HOST: &str = "https://sponsor.ajay.app";
 
 #[derive(Clone, Debug)]
 pub struct Segment {
     pub start: f64,
     pub end: f64,
     pub category: String,
+}
+
+/// Everything the service knows about one of the videos sharing a prefix.
+#[derive(Deserialize)]
+struct RawVideo {
+    #[serde(rename = "videoID", default)]
+    video_id: String,
+    #[serde(default)]
+    segments: Vec<RawEntry>,
 }
 
 #[derive(Deserialize)]
@@ -47,6 +63,25 @@ impl RawEntry {
     }
 }
 
+/// Where to ask about `video_id` without saying which video it is.
+fn lookup_url(video_id: &str) -> String {
+    let digest = Sha256::digest(video_id.as_bytes());
+    format!("{HOST}/api/skipSegments/{:02x}{:02x}", digest[0], digest[1])
+}
+
+/// The ranges for `video_id` out of an answer covering every video that shares
+/// its prefix.
+fn segments_for(video_id: &str, body: &str) -> Result<Vec<Segment>, String> {
+    let videos: Vec<RawVideo> = serde_json::from_str(body)
+        .map_err(|_| "SponsorBlock returned an unexpected response".to_string())?;
+    Ok(videos
+        .into_iter()
+        .filter(|video| video.video_id == video_id)
+        .flat_map(|video| video.segments)
+        .filter_map(RawEntry::into_segment)
+        .collect())
+}
+
 /// Fetch skippable ranges for one video. An empty database answer (404) is a
 /// normal result, not an error.
 pub async fn segments(video_id: &str, categories: &[String]) -> Result<Vec<Segment>, String> {
@@ -60,11 +95,11 @@ pub async fn segments(video_id: &str, categories: &[String]) -> Result<Vec<Segme
         .build()
         .map_err(|e| e.to_string())?;
     let response = client
-        .get("https://sponsor.ink/api/skipSegments")
-        .query(&[("videoID", video_id), ("categories", categories.as_str())])
+        .get(lookup_url(video_id))
+        .query(&[("categories", categories.as_str())])
         .send()
         .await
-        .map_err(|e| format!("SponsorBlock: {e}"))?;
+        .map_err(|e| format!("SponsorBlock: {}", e.without_url()))?;
 
     if response.status().as_u16() == 404 {
         return Ok(Vec::new());
@@ -75,14 +110,26 @@ pub async fn segments(video_id: &str, categories: &[String]) -> Result<Vec<Segme
             response.status().as_u16()
         ));
     }
-    let entries: Vec<RawEntry> = response
-        .json()
+    let body = response
+        .text()
         .await
         .map_err(|_| "SponsorBlock returned an unexpected response".to_string())?;
-    Ok(entries
-        .into_iter()
-        .filter_map(RawEntry::into_segment)
-        .collect())
+    segments_for(video_id, &body)
+}
+
+/// Whether skipping is on. It is unless the user turned it off.
+///
+/// Earlier versions kept it off and wrote that "off" on every "Save settings",
+/// chosen or not, so the first launch of this version turns it on once and
+/// remembers having done so. A later "off" is then the user's own.
+pub fn enabled(conn: &Connection) -> bool {
+    if crate::db::get_setting(conn, "sponsor_default_on").is_none() {
+        let _ = crate::db::set_setting(conn, "sponsor_enabled", "1");
+        let _ = crate::db::set_setting(conn, "sponsor_default_on", "1");
+    }
+    crate::db::get_setting(conn, "sponsor_enabled")
+        .map(|value| value != "0")
+        .unwrap_or(true)
 }
 
 /// Where playback should jump when it is inside a skippable range.
@@ -110,6 +157,53 @@ mod tests {
             end,
             category: "sponsor".into(),
         }
+    }
+
+    fn memory_db() -> Connection {
+        let conn = Connection::open_in_memory().expect("open");
+        crate::db::init(&conn).expect("init");
+        conn
+    }
+
+    #[test]
+    fn is_on_until_the_user_turns_it_off() {
+        let fresh = memory_db();
+        assert!(enabled(&fresh));
+
+        // "0" left behind by an earlier version's Save button is not a choice.
+        let upgraded = memory_db();
+        crate::db::set_setting(&upgraded, "sponsor_enabled", "0").unwrap();
+        assert!(enabled(&upgraded));
+
+        // Turned off after that, it stays off.
+        crate::db::set_setting(&upgraded, "sponsor_enabled", "0").unwrap();
+        assert!(!enabled(&upgraded));
+        assert!(!enabled(&upgraded));
+    }
+
+    #[test]
+    fn the_lookup_never_names_the_video() {
+        // sha256("dQw4w9WgXcQ") starts with 5f6b, per `printf dQw4w9WgXcQ | sha256sum`.
+        let url = lookup_url("dQw4w9WgXcQ");
+        assert_eq!(url, "https://sponsor.ajay.app/api/skipSegments/5f6b");
+        assert!(!url.contains("dQw4w9WgXcQ"));
+    }
+
+    #[test]
+    fn keeps_only_the_segments_of_the_video_asked_about() {
+        let body = r#"[
+            {"videoID": "aaaaaaaaaaa", "segments": [{"category": "sponsor", "actionType": "skip", "segment": [1.0, 2.0]}]},
+            {"videoID": "dQw4w9WgXcQ", "segments": [
+                {"category": "sponsor", "actionType": "skip", "segment": [10.0, 20.0]},
+                {"category": "intro", "actionType": "mute", "segment": [30.0, 40.0]}
+            ]},
+            {"videoID": "bbbbbbbbbbb", "segments": [{"category": "outro", "actionType": "skip", "segment": [5.0, 6.0]}]}
+        ]"#;
+        let segments = segments_for("dQw4w9WgXcQ", body).unwrap();
+        assert_eq!(segments.len(), 1);
+        assert_eq!((segments[0].start, segments[0].end), (10.0, 20.0));
+        assert!(segments_for("ccccccccccc", body).unwrap().is_empty());
+        assert!(segments_for("dQw4w9WgXcQ", "not json").is_err());
     }
 
     #[test]

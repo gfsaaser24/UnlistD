@@ -1,15 +1,22 @@
-//! Visual language, modelled on Spotifast's `src/theme.rs`.
+//! Visual language: every colour, radius, type size and button of the app.
 //!
-//! Same foundation it uses: Inter at four weights instead of egui's default
-//! face, a neutral blue-grey surface ramp rather than pure black, 8px radii,
-//! sentence-case section titles, and a restrained type scale (11.5 → 22). The
-//! accent stays RustTube red; Spotifast's green is one constant away.
+//! The default look is a quiet black workspace. The canvas and the sidebar
+//! are black, one raised plane (cards, fields, menus) sits a small step above
+//! them, and planes are told apart by hairlines and by type weight rather
+//! than by fills. One blue marks the primary action, the focus and links;
+//! the rest is neutral. Controls answer the press itself: a button's fill
+//! changes on hover and on press, and it is drawn a little smaller while
+//! held. Floating layers carry one wide black shadow. egui has no blur, so
+//! there is no glass: a floating layer is the raised plane with a hairline.
 //!
-//! egui draws the interface, including the bundled Lucide player icons.
+//! The look before this one stays as the "Classic" appearance, with its
+//! blue-grey surfaces and red accent; OLED black and YouTube dark are the
+//! other two. Inter is used at three weights, and egui draws the interface,
+//! including the bundled Lucide icons.
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Rect,
-    Response, RichText, Sense, Stroke, TextStyle, Ui, Vec2,
+    Response, RichText, Sense, Stroke, TextStyle, Ui, Vec2, emath::TSTransform, epaint::Shadow,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -21,14 +28,45 @@ use std::time::Duration;
 
 // All painting happens on the UI thread, including custom-painted controls.
 #[derive(Clone, Copy, Default, PartialEq)]
-pub enum Appearance { #[default] RustTube, Oled, YouTube }
+pub enum Appearance {
+    /// The default: black, hairlines, one blue.
+    #[default]
+    RustTube,
+    /// The look before it: blue-grey surfaces and a red accent.
+    Classic,
+    Oled,
+    YouTube,
+}
 
 thread_local! { static APPEARANCE: std::cell::Cell<Appearance> = const { std::cell::Cell::new(Appearance::RustTube) }; }
 
 impl Appearance {
-    pub fn key(self) -> &'static str { match self { Self::RustTube => "rusttube", Self::Oled => "oled", Self::YouTube => "youtube" } }
-    pub fn label(self) -> &'static str { match self { Self::RustTube => "RustTube", Self::Oled => "OLED black", Self::YouTube => "YouTube dark" } }
-    pub fn load(key: &str) -> Self { match key { "oled" => Self::Oled, "youtube" => Self::YouTube, _ => Self::RustTube } }
+    pub const ALL: [Appearance; 4] = [Self::RustTube, Self::Classic, Self::Oled, Self::YouTube];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::RustTube => "rusttube",
+            Self::Classic => "classic",
+            Self::Oled => "oled",
+            Self::YouTube => "youtube",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RustTube => "RustTube",
+            Self::Classic => "Classic",
+            Self::Oled => "OLED black",
+            Self::YouTube => "YouTube dark",
+        }
+    }
+
+    /// The appearance a stored key names. Anything else, a missing setting
+    /// included, is the default.
+    pub fn load(key: &str) -> Self {
+        Self::ALL.into_iter().find(|appearance| appearance.key() == key).unwrap_or_default()
+    }
+
     pub fn apply(self, ctx: &egui::Context) {
         APPEARANCE.set(self);
         ctx.set_visuals(visuals());
@@ -36,39 +74,163 @@ impl Appearance {
     }
 }
 
+/// One colour of the palette, as 0xRRGGBB for each appearance in the order
+/// of `Appearance::ALL`.
 macro_rules! tone {
-    ($name:ident, $default:expr, $oled:expr, $youtube:expr) => {
+    ($(#[$doc:meta])* $name:ident, $default:expr, $classic:expr, $oled:expr, $youtube:expr) => {
+        $(#[$doc])*
         pub fn $name() -> Color32 {
-            let rgb: u32 = match APPEARANCE.get() { Appearance::RustTube => $default, Appearance::Oled => $oled, Appearance::YouTube => $youtube };
+            let rgb: u32 = match APPEARANCE.get() {
+                Appearance::RustTube => $default,
+                Appearance::Classic => $classic,
+                Appearance::Oled => $oled,
+                Appearance::YouTube => $youtube,
+            };
             Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
         }
     };
 }
-tone!(accent, 0xf23b33, 0xf23b33, 0xff0033);
-pub const ACCENT_SOFT: Color32 = Color32::from_rgb(0xff, 0x74, 0x66);
-pub const ON_ACCENT: Color32 = Color32::from_rgb(0x16, 0x08, 0x07);
 
-/// Window behind everything.
-tone!(bg, 0x0f1114, 0x000000, 0x0f0f0f);
-/// Sidebar, player bar, dialogs.
-tone!(panel, 0x15181c, 0x000000, 0x0f0f0f);
-/// Cards, inputs, chips.
-tone!(panel_2, 0x1d2127, 0x0c0c0c, 0x212121);
-/// Hover / selected.
-tone!(panel_3, 0x262b33, 0x191919, 0x303030);
-tone!(surface_active, 0x2f353f, 0x272727, 0x3f3f3f);
-tone!(line, 0x2a3038, 0x282828, 0x383838);
-tone!(text, 0xf2f4f6, 0xf5f5f5, 0xf1f1f1);
-tone!(dim, 0xa9b1bc, 0xababab, 0xaaaaaa);
-tone!(dim_2, 0x6e7784, 0x888888, 0x909090);
+tone!(
+    /// The one accent: the primary action, the focus, the playing video's
+    /// progress. Never a decoration.
+    accent, 0x346bf1, 0xf23b33, 0xf23b33, 0xff0033
+);
+tone!(
+    /// The accent as text or an icon on a dark surface, where the accent
+    /// itself is too dark to read: links, a saved bookmark, "Resume at".
+    accent_soft, 0x51a2ff, 0xff7466, 0xff7466, 0xff7466
+);
+tone!(
+    /// Text and icons on an accent fill.
+    on_accent, 0xffffff, 0x160807, 0x160807, 0x160807
+);
+tone!(
+    /// Window behind everything.
+    bg, 0x000000, 0x0f1114, 0x000000, 0x0f0f0f
+);
+tone!(
+    /// Sidebar, player bar, dialogs.
+    panel, 0x000000, 0x15181c, 0x000000, 0x0f0f0f
+);
+tone!(
+    /// The raised plane: cards, inputs, menus.
+    panel_2, 0x111111, 0x1d2127, 0x0c0c0c, 0x212121
+);
+tone!(
+    /// Hover / selected.
+    panel_3, 0x1c1c1c, 0x262b33, 0x191919, 0x303030
+);
+tone!(surface_active, 0x282828, 0x2f353f, 0x272727, 0x3f3f3f);
+tone!(
+    /// Hairlines: separators, panel edges, the outline of a quiet button.
+    line, 0x232323, 0x2a3038, 0x282828, 0x383838
+);
+tone!(
+    /// The edge of a control that has no label of its own to show it: a
+    /// tick box, a slider's rail. Unlike a hairline it must read at 3 to 1
+    /// on the raised plane and on the canvas.
+    edge, 0x6b6b6b, 0x7a8593, 0x6b6b6b, 0x737373
+);
+tone!(text, 0xf5f5f5, 0xf2f4f6, 0xf5f5f5, 0xf1f1f1);
+tone!(
+    /// Running text read at length, a rendered note: a shade under the
+    /// white of its headings and bold words, so those stand out.
+    prose, 0xd4d4d4, 0xd0d5dc, 0xd4d4d4, 0xd4d4d4
+);
+tone!(dim, 0xa1a1a1, 0xa9b1bc, 0xababab, 0xaaaaaa);
+tone!(dim_2, 0x8f8f8f, 0x6e7784, 0x888888, 0x909090);
 pub const DANGER: Color32 = Color32::from_rgb(0xf5, 0x71, 0x7f);
+/// The fill under a destructive window control, the way Windows draws its
+/// close button: dark enough for a white glyph to read on it.
+pub const DANGER_FILL: Color32 = Color32::from_rgb(0xc4, 0x2b, 0x1c);
 /// Healthy state: the sync tick.
 pub const GOOD: Color32 = Color32::from_rgb(0x5e, 0xd6, 0x8c);
+/// Glyphs and marks drawn over a picture, which is never one of the app's
+/// surfaces, so they are white in every appearance.
+pub const ON_MEDIA: Color32 = Color32::WHITE;
+
+/// Black laid over a picture so controls on it stay legible: `strength` is
+/// the alpha, 0 to 255. A picture is not a surface of the palette, so these
+/// shades are the one place black is mixed in.
+pub fn scrim(strength: u8) -> Color32 {
+    Color32::from_black_alpha(strength)
+}
+
+/// The hairline at the edge of something floating over a picture.
+pub fn media_line() -> Color32 {
+    Color32::from_white_alpha(46)
+}
+
+/// A trace of white over a surface: the hover and held fills of quiet
+/// controls and the neutral fill of a chosen tab, chip or row.
+pub fn tint(alpha: u8) -> Color32 {
+    Color32::from_white_alpha(alpha)
+}
+
+/// How much of the accent selected text is laid on: 40 percent over the
+/// canvas or the raised plane. In every appearance white text keeps at
+/// least 9 to 1 on it, running text 6.7 to 1 and dim text 4.5 to 1, and the
+/// band stands out from the surface at about 1.5 to 1. More would take dim
+/// text under 4.5 to 1.
+const TEXT_SELECTION_ALPHA: f32 = 0.4;
+
+/// The highlight behind selected text: a tint of the accent, under text
+/// that keeps its own colour.
+pub fn text_selection() -> Color32 {
+    accent().gamma_multiply(TEXT_SELECTION_ALPHA)
+}
+
+/// Inside a combo box's list: its chosen entry gets the neutral fill of a
+/// chosen item, not the accent tint egui would take from the selection
+/// colour, which is kept for selected text.
+pub fn neutral_choices(ui: &mut Ui) {
+    ui.visuals_mut().selection.bg_fill = tint(TINT_HELD);
+}
+
+/// Fills of quiet rows and controls: under the pointer, a chosen one, held.
+pub const TINT_HOVER: u8 = 14;
+pub const TINT_SELECTED: u8 = 22;
+pub const TINT_HELD: u8 = 30;
 
 // ------------------------------------------------------------------- metrics
 
+/// Controls: buttons, fields, chips, rows.
 pub const RADIUS: u8 = 8;
+/// Badges and the small marks on a picture.
 pub const RADIUS_SMALL: u8 = 4;
+/// Cards and pictures.
+pub const RADIUS_CARD: u8 = 12;
+/// Floating layers: dialogs, large menus, the mini player.
+pub const RADIUS_FLOAT: u8 = 16;
+/// How small a button is drawn while the pointer holds it down.
+const PRESS_SCALE: f32 = 0.97;
+/// The keyboard focus ring: two points of the accent, inside the control.
+const FOCUS_RING: f32 = 2.0;
+
+/// The spacing scale: every gap and padding is one of these.
+pub const SPACE_1: f32 = 4.0;
+pub const SPACE_2: f32 = 8.0;
+pub const SPACE_3: f32 = 12.0;
+pub const SPACE_4: f32 = 16.0;
+
+/// Height of a compact control: chips, tab rows, small buttons.
+pub const CONTROL_HEIGHT: f32 = 30.0;
+/// The padding inside a text field: room around the text on the 4-point scale.
+pub const FIELD_MARGIN: Vec2 = Vec2::new(8.0, 6.0);
+/// Height of a row in the sidebar or a menu.
+pub const ROW_HEIGHT: f32 = 36.0;
+
+/// How long a menu or a tooltip takes to arrive.
+pub const POP_SECONDS: f32 = 0.15;
+/// How long a panel, a toast or the mini player takes to arrive.
+pub const PANEL_SECONDS: f32 = 0.24;
+
+/// The one shadow of a floating layer: wide, black and straight down, so
+/// the layer sinks into the black behind it instead of glowing.
+pub fn float_shadow() -> Shadow {
+    Shadow { offset: [0, 16], blur: 40, spread: 0, color: Color32::from_black_alpha(200) }
+}
 pub const TOP_BAR_HEIGHT: f32 = 56.0;
 pub const SIDEBAR_WIDTH: f32 = 240.0;
 /// Corner reserved for the custom Windows caption buttons (minimize,
@@ -82,7 +244,6 @@ pub const WINDOW_BUTTON_WIDTH: f32 = 42.0;
 const INTER_400: &[u8] = include_bytes!("../assets/fonts/Inter-400.ttf");
 const INTER_500: &[u8] = include_bytes!("../assets/fonts/Inter-500.ttf");
 const INTER_600: &[u8] = include_bytes!("../assets/fonts/Inter-600.ttf");
-const INTER_700: &[u8] = include_bytes!("../assets/fonts/Inter-700.ttf");
 
 fn family(name: &str) -> FontFamily {
     FontFamily::Name(name.into())
@@ -100,10 +261,6 @@ pub fn semibold(size: f32) -> FontId {
     FontId::new(size, family("Inter SemiBold"))
 }
 
-pub fn bold(size: f32) -> FontId {
-    FontId::new(size, family("Inter Bold"))
-}
-
 /// Inter for every weight, with egui's own faces kept behind it so scripts and
 /// emoji the Latin subset lacks still render.
 fn install_fonts(ctx: &egui::Context) {
@@ -112,7 +269,6 @@ fn install_fonts(ctx: &egui::Context) {
         ("inter-400", INTER_400),
         ("inter-500", INTER_500),
         ("inter-600", INTER_600),
-        ("inter-700", INTER_700),
     ] {
         fonts
             .font_data
@@ -133,7 +289,6 @@ fn install_fonts(ctx: &egui::Context) {
     for (name, key) in [
         ("Inter Medium", "inter-500"),
         ("Inter SemiBold", "inter-600"),
-        ("Inter Bold", "inter-700"),
     ] {
         let mut list = vec![key.to_string()];
         list.extend(fallback.iter().cloned());
@@ -151,16 +306,16 @@ pub fn apply(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.visuals = visuals();
     style.text_styles = [
-        (TextStyle::Small, regular(11.5)),
+        (TextStyle::Small, regular(11.0)),
         (TextStyle::Body, regular(14.0)),
-        (TextStyle::Button, regular(14.0)),
-        (TextStyle::Heading, bold(22.0)),
+        (TextStyle::Button, medium(13.0)),
+        (TextStyle::Heading, semibold(22.0)),
         (TextStyle::Monospace, FontId::new(13.0, FontFamily::Monospace)),
     ]
     .into();
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.button_padding = Vec2::new(12.0, 6.0);
-    style.spacing.interact_size = Vec2::new(40.0, 28.0);
+    style.spacing.interact_size = Vec2::new(40.0, 30.0);
 
     let mut scroll = egui::style::ScrollStyle::floating();
     scroll.bar_width = 8.0;
@@ -169,7 +324,9 @@ pub fn apply(ctx: &egui::Context) {
     set_scrollbar_opacity(&mut scroll, 0.0);
     style.spacing.scroll = scroll;
 
-    style.animation_time = 0.12;
+    // Menus and tooltips arrive in 150 ms: long enough to read as arriving,
+    // short enough never to be waited for.
+    style.animation_time = POP_SECONDS;
     ctx.set_style(style);
 }
 
@@ -217,12 +374,27 @@ fn set_scrollbar_opacity(scroll: &mut egui::style::ScrollStyle, alpha: f32) {
 fn visuals() -> egui::Visuals {
     let mut v = egui::Visuals::dark();
     v.panel_fill = panel();
-    v.window_fill = panel_3();
+    // A menu or a dialog is the raised plane with a hairline and one shadow.
+    v.window_fill = panel_2();
+    v.window_stroke = Stroke::new(1.0_f32, line());
+    v.window_shadow = float_shadow();
+    v.popup_shadow = float_shadow();
     v.extreme_bg_color = panel_2();
+    // A field is the raised plane on the canvas, edged by a hairline.
+    v.text_edit_bg_color = Some(panel_2());
     v.faint_bg_color = panel_2();
     v.override_text_color = Some(text());
-    v.selection.bg_fill = accent().gamma_multiply(0.35);
-    v.selection.stroke = Stroke::new(1.0_f32, accent());
+    v.hyperlink_color = accent_soft();
+    // egui has one selection colour for selected text and for a chosen item
+    // it draws. Here it is the accent tint of selected text, in fields,
+    // notes and descriptions; the one kind of chosen item egui draws in
+    // this app, a combo box's entry, takes the neutral fill back where its
+    // list is drawn (`neutral_choices`). egui draws the text of a chosen
+    // item, and the ring of a focused field, in the stroke; the accent ring
+    // of a field comes from `paint_focus_ring`.
+    v.selection.bg_fill = text_selection();
+    v.selection.stroke = Stroke::new(1.0_f32, text());
+    v.text_cursor.stroke = Stroke::new(2.0_f32, text());
 
     let radius = CornerRadius::same(RADIUS);
     for widget in [
@@ -232,10 +404,15 @@ fn visuals() -> egui::Visuals {
         &mut v.widgets.open,
     ] {
         widget.corner_radius = radius;
-        widget.bg_stroke = Stroke::NONE;
         widget.fg_stroke = Stroke::new(1.0_f32, text());
         widget.expansion = 0.0;
     }
+    // Fields and menus' buttons rest on a hairline, which firms up under the
+    // pointer and while held or open.
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, line());
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, dim_2().gamma_multiply(0.6));
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, edge());
+    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, edge());
     v.widgets.noninteractive.corner_radius = radius;
     v.widgets.noninteractive.bg_fill = panel();
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, line());
@@ -249,102 +426,449 @@ fn visuals() -> egui::Visuals {
     v.widgets.open.bg_fill = panel_3();
     v.widgets.open.weak_bg_fill = panel_3();
 
-    v.window_corner_radius = CornerRadius::same(RADIUS);
-    v.menu_corner_radius = CornerRadius::same(RADIUS);
+    v.window_corner_radius = CornerRadius::same(RADIUS_FLOAT);
+    v.menu_corner_radius = CornerRadius::same(RADIUS_CARD);
     v
 }
 
 // -------------------------------------------------------------------- blocks
 
+/// A page's title. Large type is set a little tighter than body type,
+/// whose spacing is drawn for small sizes.
 pub fn h1(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).font(bold(22.0)).color(self::text()));
+    ui.label(RichText::new(text).font(semibold(22.0)).extra_letter_spacing(-0.3).color(self::text()));
 }
 
 pub fn sub(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).font(regular(13.0)).color(dim()));
 }
 
-/// Sentence-case section heading, as Spotifast titles its rows.
+/// Sentence-case section heading.
 pub fn section(ui: &mut Ui, text: &str) {
-    ui.add_space(8.0);
-    ui.label(RichText::new(text).font(bold(17.0)).color(self::text()));
-    ui.add_space(4.0);
+    ui.add_space(SPACE_2);
+    ui.label(RichText::new(text).font(semibold(17.0)).extra_letter_spacing(-0.15).color(self::text()));
+    ui.add_space(SPACE_1);
 }
 
+/// The small label over a group of controls: "Quality", "Sleep timer".
+/// Sentence case and dim, where it used to be shouted in capitals.
+pub fn caption(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).font(medium(12.0)).color(dim()));
+}
+
+/// A bordered region on the canvas.
 pub fn panel_frame() -> egui::Frame {
     egui::Frame::NONE
         .fill(panel())
         .stroke(Stroke::new(1.0_f32, line()))
-        .corner_radius(CornerRadius::same(RADIUS))
+        .corner_radius(CornerRadius::same(RADIUS_CARD))
         .inner_margin(Margin::same(16))
 }
 
+/// A card: the raised plane with a hairline. Nothing raised goes inside
+/// one; a second level is told apart by a hairline or by space.
 pub fn card_frame() -> egui::Frame {
     egui::Frame::NONE
         .fill(panel_2())
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(RADIUS))
-        .inner_margin(Margin::symmetric(16, 14))
+        .stroke(Stroke::new(1.0_f32, line()))
+        .corner_radius(CornerRadius::same(RADIUS_CARD))
+        .inner_margin(Margin::symmetric(16, 12))
+}
+
+/// A floating layer: the raised plane with a hairline and the one shadow.
+/// `radius` is `RADIUS_FLOAT` for dialogs and large menus, `RADIUS_CARD`
+/// for toasts and small menus.
+pub fn float_frame(radius: u8) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(panel_2())
+        .stroke(Stroke::new(1.0_f32, line()))
+        .corner_radius(CornerRadius::same(radius))
+        .shadow(float_shadow())
+        .inner_margin(Margin::same(12))
+}
+
+/// Inside a raised layer (a menu, a card), fields and tick boxes sink to
+/// the canvas instead of rising a third level: a field there is black with
+/// a hairline.
+pub fn sunken_fields(ui: &mut Ui) {
+    let visuals = ui.visuals_mut();
+    visuals.text_edit_bg_color = Some(bg());
+    visuals.extreme_bg_color = bg();
+    visuals.widgets.inactive.bg_fill = bg();
+    visuals.widgets.inactive.weak_bg_fill = bg();
+}
+
+/// Paints the two-point accent ring around the widget that has keyboard
+/// focus, once a frame after everything else. egui shows focus as its held
+/// state, which on a black canvas reads as nothing, and a field's own
+/// outline is drawn in the neutral selection colour. One ring for every
+/// control, fields included, keeps focus findable as Tab moves on.
+pub fn paint_focus_ring(ctx: &egui::Context) {
+    let Some(id) = ctx.memory(|memory| memory.focused()) else {
+        return;
+    };
+    let Some(response) = ctx.read_response(id) else {
+        return;
+    };
+    // Scrolled out of its view: nothing to ring.
+    if !response.interact_rect.is_positive() {
+        return;
+    }
+    let rect = response.rect;
+    // A square control is one of the round icon buttons.
+    let radius = if (rect.width() - rect.height()).abs() < 1.0 {
+        (rect.width() * 0.5).round().clamp(0.0, 255.0) as u8
+    } else {
+        RADIUS
+    };
+    ctx.layer_painter(response.layer_id).with_clip_rect(response.interact_rect).rect_stroke(
+        rect,
+        CornerRadius::same(radius),
+        Stroke::new(FOCUS_RING, accent()),
+        egui::StrokeKind::Inside,
+    );
 }
 
 // ------------------------------------------------------------------- buttons
 
-pub fn accent_button(ui: &mut Ui, label: &str) -> Response {
-    ui.add(
-        egui::Button::new(RichText::new(label).font(semibold(13.0)).color(ON_ACCENT))
-            .fill(accent())
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(RADIUS)),
-    )
+/// Adds a button through `add` and draws it a little smaller while the
+/// pointer holds it down, so the press is felt before the release acts.
+/// Only the drawing shrinks: the button keeps its place and its hit area.
+fn pressable(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> Response) -> Response {
+    // Where the button was held on the frame before. Kept under the place
+    // the button takes in its parent, which is the same on every frame; the
+    // scope below is entered held or not, so the button's own id is too.
+    let slot = ui.next_auto_id().with("held");
+    let held_at: Option<egui::Pos2> = ui.data(|data| data.get_temp(slot));
+    let transform = match held_at {
+        Some(center) => TSTransform::new(center.to_vec2() * (1.0 - PRESS_SCALE), PRESS_SCALE),
+        None => TSTransform::IDENTITY,
+    };
+    let response = ui.with_visual_transform(transform, add).inner;
+    let held = response.is_pointer_button_down_on().then(|| response.rect.center());
+    if held != held_at {
+        ui.data_mut(|data| match held {
+            Some(center) => data.insert_temp(slot, center),
+            None => data.remove::<egui::Pos2>(slot),
+        });
+        // The press is drawn on the next frame; ask for it now, or a
+        // pointer held still would not see the button go down until it moved.
+        ui.ctx().request_repaint();
+    }
+    response
+}
+
+/// What a button is for, which decides how it is filled.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    /// The primary action of a group: the one accent-filled button in it.
+    Accent,
+    /// A secondary action: an outline and a trace of white.
+    Quiet,
+    /// An action that removes something.
+    Danger,
+}
+
+impl Kind {
+    /// Fills at rest, under the pointer and held; the outline; the text.
+    fn paint(self) -> ([Color32; 3], Stroke, Color32) {
+        match self {
+            Kind::Accent => (filled(accent()), Stroke::NONE, on_accent()),
+            Kind::Quiet => (clear(8), Stroke::new(1.0_f32, line()), text()),
+            Kind::Danger => (
+                [Color32::TRANSPARENT, DANGER.gamma_multiply(0.12), DANGER.gamma_multiply(0.2)],
+                Stroke::new(1.0_f32, DANGER.gamma_multiply(0.6)),
+                DANGER,
+            ),
+        }
+    }
+}
+
+/// A button whose fill is `fills` at rest, under the pointer and held.
+/// The fills are set on the widget states of a scope: `Button::fill` would
+/// fix one fill for all three, and the button would stop answering.
+fn tinted_button(ui: &mut Ui, button: egui::Button<'_>, fills: [Color32; 3], stroke: Stroke, radius: u8) -> Response {
+    pressable(ui, |ui| {
+        let widgets = &mut ui.visuals_mut().widgets;
+        let states = [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active];
+        for (state, fill) in states.into_iter().zip(fills) {
+            state.weak_bg_fill = fill;
+            state.bg_stroke = stroke;
+            state.corner_radius = CornerRadius::same(radius);
+        }
+        ui.add(button)
+    })
     .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The fills of a button that rests on `fill`: a step darker under the
+/// pointer and another while held.
+fn filled(fill: Color32) -> [Color32; 3] {
+    [fill, fill.gamma_multiply(0.9), fill.gamma_multiply(0.8)]
+}
+
+/// The fills of a button that rests clear: a trace of white that grows
+/// under the pointer and while held.
+fn clear(rest: u8) -> [Color32; 3] {
+    [tint(rest), tint(rest + 10), tint(rest + 20)]
+}
+
+/// The fills of a control with no outline: clear until the pointer comes.
+fn ghost() -> [Color32; 3] {
+    [Color32::TRANSPARENT, tint(TINT_HOVER), tint(TINT_HELD)]
+}
+
+/// A button of `kind` with its label at `size` points, at least `min_size`
+/// large. The label stays on one line: in a wrapping row a button near the
+/// edge would otherwise break its own label in two.
+pub fn button(ui: &mut Ui, kind: Kind, label: &str, size: f32, min_size: Vec2) -> Response {
+    let (fills, stroke, color) = kind.paint();
+    let text = RichText::new(label).font(medium(size)).color(color);
+    let button = egui::Button::new(text).min_size(min_size).wrap_mode(egui::TextWrapMode::Extend);
+    tinted_button(ui, button, fills, stroke, RADIUS)
+}
+
+/// A button laid on `rect` by hand, in a row or a tile placed with a
+/// painter, leaving the layout around it as it was.
+pub fn button_at(ui: &mut Ui, rect: Rect, kind: Kind, label: &str, size: f32) -> Response {
+    let mut child = ui.new_child(
+        egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    button(&mut child, kind, label, size, rect.size())
+}
+
+/// The primary action of a group: the one accent-filled button in it.
+pub fn accent_button(ui: &mut Ui, label: &str) -> Response {
+    button(ui, Kind::Accent, label, 13.0, Vec2::ZERO)
 }
 
 /// Outlined button, the secondary action beside an accent one.
 pub fn quiet_button(ui: &mut Ui, label: &str) -> Response {
-    ui.add(
-        egui::Button::new(RichText::new(label).font(medium(13.0)).color(text()))
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::new(1.0_f32, line()))
-            .corner_radius(CornerRadius::same(RADIUS)),
-    )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    quiet_button_wide(ui, label, 0.0)
+}
+
+/// A quiet button at least `width` wide, so that buttons of different
+/// labels in a column line up.
+pub fn quiet_button_wide(ui: &mut Ui, label: &str, width: f32) -> Response {
+    button(ui, Kind::Quiet, label, 13.0, Vec2::new(width, 0.0))
 }
 
 pub fn danger_button(ui: &mut Ui, label: &str) -> Response {
-    ui.add(
-        egui::Button::new(RichText::new(label).font(medium(12.5)).color(DANGER))
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::new(1.0_f32, DANGER.gamma_multiply(0.6)))
-            .corner_radius(CornerRadius::same(RADIUS)),
-    )
+    button(ui, Kind::Danger, label, 13.0, Vec2::ZERO)
+}
+
+/// A row of a menu, as wide as the menu with its label at the left: clear
+/// until the pointer comes, so the menu stays one plane.
+pub fn menu_item(ui: &mut Ui, label: &str) -> Response {
+    let text = RichText::new(label).font(medium(13.0)).color(text());
+    let button = egui::Button::new(text)
+        .min_size(Vec2::new(ui.available_width(), 32.0))
+        .wrap_mode(egui::TextWrapMode::Truncate);
+    pressable(ui, |ui| {
+        // A menu's labels sit one small step in from the edge of its rows.
+        ui.spacing_mut().button_padding.x = SPACE_2;
+        let widgets = &mut ui.visuals_mut().widgets;
+        let states = [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active];
+        for (state, fill) in states.into_iter().zip(ghost()) {
+            state.weak_bg_fill = fill;
+            state.bg_stroke = Stroke::NONE;
+            state.corner_radius = CornerRadius::same(RADIUS);
+        }
+        // A menu sets its labels at the left edge of the row.
+        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| ui.add(button)).inner
+    })
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Sidebar navigation row: rounded fill on hover, filled when active.
+/// One of a row of choices: tabs, filters, the player's quality and speed.
+/// The chosen one is a neutral fill, not the accent, which is kept for the
+/// action. Both states use one weight and the label never wraps, so
+/// choosing never shifts the row.
+pub fn chip(ui: &mut Ui, selected: bool, label: &str, size: f32, height: f32) -> Response {
+    let text = RichText::new(label).font(medium(size)).color(if selected { text() } else { dim() });
+    let fills = if selected {
+        [tint(TINT_SELECTED), tint(TINT_SELECTED + 8), tint(TINT_HELD + 8)]
+    } else {
+        ghost()
+    };
+    let button = egui::Button::new(text).min_size(Vec2::new(0.0, height)).wrap_mode(egui::TextWrapMode::Extend);
+    tinted_button(ui, button, fills, Stroke::NONE, RADIUS)
+}
+
+/// The choice chips `labels` set out across the width there is, in as many
+/// rows as they need, a whole chip at a time, every row one small gap below
+/// the last. `chip` draws the one at an index, with `choice_chip`.
+///
+/// The rows are broken here rather than by egui's wrapping layout: egui
+/// wraps a widget it lays out itself, but a chip is drawn in a scope of its
+/// own (so it can shrink while held), which goes wherever the cursor is, so
+/// a row of chips whose labels never wrap would run on past the edge.
+pub fn choice_chip_rows(ui: &mut Ui, labels: &[&str], mut chip: impl FnMut(&mut Ui, usize, &str)) {
+    let width = ui.available_width();
+    let padding = 2.0 * ui.spacing().button_padding.x;
+    let font = medium(CHOICE_CHIP_SIZE);
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(SPACE_1);
+        let mut start = 0;
+        while start < labels.len() {
+            let mut end = start;
+            let mut used = 0.0;
+            while let Some(label) = labels.get(end) {
+                let gap = if end > start { SPACE_1 } else { 0.0 };
+                let next = gap + label_width(ui, label, &font) + padding;
+                if end > start && used + next > width {
+                    break;
+                }
+                used += next;
+                end += 1;
+            }
+            ui.horizontal(|ui| {
+                for (index, label) in labels.iter().enumerate().take(end).skip(start) {
+                    chip(ui, index, label);
+                }
+            });
+            start = end;
+        }
+    });
+}
+
+/// How wide `label` is set in `font`, on one line, measured glyph by glyph
+/// so that nothing is laid out or allocated for it.
+fn label_width(ui: &Ui, label: &str, font: &FontId) -> f32 {
+    ui.fonts(|fonts| label.chars().map(|c| fonts.glyph_width(font, c)).sum())
+}
+
+/// A tick box that shows on the raised plane and on the canvas: its edge
+/// reads at 3 to 1, its corners are a box's and not a pill's, and its tick
+/// is white. Ticked or not, the box keeps one neutral fill, so a page of
+/// ticked settings is not a page of blue.
+pub fn checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> Response {
+    ui.scope(|ui| {
+        let widgets = &mut ui.visuals_mut().widgets;
+        for state in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active] {
+            state.corner_radius = CornerRadius::same(RADIUS_SMALL);
+            state.bg_stroke = Stroke::new(1.0_f32, edge());
+            state.fg_stroke = Stroke::new(2.0_f32, text());
+        }
+        widgets.hovered.bg_fill = panel_3();
+        widgets.hovered.bg_stroke = Stroke::new(1.0_f32, dim());
+        widgets.active.bg_fill = surface_active();
+        ui.checkbox(checked, RichText::new(label).color(text()))
+    })
+    .inner
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The one spinner of the app: small, dim, the same wherever work runs.
+pub fn spinner(ui: &mut Ui) -> Response {
+    ui.add(egui::Spinner::new().size(18.0).color(dim()))
+}
+
+/// A slider in the design's terms: a six-point rail that reads at 3 to 1,
+/// the part up to the value in the accent, and a sixteen-point thumb with
+/// an accent ring that brightens under the pointer. Call in the slider's
+/// own scope.
+pub fn slider_style(ui: &mut Ui) {
+    let spacing = ui.spacing_mut();
+    // The thumb's radius is the slider's height over 2.5.
+    spacing.interact_size.y = 20.0;
+    spacing.slider_rail_height = 6.0;
+    let visuals = ui.visuals_mut();
+    visuals.selection.bg_fill = accent();
+    let widgets = &mut visuals.widgets;
+    widgets.inactive.bg_fill = edge();
+    widgets.hovered.bg_fill = text();
+    widgets.active.bg_fill = dim();
+    for state in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active] {
+        state.fg_stroke = Stroke::new(2.0_f32, accent());
+        state.corner_radius = CornerRadius::same(RADIUS);
+    }
+}
+
+/// The shared fills of a quiet row: a trace of white under the pointer, a
+/// step more on the chosen one and while held.
+pub fn paint_row_fill(painter: &egui::Painter, rect: Rect, response: &Response, selected: bool) {
+    let alpha = if response.is_pointer_button_down_on() {
+        Some(TINT_HELD)
+    } else if selected {
+        Some(TINT_SELECTED)
+    } else if response.hovered() {
+        Some(TINT_HOVER)
+    } else {
+        None
+    };
+    if let Some(alpha) = alpha {
+        painter.rect_filled(rect, CornerRadius::same(RADIUS), tint(alpha));
+    }
+}
+
+/// Sidebar navigation row: a trace of white under the pointer, a step more
+/// while held, and a steady fill on the page that is shown.
 pub fn nav_row(ui: &mut Ui, label: &str, active: bool) -> Response {
     let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::click());
-    let hovered = response.hovered();
-
-    if active || hovered {
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(RADIUS),
-            if active { panel_3() } else { panel_2() },
-        );
-    }
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, ROW_HEIGHT), Sense::click());
+    paint_row_fill(ui.painter(), rect, &response, active);
     ui.painter().text(
-        egui::pos2(rect.left() + 12.0, rect.center().y),
+        egui::pos2(rect.left() + SPACE_3, rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        if active {
-            semibold(13.5)
-        } else {
-            medium(13.5)
-        },
-        if active || hovered { text() } else { dim() },
+        medium(13.5),
+        if active || response.hovered() { text() } else { dim() },
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A square icon button of the window's chrome (back, forward, the sidebar
+/// toggle) painted on `rect`: a trace of white under the pointer, a step
+/// more while held and the glyph a little smaller. `paint` draws the glyph
+/// in the colour and the rect it is given. A disabled one is faint.
+pub fn paint_chrome_button(
+    ui: &Ui,
+    rect: Rect,
+    response: &Response,
+    enabled: bool,
+    paint: impl FnOnce(&egui::Painter, Rect, Color32),
+) {
+    let held = enabled && response.is_pointer_button_down_on();
+    if enabled {
+        paint_row_fill(ui.painter(), rect, response, false);
+    }
+    let color = if !enabled {
+        dim_2().gamma_multiply(0.6)
+    } else if response.hovered() || held {
+        text()
+    } else {
+        dim()
+    };
+    let glyph = if held { scaled(rect, PRESS_SCALE) } else { rect };
+    paint(ui.painter(), glyph, color);
+}
+
+/// A small × that removes the row it ends: a chrome button with the
+/// row's tooltip.
+pub fn remove_button(ui: &mut Ui, hint: &str) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+    paint_chrome_button(ui, rect, &response, true, |painter, rect, color| {
+        painter.text(rect.center(), Align2::CENTER_CENTER, "×", regular(14.0), color);
+    });
+    response.on_hover_text(hint).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// `rect` shrunk about its centre to `scale` of its size.
+fn scaled(rect: Rect, scale: f32) -> Rect {
+    Rect::from_center_size(rect.center(), rect.size() * scale)
+}
+
+/// A number that changes as it is watched, a time or a count, laid in a
+/// slot as wide as the text would be with every digit a zero. Inter's
+/// figures are proportional and egui cannot ask for its tabular ones, so
+/// without the slot everything after a clock would shuffle as it ticks.
+pub fn steady_text(ui: &mut Ui, text: &str, font: FontId, color: Color32) -> Response {
+    let widest: String = text.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect();
+    let slot = ui.painter().layout_no_wrap(widest, font.clone(), color).size();
+    let (rect, response) = ui.allocate_exact_size(slot, Sense::hover());
+    ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, text, font, color);
+    response
 }
 
 // ----------------------------------------------------------------- icon skins
@@ -369,6 +893,11 @@ pub const ICON_KEYS: &[&str] = &[
     "back",
     "forward",
     "sidebar",
+    "pop-out",
+    "pop-in",
+    "expand",
+    "pin",
+    "close",
 ];
 
 #[derive(Clone)]
@@ -616,6 +1145,16 @@ pub enum Icon {
     VolumeMuted,
     Fullscreen,
     ExitFullscreen,
+    /// Moves the picture to its own window.
+    PopOut,
+    /// Brings the picture from its window back into the app.
+    PopIn,
+    /// Back to the video's page from the mini player.
+    Expand,
+    /// Keeps the pop-out window above other windows.
+    Pin,
+    /// Closes a player surface.
+    Close,
 }
 
 impl Icon {
@@ -637,72 +1176,63 @@ impl Icon {
             Icon::Back => "back",
             Icon::Forward => "forward",
             Icon::Sidebar => "sidebar",
+            Icon::PopOut => "pop-out",
+            Icon::PopIn => "pop-in",
+            Icon::Expand => "expand",
+            Icon::Pin => "pin",
+            Icon::Close => "close",
         }
     }
 }
 
 /// Bright primary transport control: a solid disc that stays legible over
-/// bright video frames.
+/// bright video frames. It brightens under the pointer and dims and draws
+/// smaller while held, so the press shows before the release acts.
 pub fn player_primary_button(ui: &mut Ui, icon: Icon, size: f32) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    let fill = if response.hovered() {
-        Color32::WHITE
+    let held = response.is_pointer_button_down_on();
+    let (fill, scale) = if held {
+        (dim(), PRESS_SCALE - 0.03)
+    } else if response.hovered() {
+        (ON_MEDIA, 1.0)
     } else {
-        Color32::from_rgb(0xe8, 0xec, 0xf1)
+        (text(), 1.0)
     };
-    ui.painter()
-        .circle_filled(rect.center(), size * 0.5, fill);
-    paint_icon(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(24.0)), &icon, bg());
+    ui.painter().circle_filled(rect.center(), size * 0.5 * scale, fill);
+    paint_icon(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(24.0 * scale)), &icon, bg());
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Quiet utility control for the video overlay: white glyph, translucent
-/// circular hover, no opaque widget background.
+/// Quiet utility control over the picture: a white glyph with a round trace
+/// of white under the pointer, a step more and a smaller glyph while held.
+/// A saved bookmark is the one glyph in the link colour.
 pub fn player_icon_button(ui: &mut Ui, icon: Icon, size: f32) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    let color = if matches!(icon, Icon::BookmarkCheck) {
-        ACCENT_SOFT
+    let held = response.is_pointer_button_down_on();
+    let color = if matches!(icon, Icon::BookmarkCheck) { accent_soft() } else { ON_MEDIA };
+    let fill = if held {
+        Some(TINT_HELD + 14)
+    } else if response.hovered() {
+        Some(TINT_HOVER + 14)
     } else {
-        text()
+        None
     };
-    if response.hovered() || response.has_focus() {
-        ui.painter().circle_filled(
-            rect.center(),
-            size * 0.5,
-            Color32::from_white_alpha(28),
-        );
+    if let Some(alpha) = fill {
+        ui.painter().circle_filled(rect.center(), size * 0.5, tint(alpha));
     }
-    let glyph = if matches!(icon, Icon::SkipBack | Icon::SkipForward) {
-        28.0
-    } else {
-        24.0
-    };
+    let glyph = if matches!(icon, Icon::SkipBack | Icon::SkipForward) { 28.0 } else { 24.0 };
+    let glyph = if held { glyph * PRESS_SCALE } else { glyph };
     paint_icon(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(glyph)), &icon, color);
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Small pill used for the quality and speed choices in the playback menu.
+/// Small chip used for the quality and speed choices in the playback menu.
 pub fn choice_chip(ui: &mut Ui, selected: bool, label: &str) -> Response {
-    let text = RichText::new(label)
-        .font(if selected { semibold(11.5) } else { medium(11.5) })
-        .color(if selected { Color32::WHITE } else { dim() });
-    ui.add(
-        egui::Button::new(text)
-            .fill(if selected {
-                accent()
-            } else {
-                Color32::from_white_alpha(8)
-            })
-            .stroke(if selected {
-                Stroke::NONE
-            } else {
-                Stroke::new(1.0_f32, Color32::from_white_alpha(16))
-            })
-            .corner_radius(CornerRadius::same(6))
-            .min_size(Vec2::new(0.0, 24.0)),
-    )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    chip(ui, selected, label, CHOICE_CHIP_SIZE, 26.0)
 }
+
+/// The type size of a choice chip's label.
+const CHOICE_CHIP_SIZE: f32 = 12.0;
 
 pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: &Icon, color: Color32) {
     let c = rect.center();
@@ -734,6 +1264,11 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: &Icon, color: Color
         VolumeMuted => Some(("volume-x", &include_bytes!("../assets/lucide/volume-x.png")[..])),
         Fullscreen => Some(("maximize", &include_bytes!("../assets/lucide/maximize.png")[..])),
         ExitFullscreen => Some(("minimize", &include_bytes!("../assets/lucide/minimize.png")[..])),
+        PopOut => Some(("picture-in-picture-2", &include_bytes!("../assets/lucide/picture-in-picture-2.png")[..])),
+        PopIn => Some(("picture-in-picture", &include_bytes!("../assets/lucide/picture-in-picture.png")[..])),
+        Expand => Some(("maximize-2", &include_bytes!("../assets/lucide/maximize-2.png")[..])),
+        Pin => Some(("pin", &include_bytes!("../assets/lucide/pin.png")[..])),
+        Close => Some(("x", &include_bytes!("../assets/lucide/x.png")[..])),
         Back | Forward | Sidebar => None,
     };
     if let Some((name, bytes)) = asset {
@@ -913,7 +1448,7 @@ fn paint_seek_number(painter: &egui::Painter, rect: Rect, color: Color32) {
 
 /// Rounded placeholder used while a thumbnail downloads (or when it failed).
 pub fn placeholder_thumbnail(painter: &egui::Painter, rect: Rect) {
-    painter.rect_filled(rect, CornerRadius::same(RADIUS), panel_2());
+    painter.rect_filled(rect, CornerRadius::same(RADIUS_CARD), panel_2());
     paint_icon(
         painter,
         Rect::from_center_size(rect.center(), Vec2::splat(28.0)),
@@ -945,8 +1480,8 @@ pub fn progress(
     });
     let shown = target.unwrap_or(fraction).clamp(0.0, 1.0);
     let radius = CornerRadius::same((thickness * 0.5).round() as u8);
-    ui.painter()
-        .rect_filled(line, radius, Color32::from_white_alpha(46));
+    // The track is faint enough that the accent fill on it reads at 3 to 1.
+    ui.painter().rect_filled(line, radius, tint(36));
     let filled = Rect::from_min_size(line.min, Vec2::new(width * shown, thickness));
     if shown > 0.0 {
         ui.painter().rect_filled(filled, radius, hovered_fill);
@@ -1047,6 +1582,40 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
+/// The drawer curve, cubic-bezier(0.32, 0.72, 0, 1): it leaves at once
+/// and settles slowly, never past its end. Panels, toasts and the mini
+/// player arrive on it, so they answer on the first frame without a jolt.
+pub fn ease_drawer(t: f32) -> f32 {
+    const X1: f32 = 0.32;
+    const Y1: f32 = 0.72;
+    const X2: f32 = 0.0;
+    const Y2: f32 = 1.0;
+    // The ends are exact, not the bisection's nearest guess.
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let bezier = |a: f32, b: f32, s: f32| {
+        let u = 1.0 - s;
+        3.0 * u * u * s * a + 3.0 * u * s * s * b + s * s * s
+    };
+    // Find the curve's parameter for this point in time by bisection: the
+    // x of the curve rises with its parameter, and twenty halvings are
+    // closer than a pixel of any panel.
+    let (mut low, mut high) = (0.0_f32, 1.0_f32);
+    for _ in 0..20 {
+        let mid = 0.5 * (low + high);
+        if bezier(X1, X2, mid) < t {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    bezier(Y1, Y2, 0.5 * (low + high)).clamp(0.0, 1.0)
+}
+
 /// Slow, steady, slow. Unlike `ease_out_cubic` this starts at zero velocity,
 /// so a panel that is already large on screen does not jump a quarter of the
 /// way open on its very first frame.
@@ -1077,6 +1646,99 @@ pub fn initials(name: &str) -> String {
 mod tests {
     use super::*;
 
+    /// The WCAG contrast of two opaque colours.
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let luminance = |c: Color32| {
+            let channel = |v: u8| {
+                let v = f32::from(v) / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+        };
+        let (x, y) = (luminance(a), luminance(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    /// A premultiplied colour laid over an opaque one, as the painter blends.
+    fn over(top: Color32, under: Color32) -> Color32 {
+        let keep = 1.0 - f32::from(top.a()) / 255.0;
+        let mix = |t: u8, u: u8| (f32::from(t) + f32::from(u) * keep).round() as u8;
+        Color32::from_rgb(mix(top.r(), under.r()), mix(top.g(), under.g()), mix(top.b(), under.b()))
+    }
+
+    #[test]
+    fn selected_text_is_on_an_accent_tint_it_stays_readable_on() {
+        let before = APPEARANCE.get();
+        for appearance in Appearance::ALL {
+            APPEARANCE.set(appearance);
+            assert_eq!(visuals().selection.bg_fill, text_selection());
+            for surface in [bg(), panel_2()] {
+                let band = over(text_selection(), surface);
+                assert!(contrast(text(), band) >= 9.0, "text on the band");
+                assert!(contrast(prose(), band) >= 6.7, "running text on the band");
+                assert!(contrast(dim(), band) >= 4.5, "dim text on the band");
+                assert!(contrast(band, surface) >= 1.4, "the band shows on its surface");
+                // It is the accent's hue, not a grey.
+                assert!(band != over(tint(TINT_HELD), surface));
+            }
+        }
+        APPEARANCE.set(before);
+    }
+
+    #[test]
+    fn a_combo_boxs_chosen_entry_keeps_the_neutral_fill() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let mut fill = Color32::TRANSPARENT;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                neutral_choices(ui);
+                fill = ui.visuals().selection.bg_fill;
+            });
+        });
+        assert_eq!(fill, tint(TINT_HELD));
+    }
+
+    #[test]
+    fn a_row_of_chips_wraps_whole_chips_inside_its_width() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let labels = ["Auto (1080p)", "2160p", "1440p", "1080p", "720p", "480p", "360p"];
+        let mut rects = Vec::new();
+        let mut row = Rect::NOTHING;
+        // Twice: the fonts are ready from the second pass.
+        for _ in 0..2 {
+            rects.clear();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    // The playback menu's width.
+                    let menu = egui::Layout::top_down(egui::Align::Min);
+                    ui.allocate_ui_with_layout(Vec2::new(250.0, 400.0), menu, |ui| {
+                        row = ui.max_rect();
+                        choice_chip_rows(ui, &labels, |ui, _, label| {
+                            rects.push(choice_chip(ui, false, label).rect);
+                        });
+                    });
+                });
+            });
+        }
+        assert_eq!(rects.len(), labels.len());
+        let height = rects[0].height();
+        for rect in &rects {
+            assert!(rect.right() <= row.left() + 250.0 + 0.5, "{rect:?} runs past the menu");
+            // One height for all: no label went onto a second line.
+            assert_eq!(rect.height(), height, "{rects:?}");
+        }
+        let tops: Vec<f32> = rects.iter().map(|rect| rect.top()).collect();
+        assert!(tops.iter().any(|top| *top > tops[0]), "the chips take more than one row: {rects:?}");
+        // Rows are one chip and one gap apart.
+        let mut rows: Vec<f32> = tops.clone();
+        rows.dedup();
+        for pair in rows.windows(2) {
+            assert_eq!(pair[1] - pair[0], height + SPACE_1, "{rects:?}");
+        }
+    }
+
     #[test]
     fn timeline_keeps_pointing_hand_while_dragging_off_track() {
         let ctx = egui::Context::default();
@@ -1100,6 +1762,86 @@ mod tests {
         assert_eq!(frame(vec![egui::Event::PointerMoved(outside)]), egui::CursorIcon::PointingHand);
         assert_eq!(frame(vec![button(outside, false)]), egui::CursorIcon::Default);
         assert!(track.contains(inside) && !track.contains(outside));
+    }
+
+    #[test]
+    fn the_drawer_curve_leaves_at_once_and_never_overshoots() {
+        assert_eq!(ease_drawer(0.0), 0.0);
+        assert!((ease_drawer(1.0) - 1.0).abs() < 1e-4);
+        assert_eq!(ease_drawer(-1.0), 0.0);
+        assert!((ease_drawer(2.0) - 1.0).abs() < 1e-4);
+        let mut previous = 0.0;
+        for step in 0..=100 {
+            let value = ease_drawer(step as f32 / 100.0);
+            assert!(value >= previous - 1e-6, "curve must not go backwards");
+            assert!(value <= 1.0, "curve must not pass its end");
+            previous = value;
+        }
+        // Decelerating: well on its way by a fifth of the time.
+        assert!(ease_drawer(0.2) > 0.4);
+    }
+
+    #[test]
+    fn a_button_drawn_smaller_while_held_still_takes_the_click() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let rect = std::cell::Cell::new(Rect::NOTHING);
+        let clicks = std::cell::Cell::new(0);
+        let frame = |events| {
+            // Only what the frame does to the button is of interest here.
+            let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let response = accent_button(ui, "Save settings");
+                    rect.set(response.rect);
+                    if response.clicked() {
+                        clicks.set(clicks.get() + 1);
+                    }
+                });
+            });
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![]);
+        let at = rect.get().center();
+        frame(vec![egui::Event::PointerMoved(at)]);
+        frame(vec![button(at, true)]);
+        // Held: this frame draws the button smaller, which must not move it.
+        frame(vec![]);
+        assert_eq!(rect.get().center(), at);
+        frame(vec![button(at, false)]);
+        assert_eq!(clicks.get(), 1);
+    }
+
+    #[test]
+    fn choosing_a_chip_does_not_change_its_size() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut sizes = Vec::new();
+        for selected in [false, true] {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    sizes.push(chip(ui, selected, "Interface", 13.0, CONTROL_HEIGHT).rect.size());
+                });
+            });
+        }
+        assert_eq!(sizes[0], sizes[1]);
+        assert_eq!(sizes[0].y, CONTROL_HEIGHT);
+    }
+
+    #[test]
+    fn a_clock_keeps_one_width_as_its_digits_change() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut widths = Vec::new();
+        for clock in ["1:11", "8:08", "0:00"] {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    widths.push(steady_text(ui, clock, medium(12.0), text()).rect.width());
+                });
+            });
+        }
+        assert!(widths.windows(2).all(|pair| pair[0] == pair[1]), "{widths:?}");
     }
 
     #[test]

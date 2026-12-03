@@ -89,7 +89,7 @@ jobs:
             echo 'Native macOS and Windows builds of RustTube, with libmpv, yt-dlp and rclone bundled.'
             echo
             echo '- **macOS (Apple silicon):** unzip and move `RustTube.app` to Applications. The build is unsigned, so the first launch needs right-click → Open (or `xattr -dr com.apple.quarantine RustTube.app`).'
-            echo '- **Windows (x64):** unzip the folder and run `RustTube.exe`. The build is unsigned, so SmartScreen may ask for More info → Run anyway.'
+            echo '- **Windows (x64):** run `RustTube-<version>-windows-x64-setup.exe`. It installs for your user without an administrator prompt and adds RustTube to the Start menu. Or unzip the folder from the `.zip` and run `RustTube.exe`. The build is unsigned, so SmartScreen may ask for More info → Run anyway.'
             echo
             echo 'Embedded playback renders through libmpv inside RustTube; Settings > Playback can open a separate mpv window.'
             echo
@@ -181,6 +181,14 @@ jobs:
           New-Item -ItemType Directory -Force $out | Out-Null
           Copy-Item "target\x86_64-pc-windows-gnu\release\rusttube.exe" "$out\RustTube.exe"
           Copy-Item $env:LIBMPV_DLL "$out\libmpv-2.dll"
+          # A GNU build links WebView2's loader as a DLL, and the exe does not
+          # start without it. The webview2-com-sys crate's build puts a copy
+          # under target.
+          $loader = Get-ChildItem "target\x86_64-pc-windows-gnu\release\build" -Recurse -Filter "WebView2Loader.dll" |
+            Where-Object { $_.Directory.Name -eq "x64" -and $_.FullName -like "*webview2-com-sys*" } |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $loader) { throw "No x64 WebView2Loader.dll under the release build folder" }
+          Copy-Item $loader.FullName "$out\WebView2Loader.dll"
           Copy-Item "assets\lucide\LICENSE" "$out\Lucide-LICENSE.txt"
           curl.exe -L --fail --retry 3 `
             "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" `
@@ -205,7 +213,7 @@ jobs:
           RustTube $env:TAG
           ================
 
-          1. Keep RustTube.exe, libmpv-2.dll, yt-dlp.exe and rclone.exe in the same folder.
+          1. Keep RustTube.exe, libmpv-2.dll, WebView2Loader.dll, yt-dlp.exe and rclone.exe in the same folder.
           2. Run RustTube.exe.
           3. If SmartScreen appears: More info -> Run anyway.
 
@@ -216,13 +224,27 @@ jobs:
           Compress-Archive -Path $out -DestinationPath "RustTube-$version-windows-x64.zip" -Force
           Get-Item "RustTube-$version-windows-x64.zip" | Select-Object Name, Length
 
+      - name: Build the installer
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:TAG -replace '^v', ''
+          $iscc = Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw "Inno Setup could not be installed" }
+          }
+          $package = (Resolve-Path "package\RustTube").Path
+          & $iscc "/DAppVersion=$version" "/DPackageDir=$package" "/DOutputDir=$PWD" "installer\rusttube.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          Get-Item "RustTube-$version-windows-x64-setup.exe" | Select-Object Name, Length
+
       - name: Compose release notes
         run: |
           $notes = @(
             'Native macOS and Windows builds of RustTube, with libmpv, yt-dlp and rclone bundled.',
             '',
             '- **macOS (Apple silicon):** unzip and move `RustTube.app` to Applications. The build is unsigned, so the first launch needs right-click → Open (or `xattr -dr com.apple.quarantine RustTube.app`).',
-            '- **Windows (x64):** unzip the folder and run `RustTube.exe`. The build is unsigned, so SmartScreen may ask for More info → Run anyway.',
+            '- **Windows (x64):** run `RustTube-<version>-windows-x64-setup.exe`. It installs for your user without an administrator prompt and adds RustTube to the Start menu. Or unzip the folder from the `.zip` and run `RustTube.exe`. The build is unsigned, so SmartScreen may ask for More info → Run anyway.',
             '',
             'Embedded playback renders through libmpv inside RustTube; Settings > Playback can open a separate mpv window.',
             '',
@@ -239,5 +261,7 @@ jobs:
           name: RustTube ${{ env.TAG }}
           body_path: release-notes.md
           generate_release_notes: true
-          files: RustTube-*-windows-x64.zip
+          files: |
+            RustTube-*-windows-x64.zip
+            RustTube-*-windows-x64-setup.exe
           fail_on_unmatched_files: true

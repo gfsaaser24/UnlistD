@@ -2,12 +2,20 @@
 name = "rusttube"
 version = "0.3.15"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.88"
 description = "A native YouTube client with cross-device cloud sync"
-license = "AGPL-3.0-or-later"
+license = "AGPL-3.0-only"
 build = "build.rs"
 
+# The app is still the default member, so a bare `cargo build` builds what it
+# always built. The core crate has no GUI dependency and tests on Linux.
+[workspace]
+members = [".", "crates/youtube"]
+default-members = ["."]
+
 [dependencies]
+# Everything that talks to YouTube for metadata, and the types it returns.
+rusttube-youtube = { path = "crates/youtube" }
 # The whole UI: egui through eframe, with no browser engine anywhere.
 eframe = { version = "0.32", default-features = false, features = ["glow", "default_fonts"] }
 egui = "0.32"
@@ -18,6 +26,8 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "brotli", "deflate", "blocking"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 uuid = { version = "1", features = ["v4"] }
+# SponsorBlock is asked about a hash prefix, never a video id.
+sha2 = "0.10"
 futures = "0.3"
 tokio = { version = "1", features = ["time", "macros", "rt-multi-thread"] }
 egui_glow = "0.32"
@@ -32,11 +42,37 @@ self_update = { version = "1.3", default-features = false, features = [
     "compression-zip-deflate",
     "checksums",
 ] }
+# The native open and save dialogs of the Library card. Without the default
+# features, which only add Linux backends.
+rfd = { version = "0.17.2", default-features = false }
+# Notes are written in Markdown and shown rendered. Without the default
+# features, so a note never loads an image from disk or the network: only the
+# parser is switched on.
+egui_commonmark = { version = "0.21.1", default-features = false, features = ["pulldown_cmark"] }
+# The parser egui_commonmark draws with, for a note's one-line excerpt and to
+# turn its images into links. The same version, without its HTML writer.
+pulldown-cmark = { version = "0.13", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 # Windows 11 rounds an undecorated window only when asked to through DWM.
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm"] }
+# The job object that ends a helper program together with what it started.
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 raw-window-handle = "0.6"
+# The sign-in page of the Account card: an Edge WebView2 inside the app's own
+# window, with its own profile folder. Windows only.
+wry = { version = "0.58", default-features = false }
+# The view's cookies are read through WebView2's own cookie manager, the one
+# wry wraps: wry's cookie type drops the leading dot of a domain, and with it
+# whether `www.youtube.com` gets the cookie. The versions wry 0.58 uses.
+webview2-com = "0.39"
+windows-core = "0.62"
 
 [build-dependencies]
 pkg-config = "0.3"

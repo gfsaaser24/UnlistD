@@ -22,9 +22,12 @@ use std::path::{Path, PathBuf};
 
 const WINDOWS_EXE: &str = "RustTube.exe";
 
-pub const REPO_OWNER: &str = "throwin5s";
+// This build only ever updates from its own fork: a release of the original
+// project would replace the app with a different program.
+pub const REPO_OWNER: &str = "gfsaaser24";
 pub const REPO_NAME: &str = "RustTube";
-const LATEST_RELEASE: &str = "https://api.github.com/repos/throwin5s/RustTube/releases/latest";
+const LATEST_RELEASE: &str = "https://api.github.com/repos/gfsaaser24/RustTube/releases/latest";
+const RELEASE_DOWNLOADS: &str = "https://github.com/gfsaaser24/RustTube/releases/download/";
 
 /// A published release that is newer than this build.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,7 +108,19 @@ fn platform_slug() -> &'static str {
 
 // ----------------------------------------------------------------------- check
 
-pub async fn check() -> Result<Option<Release>, String> {
+/// What a check for updates found.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Found {
+    Newer(Release),
+    /// The newest release is this copy, or older.
+    Current,
+    /// GitHub shows no release at all: none is published yet, or the
+    /// repository is private. The check asks without an account, and GitHub
+    /// answers both the same way, so the app cannot say which.
+    Unpublished,
+}
+
+pub async fn check() -> Result<Found, String> {
     let client = reqwest::Client::builder()
         .user_agent(format!("RustTube/{}", current_version()))
         .timeout(std::time::Duration::from_secs(10))
@@ -119,20 +134,33 @@ pub async fn check() -> Result<Option<Release>, String> {
         .send()
         .await
         .map_err(|err| err.to_string())?;
-    if !response.status().is_success() {
-        return Err(format!("GitHub returned {}", response.status()));
-    }
+    let status = response.status().as_u16();
     let body = response.text().await.map_err(|err| err.to_string())?;
-    let release: ApiRelease = serde_json::from_str(&body).map_err(|err| err.to_string())?;
+    release_from_response(status, &body, &current_version())
+}
+
+/// Turn GitHub's answer into a release worth offering, if there is one.
+fn release_from_response(status: u16, body: &str, current: &str) -> Result<Found, String> {
+    if status == 404 {
+        return Ok(Found::Unpublished);
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("GitHub returned {status}"));
+    }
+    let release: ApiRelease = serde_json::from_str(body).map_err(|err| err.to_string())?;
 
     let version = release.tag_name.trim().trim_start_matches('v').to_string();
-    if version.is_empty() || !is_newer(&version, &current_version()) {
-        return Ok(None);
+    if version.is_empty() || !is_newer(&version, current) {
+        return Ok(Found::Current);
     }
 
     let wanted = asset_name(&version);
-    let asset = release.assets.iter().find(|item| item.name == wanted);
-    Ok(Some(Release {
+    // Only a file attached to this fork's own releases may be installed.
+    let asset = release
+        .assets
+        .iter()
+        .find(|item| item.name == wanted && item.browser_download_url.starts_with(RELEASE_DOWNLOADS));
+    Ok(Found::Newer(Release {
         version,
         notes: release.body,
         url: release.html_url,
@@ -721,6 +749,54 @@ fn downloads_dir() -> PathBuf {
 mod tests {
     use super::*;
 
+    fn release_json(version: &str, asset_url: &str) -> String {
+        serde_json::json!({
+            "tag_name": format!("v{version}"),
+            "html_url": "https://github.com/gfsaaser24/RustTube/releases/tag/x",
+            "body": "notes",
+            "assets": [{ "name": asset_name(version), "browser_download_url": asset_url }],
+        })
+        .to_string()
+    }
+
+    fn newer(found: Result<Found, String>) -> Release {
+        match found {
+            Ok(Found::Newer(release)) => release,
+            other => panic!("not a newer release: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn updates_come_from_this_fork_only() {
+        assert_eq!(REPO_OWNER, "gfsaaser24");
+        assert!(LATEST_RELEASE.contains("/repos/gfsaaser24/RustTube/"));
+        assert!(!LATEST_RELEASE.contains("throwin5s"));
+    }
+
+    #[test]
+    fn an_asset_hosted_anywhere_else_is_not_offered_for_install() {
+        let own = format!("{RELEASE_DOWNLOADS}v9.0.0/{}", asset_name("9.0.0"));
+        let release = newer(release_from_response(200, &release_json("9.0.0", &own), "0.3.15"));
+        assert_eq!(release.asset_url.as_deref(), Some(own.as_str()));
+
+        for foreign in [
+            "https://github.com/throwin5s/RustTube/releases/download/v9.0.0/RustTube.zip",
+            "https://example.com/gfsaaser24/RustTube/releases/download/v9.0.0/RustTube.zip",
+            "http://github.com/gfsaaser24/RustTube/releases/download/v9.0.0/RustTube.zip",
+        ] {
+            let release = newer(release_from_response(200, &release_json("9.0.0", foreign), "0.3.15"));
+            assert_eq!(release.asset_url, None, "{foreign}");
+        }
+    }
+
+    #[test]
+    fn a_repository_that_shows_no_release_is_not_called_up_to_date() {
+        assert_eq!(release_from_response(404, "{\"message\":\"Not Found\"}", "0.3.15"), Ok(Found::Unpublished));
+        let same = release_json("0.3.15", "https://github.com/gfsaaser24/RustTube/releases/download/v0.3.15/x.zip");
+        assert_eq!(release_from_response(200, &same, "0.3.15"), Ok(Found::Current));
+        assert!(release_from_response(500, "", "0.3.15").is_err());
+    }
+
     #[test]
     fn versions_compare_by_their_numeric_core() {
         assert!(is_newer("0.3.0", "0.2.5"));
@@ -762,10 +838,7 @@ mod tests {
             .enable_all()
             .build()
             .expect("runtime");
-        let release = rt
-            .block_on(check())
-            .expect("github reachable")
-            .expect("a release is published");
+        let release = newer(rt.block_on(check()));
         assert!(release.asset_name.is_some(), "release has a macOS asset");
 
         let root = std::env::temp_dir().join(format!("rusttube-update-{}", std::process::id()));

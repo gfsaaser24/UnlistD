@@ -1,0 +1,102 @@
+name: CI
+
+# Builds and tests pull requests and main. Publishes nothing: releases are the
+# Release workflow's job. Branch pushes without a pull request do not run it:
+# this repository is private, where Windows minutes count double and macOS
+# minutes tenfold. Run it by hand for a branch from the Actions tab.
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The YouTube core has no GUI dependency, so its tests need no Windows runner.
+  core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: core
+      - name: Test
+        run: cargo test -p rusttube-youtube
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+
+      - name: Add MinGW to PATH
+        run: |
+          $mingw = Join-Path "${{ steps.msys2.outputs.msys2-location }}" "mingw64\bin"
+          $mingw | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-gnu-ci
+
+      # Same source as the Release workflow: the non-v3 build, so the exe also
+      # runs on pre-AVX2 machines.
+      - name: Fetch libmpv
+        run: |
+          $ErrorActionPreference = "Stop"
+          $rssUrl = "https://sourceforge.net/projects/mpv-player-windows/rss?path=/libmpv"
+          $content = [string](Invoke-WebRequest -UseBasicParsing $rssUrl).Content
+          $pattern = 'https://sourceforge\.net/projects/mpv-player-windows/files/libmpv/mpv-dev-x86_64-\d[^"<]*\.7z/download'
+          $url = [regex]::Matches($content, $pattern) |
+            Select-Object -First 1 -ExpandProperty Value
+          if (-not $url) { throw "No libmpv dev archive in the SourceForge feed" }
+          curl.exe -L --fail --retry 3 "$url" -o libmpv.7z
+          $sevenZip = "C:\Program Files\7-Zip\7z.exe"
+          if (-not (Test-Path $sevenZip)) { $sevenZip = "7z" }
+          & $sevenZip x libmpv.7z -o"libmpv" -y | Out-Null
+          $importLib = Get-ChildItem -Recurse libmpv -Filter libmpv.dll.a | Select-Object -First 1
+          if (-not $importLib) { throw "libmpv.dll.a missing from the archive" }
+          "LIBMPV_DIR=$($importLib.DirectoryName)" |
+            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          # The test exe loads libmpv-2.dll from PATH.
+          $importLib.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Build
+        run: cargo build --target x86_64-pc-windows-gnu
+
+      - name: Test
+        run: cargo test --workspace --target x86_64-pc-windows-gnu
+
+  # Nothing tests the macOS build; this only checks that it still compiles,
+  # because the Release workflow still publishes it. By hand only.
+  macos:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install mpv
+        run: brew install mpv
+      - name: Build
+        run: cargo build

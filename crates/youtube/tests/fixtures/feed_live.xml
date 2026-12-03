@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/" xmlns="http://www.w3.org/2005/Atom">
+ <link rel="self" href="http://www.youtube.com/feeds/videos.xml?playlist_id=UULVuAXFkgsw1L7xaCfnd5JJOw"/>
+ <id>yt:playlist:UULVuAXFkgsw1L7xaCfnd5JJOw</id>
+ <yt:playlistId>UULVuAXFkgsw1L7xaCfnd5JJOw</yt:playlistId>
+ <yt:channelId>UCuAXFkgsw1L7xaCfnd5JJOw</yt:channelId>
+ <title>Live streams</title>
+ <author>
+  <name>Rick Astley</name>
+  <uri>https://www.youtube.com/channel/UCuAXFkgsw1L7xaCfnd5JJOw</uri>
+ </author>
+ <published>2022-10-25T13:37:30+00:00</published>
+ <entry>
+  <id>yt:video:YDl88bMN64E</id>
+  <yt:videoId>YDl88bMN64E</yt:videoId>
+  <yt:channelId>UCuAXFkgsw1L7xaCfnd5JJOw</yt:channelId>
+  <title>Rick Astley - Never Gonna Stop - Are We There Yet Album Launch in London</title>
+  <link rel="alternate" href="https://www.youtube.com/watch?v=YDl88bMN64E"/>
+  <author>
+   <name>Rick Astley</name>
+   <uri>https://www.youtube.com/channel/UCuAXFkgsw1L7xaCfnd5JJOw</uri>
+  </author>
+  <published>2023-10-16T20:14:59+00:00</published>
+  <updated>2026-10-05T01:28:56+00:00</updated>
+  <media:group>
+   <media:title>Rick Astley - Never Gonna Stop - Are We There Yet Album Launch in London</media:title>
+   <media:content url="https://www.youtube.com/v/YDl88bMN64E?version=3" type="application/x-shockwave-flash" width="640" height="390"/>
+   <media:thumbnail url="https://i2.ytimg.com/vi/YDl88bMN64E/hqdefault.jpg" width="480" height="360"/>
+   <media:description>Stream/Buy the new album - Are We There Yet 
+https://RickAstley.lnk.to/AreWeThereYet
+
+Subscribe to the official Rick Astley YouTube channel: https://RickAstley.lnk.to/YTSubID 
+
+Follow Rick Astley:
+Facebook: https://RickAstley.lnk.to/FBFollowID  
+Twitter: https://RickAstley.lnk.to/TwitterID  
+Instagram: https://RickAstley.lnk.to/InstagramID 
+Website: https://RickAstley.lnk.to/storeID 
+TikTok: https://RickAstley.lnk.to/TikTokID
+
+Listen to Rick Astley:
+Spotify: https://RickAstley.lnk.to/SpotifyID 
+Apple Music: https://RickAstley.lnk.to/AppleMusicID 
+Amazon Music: https://RickAstley.lnk.to/AmazonMusicID 
+Deezer: https://RickAstley.lnk.to/DeezerID 
+
+#RickAstley</media:description>
+   <media:community>
+    <media:starRating count="2221" average="5.00" min="1" max="5"/>
+    <media:statistics views="56008"/>
+   </media:community>
+  </media:group>
+ </entry>
+ <entry>
+  <id>yt:video:7jIkNN_OK1E</id>
+  <yt:videoId>7jIkNN_OK1E</yt:videoId>
+  <yt:channelId>UC38IQsAvIsxxjztdMZQtwHA</yt:channelId>
+  <title>RickAstleyVEVO Live Stream</title>
+  <link rel="alternate" href="https://www.youtube.com/watch?v=7jIkNN_OK1E"/>
+  <author>
+   <name>RickAstleyVEVO</name>
+   <uri>https://www.youtube.com/channel/UC38IQsAvIsxxjztdMZQtwHA</uri>
+  </author>
+  <published>2017-12-04T11:29:53+00:00</published>
+  <updated>2026-10-20T19:30:05+00:00</updated>
+  <media:group>
+   <media:title>RickAstleyVEVO Live Stream</media:title>
+   <media:content url="https://www.youtube.com/v/7jIkNN_OK1E?version=3" type="application/x-shockwave-flash" width="640" height="390"/>
+   <media:thumbnail url="https://i4.ytimg.com/vi/7jIkNN_OK1E/hqdefault.jpg" width="480" height="360"/>
+   <media:description></media:description>
+   <media:community>
+    <media:starRating count="470" average="5.00" min="1" max="5"/>
+    <media:statistics views="0"/>
+   </media:community>
+  </media:group>
+ </entry>
+</feed>

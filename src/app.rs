@@ -5,10 +5,11 @@
 //! content area, and a persistent player bar at the bottom once something is
 //! playing.
 
-use crate::api::{
-    Api, ChannelCard, ChannelSummary, RemotePlaylist, SearchResults, VideoCard, VideoDetail,
-};
-use crate::db::{self, HistoryEntry, StatsOverview, Subscription};
+use crate::account_import;
+use crate::db::{self, DownloadState, HistoryEntry, StatsOverview, Subscription};
+use crate::downloads;
+use crate::notes::{self, LinkAction};
+use crate::signin;
 use crate::stream::{self, Resolved, Streams};
 use crate::sync::{self, SyncReport, SyncSettings};
 use crate::theme as t;
@@ -18,52 +19,66 @@ use eframe::egui::{
 };
 use futures::StreamExt;
 use rusqlite::Connection;
+use rusttube_youtube::{
+    ChannelCard, ChannelFeed, ChannelPage, ChannelSummary, Chapter, Comment, CommentSection, FeedError, FeedSource,
+    Page, PlaylistPage, PodcastCard, PodcastFeed, RemotePlaylist, SearchPage, SearchResults, SessionState, VideoCard,
+    VideoDetail, Watch, YouTube,
+};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::update::{self, Release};
 
+mod away;
+
 /// Left inset shared by the sidebar heading, nav labels and channel rows, so
 /// their text and icons all start on the same edge.
 const SUB_ROW_INDENT: i8 = 12;
 
-const REGIONS: [&str; 14] = [
-    "US", "GB", "CA", "AU", "DE", "FR", "ES", "IT", "NL", "SE", "IN", "JP", "BR", "MX",
-];
-
 #[derive(Clone, PartialEq, Eq)]
 enum Route {
-    Trending,
-    Search(String, u32),
+    Search(String),
     Subscriptions,
     Saved,
     Playlists,
     Playlist(String),
     RemotePlaylist(String),
+    /// The Podcasts page. Which of its tabs is shown is the page's own state.
+    Podcasts,
+    /// A podcast's page: the YouTube playlist page, with the podcast's cover
+    /// and a Follow button.
+    Podcast(String),
     Channel(String),
     Watch(String),
     History,
+    Downloads,
+    /// Every video with a note. Which one is open is the page's own state.
+    Notes,
     Stats,
     Settings,
+    /// Google's sign-in page, in a web view over the content area.
+    SignIn,
 }
 
 impl Route {
     fn nav_key(&self) -> &'static str {
         match self {
-            Route::Trending => "trending",
             Route::Search(..) => "search",
             Route::Subscriptions => "subscriptions",
             Route::Saved => "saved",
             Route::Playlists | Route::Playlist(_) => "playlists",
             Route::RemotePlaylist(_) => "search",
+            Route::Podcasts | Route::Podcast(_) => "podcasts",
             Route::Channel(_) => "channel",
             Route::Watch(_) => "watch",
             Route::History => "history",
+            Route::Downloads => "downloads",
+            Route::Notes => "notes",
             Route::Stats => "stats",
-            Route::Settings => "settings",
+            Route::Settings | Route::SignIn => "settings",
         }
     }
 
@@ -71,10 +86,11 @@ impl Route {
     /// the top instead of inheriting the previous page's scroll offset.
     fn scroll_key(&self) -> String {
         match self {
-            Route::Search(query, page) => format!("search:{query}:{page}"),
+            Route::Search(query) => format!("search:{query}"),
             Route::Channel(id) => format!("channel:{id}"),
             Route::Playlist(id) => format!("playlist:{id}"),
             Route::RemotePlaylist(id) => format!("remote-playlist:{id}"),
+            Route::Podcast(id) => format!("podcast:{id}"),
             Route::Watch(id) => format!("watch:{id}"),
             other => other.nav_key().to_string(),
         }
@@ -109,40 +125,500 @@ fn loaded<T>(result: Result<T, String>) -> Load<T> {
 }
 
 enum Msg {
-    Trending(Result<Vec<VideoCard>, String>),
-    Search(String, u32, Result<SearchResults, String>),
+    Search(String, Result<SearchPage, String>),
+    SearchMore(String, Page<VideoCard>),
     Suggestions(String, (Vec<String>, Vec<ChannelCard>)),
-    RemotePlaylist(String, Result<RemotePlaylist, String>),
+    RemotePlaylist(u64, Result<PlaylistPage, String>),
+    RemotePlaylistMore(u64, Result<Page<VideoCard>, String>),
     Summary(String, Result<String, String>),
     Sponsor(String, Result<Vec<crate::sponsor::Segment>, String>),
     Recommendations(Vec<String>),
     AiTest(Result<String, String>),
-    Stream(String, u32, Result<Resolved, String>),
-    Feed(Result<Vec<VideoCard>, String>),
-    Channel(String, Result<ChannelSummary, String>),
-    ChannelMore(String, Vec<VideoCard>),
-    Detail(String, u64, Result<Box<VideoDetail>, String>),
+    Stream(String, u32, Result<Resolved, stream::NoStream>),
+    /// What some of the channels of a feed refresh answered.
+    FeedBatch(Vec<(String, Result<ChannelFeed, String>)>),
+    /// The feed refresh ended. True when YouTube turned it away.
+    FeedDone(bool),
+    /// The answer to the podcast search with this number. More of the same
+    /// search comes as `PodcastSearchMore`.
+    PodcastSearch(u64, Result<Page<PodcastCard>, String>),
+    PodcastSearchMore(u64, Result<Page<PodcastCard>, String>),
+    /// What some of the podcasts of an episodes refresh answered.
+    PodcastBatch(Vec<(String, Result<PodcastFeed, String>)>),
+    /// The episodes refresh ended. True when YouTube turned it away.
+    PodcastDone(bool),
+    Channel(String, Result<ChannelPage, String>),
+    ChannelMore(String, Page<VideoCard>),
+    /// The podcasts of this channel's Podcasts tab.
+    ChannelPodcasts(String, Result<Vec<PodcastCard>, String>),
+    /// A watch page that came back from YouTube, for a hover or for an open.
+    /// It is kept for the next open, and shown when an open is waiting for it.
+    DetailFetched(String, Result<Box<Watch>, String>),
+    Detail(String, u64, Result<Box<Watch>, String>),
     Description(String, u64, Result<Box<VideoDetail>, String>),
+    /// A page of the comments under a video, or of the replies to the comment
+    /// whose id comes second, with the token it was asked for. The page is
+    /// `None` when comments are turned off.
+    Comments(String, Option<String>, String, Result<Option<Page<Comment>>, String>),
     SubAvatar(String, Option<String>),
+    /// The avatar backfill ended. True when YouTube turned it away.
+    AvatarsDone(bool),
     Sync(Result<SyncReport, String>),
-    UpdateCheck(Result<Option<Release>, String>),
+    /// An action of the Library card ended. `None` when its file dialog was
+    /// closed without a file; otherwise the line to show, or why it failed.
+    Library(LibraryJob, Option<Result<String, String>>),
+    /// What `YouTube::sign_in` answered for the cookies of the sign-in view.
+    /// Which attempt asked, and what YouTube said to its cookies. Nothing is
+    /// stored until the app takes the answer.
+    SignedIn(u64, Result<rusttube_youtube::VerifiedSignIn, String>),
+    /// The import from the YouTube account started this step.
+    AccountImportStep(account_import::Step),
+    /// The import from the YouTube account ended.
+    AccountImported(account_import::Report),
+    /// The sign-in view's profile folder was deleted, or why it was not.
+    SignInProfileRemoved(Result<(), String>),
+    /// What the worker of the download with this row id reports.
+    Download(i64, downloads::Event),
+    /// The folder chosen for downloads, or `None` when the dialog was closed
+    /// without one.
+    DownloadFolder(Option<PathBuf>),
+    UpdateCheck(Result<update::Found, String>),
     UpdateInstalled(Release, Result<(), String>),
     UpdateDownloaded(Release, Result<PathBuf, String>),
 }
 
+/// A list of comments that arrives a page at a time: the comments under a
+/// video, or the replies to one of them.
+#[derive(Default)]
+struct CommentList {
+    items: Vec<Comment>,
+    /// The token of the next page; `None` once every comment is here.
+    next: Option<String>,
+    /// The next page was asked for and has not arrived.
+    loading: bool,
+    /// Why the next page did not arrive. Asking again uses the same token.
+    failed: Option<String>,
+}
+
+impl CommentList {
+    /// A list whose first page is behind `token`.
+    fn starting(token: String) -> Self {
+        Self { next: Some(token), ..Default::default() }
+    }
+
+    /// The token to send now: the list has a next page and is not already
+    /// waiting for it.
+    fn ask(&mut self) -> Option<String> {
+        if self.loading {
+            return None;
+        }
+        let token = self.next.clone()?;
+        self.loading = true;
+        self.failed = None;
+        Some(token)
+    }
+
+    /// Takes the answer to `token`. One the list is not waiting for is
+    /// dropped: when a video is opened again while its comments load, the
+    /// answer to the first request is still on its way.
+    fn receive(&mut self, token: &str, result: Result<Page<Comment>, String>) {
+        if !self.loading || self.next.as_deref() != Some(token) {
+            return;
+        }
+        self.loading = false;
+        match result {
+            Ok(page) => {
+                self.items.extend(page.items);
+                self.next = page.next;
+            }
+            Err(error) => self.failed = Some(error),
+        }
+    }
+}
+
+/// How long a watch page that was fetched answers the next open from memory.
+const DETAIL_LIFETIME: Duration = Duration::from_secs(5 * 60);
+/// The most watch pages kept at once. Resting on one video after another
+/// across a long list replaces the oldest instead of growing without end.
+const DETAIL_CAP: usize = 32;
+
+/// The watch pages fetched in the last few minutes, and the ones being
+/// fetched now. Resting the pointer on a video fetches its page, so opening
+/// it shortly after is answered from here and YouTube is asked once. The
+/// clock is an argument so the rules can be tested without waiting.
+#[derive(Default)]
+struct DetailCache {
+    kept: HashMap<String, (Instant, Watch)>,
+    in_flight: HashSet<String>,
+}
+
+impl DetailCache {
+    /// The page kept for a video, while it is younger than five minutes.
+    fn get(&self, id: &str, now: Instant) -> Option<&Watch> {
+        let (stored, watch) = self.kept.get(id)?;
+        (now.duration_since(*stored) < DETAIL_LIFETIME).then_some(watch)
+    }
+
+    /// Whether to fetch a video's page now: no fresh one is kept and none is
+    /// on its way. A caller told yes owes a `store` or a `release`.
+    fn claim(&mut self, id: &str, now: Instant) -> bool {
+        self.get(id, now).is_none() && self.in_flight.insert(id.to_string())
+    }
+
+    /// Keeps the page a fetch brought back, in place of the oldest one when
+    /// the cache is full.
+    fn store(&mut self, id: &str, watch: Watch, now: Instant) {
+        self.in_flight.remove(id);
+        self.kept.remove(id);
+        // A stream or premiere that has not started will start while a kept
+        // page still says it has not, and an open would stop it for that.
+        if watch.upcoming {
+            return;
+        }
+        if self.kept.len() >= DETAIL_CAP {
+            let oldest = self.kept.iter().min_by_key(|(_, (stored, _))| *stored).map(|(id, _)| id.clone());
+            if let Some(oldest) = oldest {
+                self.kept.remove(&oldest);
+            }
+        }
+        self.kept.insert(id.to_string(), (now, watch));
+    }
+
+    /// Ends a fetch that failed. Nothing is kept, so the next ask fetches.
+    fn release(&mut self, id: &str) {
+        self.in_flight.remove(id);
+    }
+}
+
+/// The tabs of the Settings page, in the order they are shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsTab {
+    Playback,
+    Interface,
+    Views,
+    Account,
+    Library,
+    Ai,
+}
+
+impl SettingsTab {
+    const ALL: [SettingsTab; 6] =
+        [Self::Playback, Self::Interface, Self::Views, Self::Account, Self::Library, Self::Ai];
+
+    /// The name `RUSTTUBE_START=settings:<id>` uses.
+    fn id(self) -> &'static str {
+        match self {
+            Self::Playback => "playback",
+            Self::Interface => "interface",
+            Self::Views => "views",
+            Self::Account => "account",
+            Self::Library => "library",
+            Self::Ai => "ai",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tab| tab.id() == id)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Playback => "Playback",
+            Self::Interface => "Interface",
+            Self::Views => "Views",
+            Self::Account => "Account",
+            Self::Library => "Library",
+            Self::Ai => "AI summaries",
+        }
+    }
+
+    /// Whether the tab holds settings that wait for "Save settings". The
+    /// Account and Views tabs act at once, so they have no Save action.
+    fn shows_save(self) -> bool {
+        !matches!(self, Self::Account | Self::Views)
+    }
+}
+
+/// A switch of the Views tab: a part of a page that can be left out. Each
+/// acts at once and syncs like the other interface preferences.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewSwitch {
+    /// The watch page's column of related videos.
+    UpNext,
+    /// The watch page's description box.
+    Description,
+    /// The watch page's comments, and the request for them.
+    Comments,
+    /// The titles under the search results' thumbnails.
+    SearchTitles,
+}
+
+impl ViewSwitch {
+    const ALL: [ViewSwitch; 4] = [Self::UpNext, Self::Description, Self::Comments, Self::SearchTitles];
+
+    /// The settings key. "0" stores off; anything else, or nothing, is the
+    /// default.
+    fn key(self) -> &'static str {
+        match self {
+            Self::UpNext => "view_watch_up_next",
+            Self::Description => "view_watch_description",
+            Self::Comments => "view_watch_comments",
+            Self::SearchTitles => "view_search_titles",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::UpNext => "Up next",
+            Self::Description => "Description",
+            Self::Comments => "Comments",
+            Self::SearchTitles => "Video titles",
+        }
+    }
+
+    /// Every part is shown until it is turned off.
+    fn default_on(self) -> bool {
+        true
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// One card of the Views tab: a page and the parts of it that can be left
+/// out. A new page is a new entry here, not a new layout.
+struct ViewCard {
+    title: &'static str,
+    help: &'static str,
+    switches: &'static [ViewSwitch],
+}
+
+const VIEW_CARDS: &[ViewCard] = &[
+    ViewCard {
+        title: "Watch page",
+        help: "Turn a part off and the page closes up around what is left. Autoplay, the queue and Next keep working without Up next; comments that are off are never fetched.",
+        switches: &[ViewSwitch::UpNext, ViewSwitch::Description, ViewSwitch::Comments],
+    },
+    ViewCard {
+        title: "Search results",
+        help: "Without titles a result shows its picture, length and channel; hover the picture to read its title.",
+        switches: &[ViewSwitch::SearchTitles],
+    },
+];
+
+/// Which parts of the pages are shown, as the Views tab set them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ViewPrefs {
+    on: [bool; ViewSwitch::ALL.len()],
+}
+
+impl Default for ViewPrefs {
+    fn default() -> Self {
+        let mut on = [true; ViewSwitch::ALL.len()];
+        for switch in ViewSwitch::ALL {
+            on[switch.index()] = switch.default_on();
+        }
+        Self { on }
+    }
+}
+
+impl ViewPrefs {
+    fn read(conn: &Connection) -> Self {
+        let mut prefs = Self::default();
+        for switch in ViewSwitch::ALL {
+            if let Some(value) = db::get_setting(conn, switch.key()) {
+                prefs.set(switch, value.trim() != "0");
+            }
+        }
+        prefs
+    }
+
+    fn shows(&self, switch: ViewSwitch) -> bool {
+        self.on[switch.index()]
+    }
+
+    fn set(&mut self, switch: ViewSwitch, on: bool) {
+        self.on[switch.index()] = on;
+    }
+
+    /// Whether a grid card carries its title. Only the search results can
+    /// lose theirs; every other grid keeps them.
+    fn grid_titles(&self, grid: Grid) -> bool {
+        match grid {
+            Grid::Search => self.shows(ViewSwitch::SearchTitles),
+            Grid::Other => true,
+        }
+    }
+}
+
+/// Which page a video grid is on, for what the Views tab changes in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Grid {
+    Search,
+    Other,
+}
+
+/// Whether the first page of a video's comments should be asked for now:
+/// the comments are shown, the list has a first page, and nothing has been
+/// asked for or has failed yet. With comments off no request is made, and
+/// turning them on asks then.
+fn first_comments_due(show: bool, list: Option<&CommentList>) -> bool {
+    show && list.is_some_and(|list| {
+        list.items.is_empty() && !list.loading && list.failed.is_none() && list.next.is_some()
+    })
+}
+
+/// How wide the bookmark's menu is, and how tall its list of playlists may
+/// grow before it scrolls.
+const BOOKMARK_MENU_WIDTH: f32 = 360.0;
+const BOOKMARK_PLAYLISTS_HEIGHT: f32 = 280.0;
+/// The height under that list: the new-playlist field and the space above it.
+const BOOKMARK_NEW_PLAYLIST_HEIGHT: f32 = 50.0;
+/// What egui's popup frame, its margin and hairline, adds around a menu's
+/// own content, in each direction together.
+const POPUP_FRAME_ALLOWANCE: f32 = 14.0;
+/// The bookmark's menu at its least: the heading, the video's title, the two
+/// rows, the Playlists heading, one playlist and the new-playlist field,
+/// popup frame included. Below this the title line goes first.
+const BOOKMARK_MENU_MIN_HEIGHT: f32 = 300.0;
+/// The menu's whole width on screen: its content, its margin and egui's frame.
+const BOOKMARK_MENU_OUTER_WIDTH: f32 = BOOKMARK_MENU_WIDTH + 34.0;
+/// The space a menu keeps from what it opens from: the control bar, the
+/// button or the point that was right-clicked.
+const MENU_CLEARANCE: f32 = 8.0;
+
+/// Where the bookmark's menu opens, and the most height it may take.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MenuPlace {
+    align: egui::RectAlign,
+    /// From the button to the menu's near edge.
+    gap: f32,
+    /// The height left for the menu's content, the popup frame taken off.
+    room: f32,
+}
+
+/// How tall the bookmark menu's list of playlists is drawn, given the height
+/// `left` under its heading once the field below has its share: never taller
+/// than its most and never more than is left, so the field under it stays on
+/// screen. The menu is placed so that a row fits; in a window too small for
+/// that the list scrolls in what there is.
+fn playlist_list_height(left: f32) -> f32 {
+    left.min(BOOKMARK_PLAYLISTS_HEIGHT).max(0.0)
+}
+
+/// Where the bookmark's menu goes inside `area`, the page below the top bar.
+/// It keeps clear of `clear_of` (the control bar, or the button itself, or
+/// the point right-clicked) and is aligned to `button`. It opens above when
+/// the menu at its least fits there, as from a player's bar at the bottom
+/// of a large window; otherwise on the side with more room, as from a short
+/// player at the top of a small one. Its right edge lines up with the
+/// button's unless that would take it past the page's left edge.
+fn bookmark_menu_place(area: Rect, clear_of: Rect, button: Rect) -> MenuPlace {
+    let above = clear_of.top() - area.top() - MENU_CLEARANCE;
+    let below = area.bottom() - clear_of.bottom() - MENU_CLEARANCE;
+    let up = above >= BOOKMARK_MENU_MIN_HEIGHT || above >= below;
+    let end = button.right() - BOOKMARK_MENU_OUTER_WIDTH >= area.left()
+        || button.left() + BOOKMARK_MENU_OUTER_WIDTH > area.right();
+    let align = match (up, end) {
+        (true, true) => egui::RectAlign::TOP_END,
+        (true, false) => egui::RectAlign::TOP_START,
+        (false, true) => egui::RectAlign::BOTTOM_END,
+        (false, false) => egui::RectAlign::BOTTOM_START,
+    };
+    let (gap, room) = if up {
+        (button.top() - clear_of.top() + MENU_CLEARANCE, above)
+    } else {
+        (clear_of.bottom() - button.bottom() + MENU_CLEARANCE, below)
+    };
+    MenuPlace { align, gap, room: (room - POPUP_FRAME_ALLOWANCE).max(0.0) }
+}
+
+/// The playlists listed in the bookmark's menu for one video, and whether
+/// the video is in each, with the pass they were last shown on.
+struct MenuPlaylists {
+    video_id: String,
+    pass: u64,
+    rows: Vec<(db::Playlist, bool)>,
+}
+
+/// Puts a video in a local playlist.
+fn add_card_to_playlist(conn: &Connection, playlist_id: &str, card: &VideoCard) -> rusqlite::Result<()> {
+    db::add_to_playlist(
+        conn,
+        playlist_id,
+        &card.id,
+        &card.title,
+        &card.channel_id,
+        &card.channel_name,
+        card.duration,
+    )
+}
+
+/// Saves or unsaves a video in the local library and keeps the in-memory set
+/// of saved ids in step, so cards learn their state without a query each.
+/// Nothing leaves the machine. Returns whether the video is now saved.
+fn store_saved(
+    conn: &Connection,
+    ids: &mut HashSet<String>,
+    card: &VideoCard,
+    save: bool,
+) -> Result<bool, String> {
+    let saved = db::set_saved(
+        conn,
+        &card.id,
+        &card.title,
+        &card.channel_id,
+        &card.channel_name,
+        card.duration,
+        save,
+    )
+    .map_err(|err| err.to_string())?;
+    if saved {
+        ids.insert(card.id.clone());
+    } else {
+        ids.remove(&card.id);
+    }
+    Ok(saved)
+}
+
+/// What sent the user to Settings, for the tab the page opens on. The sidebar
+/// is not one of these: it opens the tab last on show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsLink {
+    /// The sync chip in the top bar.
+    Sync,
+    /// The Update pill in the top bar.
+    Update,
+    /// The watch page's AI summary line and its errors.
+    AiSummaries,
+    /// The way back from the sign-in page.
+    Account,
+}
+
+impl SettingsLink {
+    fn tab(self) -> SettingsTab {
+        match self {
+            Self::Sync | Self::Update => SettingsTab::Library,
+            Self::AiSummaries => SettingsTab::Ai,
+            Self::Account => SettingsTab::Account,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct SettingsDraft {
-    region: String,
-    api_base: String,
     playback: String,
     wide_player: bool,
     playback_speed: f32,
     quality: String,
     previews: bool,
     mpv_path: String,
-    api_current: String,
     history_enabled: bool,
     ai_enabled: bool,
+    /// Whose API summaries are asked of. The model and the key below are
+    /// that provider's; the endpoint is the custom provider's.
+    ai_provider: crate::summary::Provider,
     ai_endpoint: String,
     ai_model: String,
     ai_key: String,
@@ -166,6 +642,7 @@ struct SettingsDraft {
     rclone_remotes: Vec<String>,
     auto_update: bool,
     sidebar_hover: bool,
+    top_bar_pinned: bool,
     watch_zoom: bool,
     anim_speed: String,
     icon_skin: String,
@@ -183,6 +660,9 @@ struct OpenAnim {
     /// The best still available at the click: maxres when it was prefetched,
     /// otherwise the card's 320 px thumb.
     texture: egui::TextureHandle,
+    /// This opening started the playback, rather than finding the video
+    /// already playing, so cancelling it stops what it started.
+    started_playback: bool,
 }
 
 /// Leaving a video: the player shrinks back toward the card that opened it
@@ -200,13 +680,231 @@ struct CloseAnim {
 const SIDEBAR_HOT_ZONE: f32 = 24.0;
 /// Sidebar slide duration at normal speed, in seconds.
 const SIDEBAR_DURATION: f32 = 0.26;
-/// How close to the end of a channel grid triggers the next page, in pixels.
+/// How close to the end of a channel or search grid triggers the next page,
+/// in pixels.
 const CHANNEL_PREFETCH_DISTANCE: f32 = 900.0;
-/// Safety cap: a broken instance that always returns a full page should not
-/// keep the client fetching forever.
-const CHANNEL_PAGE_LIMIT: u32 = 25;
 /// Duration of the thumbnail-to-player expand.
 const REVEAL_DURATION: f32 = 0.32;
+/// How many videos the Subscriptions page shows.
+const FEED_LIMIT: i64 = 200;
+/// How many channels of a feed refresh answer before the page is drawn again.
+const FEED_BATCH: usize = 20;
+/// How many channels have their RSS feeds asked for at once. Each is two
+/// requests, so eight are in flight.
+const FEED_RSS_CHANNELS: usize = 4;
+/// How many Videos tabs are asked for at once, by the feed refresh and by the
+/// avatar backfill each. One is thirty times the size of a feed.
+const FEED_TAB_CHANNELS: usize = 3;
+/// How long nothing is refreshed after YouTube turned a refresh away.
+const FEED_COOLDOWN_MS: i64 = 30 * 60_000;
+/// The setting that holds when that pause ends. It stays on this device, and
+/// the podcast episodes refresh keeps to it too, so that the two feeds
+/// together never ask YouTube more than one of them would.
+const FEED_COOLDOWN_KEY: &str = "feed_cooldown_until";
+/// The setting behind "Play as me when YouTube asks for a sign-in".
+const ACCOUNT_PLAYBACK_KEY: &str = "account_playback";
+/// How long hovers ask YouTube for no streams after it asked for a sign-in.
+const BOT_CHECK_PAUSE: Duration = Duration::from_secs(30 * 60);
+
+/// What the user reads when YouTube asks for a sign-in and the video cannot
+/// be asked for as them: they are not signed in, or have turned that off.
+fn bot_check_message(signed_in: bool) -> &'static str {
+    if signed_in {
+        "YouTube is asking this network to sign in before it plays videos. Turn on \u{201c}Play as me when YouTube asks for a sign-in\u{201d} under Settings > Account, or try again later."
+    } else {
+        "YouTube is asking this network to sign in before it plays videos. Sign in under Settings > Account, or try again later."
+    }
+}
+
+/// How many episodes the New episodes tab of the Podcasts page shows.
+const PODCAST_FEED_LIMIT: i64 = 120;
+/// How many podcasts have their episodes asked for at once. Each is one RSS
+/// request, or a playlist page when the feed fails.
+const PODCAST_FETCHES: usize = 3;
+
+/// The tabs of the Podcasts page, in the order of the row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PodcastTab {
+    Episodes,
+    Following,
+    Search,
+}
+
+impl PodcastTab {
+    const ALL: [PodcastTab; 3] = [PodcastTab::Episodes, PodcastTab::Following, PodcastTab::Search];
+
+    fn label(self) -> &'static str {
+        match self {
+            PodcastTab::Episodes => "New episodes",
+            PodcastTab::Following => "Following",
+            PodcastTab::Search => "Search",
+        }
+    }
+}
+
+/// The tabs of a channel's page. A channel without podcasts has no tab row
+/// and shows its videos.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ChannelTab {
+    #[default]
+    Videos,
+    Podcasts,
+}
+
+impl ChannelTab {
+    const ALL: [ChannelTab; 2] = [ChannelTab::Videos, ChannelTab::Podcasts];
+
+    fn label(self) -> &'static str {
+        match self {
+            ChannelTab::Videos => "Videos",
+            ChannelTab::Podcasts => "Podcasts",
+        }
+    }
+}
+
+/// Which podcasts an episodes refresh asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PodcastRefresh {
+    /// Those not asked in the last half hour: opening the page.
+    Stale,
+    /// Those never asked: a new follow, or ones that arrived by sync.
+    Missing,
+    /// Every followed one: the Refresh button.
+    All,
+}
+
+/// The podcast search of the Podcasts page: its own field and results,
+/// never mixed with the app's search, kept while the app runs.
+#[derive(Default)]
+struct PodcastSearch {
+    input: String,
+    /// The query the results are for.
+    query: String,
+    results: Vec<PodcastCard>,
+    /// Where more results are; `None` at the end.
+    next: Option<String>,
+    /// The number of the search that is running; answers to an older one are
+    /// dropped.
+    request: u64,
+    /// The first page is on its way.
+    loading: bool,
+    /// More results are on their way.
+    more_loading: bool,
+    /// Why the search, or the last Load more, failed.
+    failed: Option<String>,
+    /// The field takes the keyboard on its next frame.
+    focus: bool,
+}
+
+/// Which channels a feed refresh asks. "Followed" means subscribed to or in
+/// one of the page's tabs.
+#[derive(Clone, PartialEq)]
+enum FeedRefresh {
+    /// Those not asked in the last half hour: opening the page.
+    Stale,
+    /// Those never asked: a new subscription or tab channel, or ones that
+    /// arrived by sync.
+    Missing,
+    /// Every followed one: the refresh button on "All".
+    All,
+    /// The channels of one tab: the refresh button on that tab.
+    Tab(String),
+}
+
+/// The device-local setting that remembers the Subscriptions tab last shown.
+/// Not synced: each device keeps its own place.
+const FEED_TAB_KEY: &str = "feed_tab";
+/// The height of a row of the tab editor's channel list, which draws only the
+/// rows in view.
+const TAB_PICKER_ROW: f32 = 30.0;
+
+/// A tab name being typed: the "+" of the tab row, a rename, or "New tab…"
+/// in a channel's menu.
+#[derive(Default)]
+struct TabNameField {
+    text: String,
+    /// Why the last name was refused.
+    error: Option<String>,
+    /// The field takes the keyboard on its next frame.
+    focus: bool,
+}
+
+impl TabNameField {
+    fn focused(text: &str) -> Self {
+        TabNameField { text: text.to_string(), error: None, focus: true }
+    }
+}
+
+/// One channel of the tab editor's list.
+#[derive(Clone, Debug, PartialEq)]
+struct PickerRow {
+    channel_id: String,
+    name: String,
+    avatar: String,
+    /// The name in lower case, for the filter, worked out once.
+    key: String,
+    subscribed: bool,
+    inside: bool,
+}
+
+/// The editor of one tab: its name, its place, deleting it, and its channels.
+/// The list is read when the editor opens and filtered in memory, so typing
+/// in the filter asks the database nothing.
+struct TabEditor {
+    tab_id: String,
+    rename: TabNameField,
+    /// Delete was pressed once; the next press deletes.
+    confirm_delete: bool,
+    filter: String,
+    rows: Vec<PickerRow>,
+    /// The rows the filter lets through, as indices into `rows`.
+    shown: Vec<usize>,
+}
+
+/// The editor of what "All" shows: every subscription with a tick, where a
+/// tick means shown. Read and filtered as the tab editor's list is.
+struct AllEditor {
+    filter: String,
+    rows: Vec<PickerRow>,
+    /// The rows the filter lets through, as indices into `rows`.
+    shown: Vec<usize>,
+}
+
+/// What a button of the Library card does.
+#[derive(Clone, Copy)]
+enum LibraryJob {
+    /// Follow the channels of a Google Takeout export.
+    Takeout,
+    /// Write the library to a file.
+    Export,
+    /// Merge a library file into this install.
+    Import,
+}
+
+/// A download that has a worker.
+struct RunningDownload {
+    handle: downloads::Handle,
+    /// The last progress line; `None` until yt-dlp has written one.
+    progress: Option<downloads::Progress>,
+    /// Cancel was clicked, and the worker has not said it is done yet.
+    cancelling: bool,
+}
+
+/// How long the window may take to go fullscreen before the app fills the
+/// monitor itself.
+const FULLSCREEN_FALLBACK_AFTER: Duration = Duration::from_secs(2);
+
+/// The room "10:00 / 10:00" takes in the player's controls; with less, the
+/// clock shows the time without the length.
+const HUD_CLOCK_WIDTH: f32 = 84.0;
+
+/// How long the pointer rests over a fullscreen video before it hides.
+const CURSOR_HIDE_AFTER: Duration = Duration::from_millis(1500);
+
+/// The player's controls show the volume rail beside the mute button from
+/// this width; narrower, the clock needs the room.
+const HUD_VOLUME_WIDTH: f32 = 420.0;
+
 /// How quickly the top bar slides in and out. It is chrome rather than a page,
 /// so it moves faster than the sidebar slide.
 const CHROME_DURATION: f32 = 0.16;
@@ -235,6 +933,8 @@ enum UpdateState {
     Idle,
     Checking,
     Current,
+    /// GitHub shows no release, so there is nothing to compare this copy with.
+    Unpublished,
     Available(Release),
     Installing,
     Downloading,
@@ -463,6 +1163,7 @@ struct Backend {
 }
 
 impl Backend {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         mode: PlaybackMode,
         volume: i32,
@@ -471,10 +1172,11 @@ impl Backend {
         quality: Quality,
         mpv: PathBuf,
         ctx: egui::Context,
+        hardware_decoding: crate::embed::HardwareDecoding,
     ) -> Self {
         let mut backend = Self {
             mode,
-            embedded: crate::embed::Player::new(volume, ctx),
+            embedded: crate::embed::Player::new(volume, ctx, hardware_decoding),
             external: None,
             mpv,
             speed: speed.clamp(0.25, 4.0),
@@ -652,6 +1354,12 @@ impl Backend {
         }
     }
 
+    /// Only the built-in player has the setting; a separate mpv window keeps
+    /// its own `--hwdec`.
+    fn set_hardware_decoding(&mut self, setting: crate::embed::HardwareDecoding) {
+        self.embedded.set_hardware_decoding(setting);
+    }
+
     fn set_speed(&mut self, speed: f64) {
         self.speed = speed.clamp(0.25, 4.0);
         self.embedded.set_speed(self.speed);
@@ -704,6 +1412,12 @@ impl Backend {
             self.embedded.paint(ui, rect);
         }
     }
+
+    fn paint_with_radius(&self, ui: &egui::Ui, rect: Rect, radius: f32) {
+        if !self.is_external() {
+            self.embedded.paint_with_radius(ui, rect, radius);
+        }
+    }
 }
 
 pub struct App {
@@ -712,7 +1426,7 @@ pub struct App {
     rx: Receiver<Msg>,
     ctx: egui::Context,
     db: Arc<Mutex<Connection>>,
-    api: Api,
+    youtube: YouTube,
     device: String,
     db_path: PathBuf,
     thumbs: Thumbs,
@@ -720,12 +1434,25 @@ pub struct App {
     preview: crate::embed::Player,
     streams: Streams,
     pending_play: Option<PendingPlay>,
-    hover_card: Option<(String, Instant)>,
-    hover_now: Option<(String, bool, f64)>,
+    /// The card the last playback was started from. The watch page draws from
+    /// it until the details arrive, so a video opens the same way from every
+    /// list, including ones `find_card` does not search.
+    opened: Option<VideoCard>,
+    /// The video the pointer rests on, since when, and whether its watch
+    /// page was asked for: once per rest, so a fetch that fails is not sent
+    /// again on every frame.
+    hover_card: Option<(String, Instant, bool)>,
+    /// The video under the pointer in this frame, whether it is live, and
+    /// where its preview starts when the pointer is on its thumbnail.
+    hover_now: Option<(String, bool, Option<f64>)>,
+    /// Watch pages fetched on hover or on open, kept for five minutes.
+    details: DetailCache,
     preview_id: Option<String>,
-    /// Channels we already asked the API for a missing subscription avatar,
-    /// so a failing request never retries every frame.
+    /// Channels the avatar backfill already asked about, so one that has no
+    /// avatar to give is asked once per launch.
     avatar_requests: HashSet<String>,
+    /// The avatar backfill is running. Only one runs at a time.
+    avatar_backfill: bool,
     /// Hover prefetch runs at most once per video. Failed attempts are retried
     /// only when the user clicks, never every frame.
     prefetched: HashSet<(String, u32)>,
@@ -736,11 +1463,68 @@ pub struct App {
     route: Route,
     stack: Vec<Route>,
     forward_stack: Vec<Route>,
-    trending: Load<Vec<VideoCard>>,
+    /// The newest cached videos of the subscribed channels. Idle until the
+    /// cache is first read; never loading or failed, because it is not fetched.
     feed: Load<Vec<VideoCard>>,
+    /// A feed refresh is running. Only one runs at a time.
+    feed_refreshing: bool,
+    /// A subscription changed while a refresh was running, so the channels
+    /// without a cache are asked when it ends.
+    feed_again: bool,
+    /// How many channels the running refresh asks, and how many failed so far.
+    feed_asked: usize,
+    feed_failed: usize,
+    /// What the last refresh left to say, shown above the feed.
+    feed_note: Option<String>,
+    /// The Subscriptions page's own tabs, in the order of the row. Read at
+    /// launch and whenever a tab or the library changes.
+    feed_tabs: Vec<db::FeedTab>,
+    /// The tab the page shows; `None` is "All". Remembered on this device.
+    feed_tab: Option<String>,
+    /// How many channels the shown tab has; 0 on "All". Read with the feed.
+    feed_tab_size: usize,
+    /// The "+" field of the tab row, while it is open.
+    new_tab: Option<TabNameField>,
+    /// The editor of the shown tab, while it is open.
+    tab_editor: Option<TabEditor>,
+    /// The subscriptions left out of "All". Read with the subscriptions.
+    feed_hidden: HashSet<String>,
+    /// The editor of what "All" shows, while it is open.
+    all_editor: Option<AllEditor>,
+    /// The tabs the open channel page's channel is in, read once per channel
+    /// and kept in step by the Add to tab menu.
+    channel_tabs: Option<(String, HashSet<String>)>,
+    /// The name typed under "New tab…" in a channel's Add to tab menu.
+    channel_tab_name: Option<TabNameField>,
+    /// The tab the Podcasts page shows. Kept while the app runs.
+    podcast_tab: PodcastTab,
+    /// The podcasts followed, newest follow first. Read at launch and when a
+    /// follow or the library changes.
+    podcasts: Vec<db::Podcast>,
+    /// The ids of `podcasts`, so a Follow button knows its state without a
+    /// query each frame.
+    podcast_ids: HashSet<String>,
+    /// The cached episodes of the followed podcasts, newest first. Never
+    /// loading or failed: it is read from the cache, not fetched.
+    podcast_feed: Load<Vec<VideoCard>>,
+    /// An episodes refresh is running. Only one runs at a time, and none
+    /// while the subscriptions feed refreshes.
+    podcast_refreshing: bool,
+    /// A podcast was followed while a refresh ran; it is asked when that ends.
+    podcast_again: bool,
+    /// How many podcasts the running refresh asks, and how many failed so far.
+    podcast_asked: usize,
+    podcast_failed: usize,
+    /// What the last episodes refresh left to say.
+    podcast_note: Option<String>,
+    podcast_search: PodcastSearch,
+    /// The podcast whose Unfollow was pressed once; a second press unfollows.
+    unfollow_armed: Option<String>,
     search: Load<SearchResults>,
     search_query: String,
-    search_page: u32,
+    /// The token that loads more videos for this search; `None` at the end.
+    search_next: Option<String>,
+    search_more_loading: bool,
     search_rect: Option<Rect>,
     /// 0–1 reveal of the whole top bar, which is chrome: it only shows up
     /// while the pointer is near the top of the window.
@@ -748,6 +1532,9 @@ pub struct App {
     topbar_from: f32,
     topbar_to: f32,
     topbar_started: Instant,
+    /// Setting: keep the top bar and the window buttons shown instead of
+    /// hiding them until the pointer comes near.
+    top_bar_pinned: bool,
     /// Whether the search field had the keyboard last frame; the bar must not
     /// slide away from someone who is typing in it.
     search_focused: bool,
@@ -765,11 +1552,26 @@ pub struct App {
     channel: Load<ChannelSummary>,
     channel_id: String,
     channel_videos: Vec<VideoCard>,
-    channel_page: u32,
+    /// The token that loads older uploads; `None` once the channel has no more.
+    channel_next: Option<String>,
     detail: Load<VideoDetail>,
+    /// YouTube's own chapter list for the video in `detail`; empty when it
+    /// has none.
+    detail_chapters: Vec<Chapter>,
+    /// The video in `detail` is a stream or premiere that has not started.
+    detail_upcoming: bool,
     detail_id: String,
     detail_request: u64,
     description: Load<String>,
+    /// The comments under the video `comments_for`, the one whose watch page
+    /// arrived last. `None` when they are turned off, or when the page could
+    /// not say, which `comments_changed` tells apart.
+    comments: Option<CommentList>,
+    /// The watch page had no comments section that could be read.
+    comments_changed: bool,
+    comments_for: String,
+    /// The replies the user opened, by the id of the comment they answer.
+    replies: HashMap<String, CommentList>,
     history: Load<Vec<HistoryEntry>>,
     stats: Load<StatsOverview>,
     saved: Load<Vec<db::SavedEntry>>,
@@ -777,14 +1579,53 @@ pub struct App {
     playlist_items: Load<Vec<db::PlaylistItem>>,
     playlist_id: String,
     new_playlist_name: String,
-    playlist_picker: bool,
+    /// The playlists the bookmark's menu lists, read when it opens.
+    menu_playlists: Option<MenuPlaylists>,
     delete_playlist_armed: Option<String>,
     subs: Vec<Subscription>,
     skins: Vec<t::SkinInfo>,
 
     settings: SettingsDraft,
+    /// The Settings tab on show. Kept while the app runs, not across restarts.
+    settings_tab: SettingsTab,
     sync_status: SyncStatus,
     sync_busy: bool,
+    /// A Library card action is running, its file dialog included.
+    library_busy: bool,
+    /// What the last Library card action did, or why it failed.
+    library_note: Option<Result<String, String>>,
+    /// The download list as the database has it, newest first.
+    downloads: Vec<db::Download>,
+    /// The finished downloads whose file Open may hand to the system, as of
+    /// the last time the list was read.
+    openable: HashSet<i64>,
+    /// The downloads that are running, by row id.
+    running: HashMap<i64, RunningDownload>,
+    /// Where finished downloads go. Stays on this device.
+    download_folder: PathBuf,
+    /// The dialog that chooses the download folder is open.
+    folder_picking: bool,
+    /// Where ffmpeg is. The outer `None` means it has not been looked for in
+    /// this session.
+    ffmpeg: Option<Option<PathBuf>>,
+    /// Live streams the user opens are resolved through Streamlink when it is
+    /// installed. Stays on this device.
+    streamlink_enabled: bool,
+    /// The user's setting: a video they open may be asked for with their
+    /// account when YouTube refuses to answer this network without a sign-in.
+    account_playback: bool,
+    /// Until when hovers ask YouTube for no streams, after it asked for a
+    /// sign-in. `None` when it has not, this run.
+    bot_check_until: Option<Instant>,
+    /// Where Streamlink is, for the line in Settings. The outer `None` means
+    /// it has not been looked for since Settings was last opened.
+    streamlink_found: Option<Option<PathBuf>>,
+    /// Whether the graphics card may decode video. Stays on this device,
+    /// whose graphics card it is about.
+    hardware_decoding: crate::embed::HardwareDecoding,
+    /// The playing video away from its page: where its picture goes, the
+    /// mini player and the pop-out window.
+    away: away::AwayState,
     /// Last background sync attempt, so auto-sync does not hammer the cloud
     /// client every frame.
     last_auto_sync: Instant,
@@ -793,6 +1634,14 @@ pub struct App {
     preview_enabled: bool,
     playback_menu_open: bool,
     bookmark_menu_open: bool,
+    /// The video whose card save menu is open, if any, so that its save
+    /// button stays shown while the menu is.
+    card_picker: Option<String>,
+    /// Which parts of the pages the Views tab leaves in.
+    views: ViewPrefs,
+    /// The ids in Saved, kept in step by `store_saved`, so a card knows
+    /// whether its video is saved without a query every frame.
+    saved_ids: HashSet<String>,
     scrubbing: bool,
     sidebar_visible: bool,
     /// Optional hover-to-reveal behaviour for the sidebar.
@@ -830,7 +1679,12 @@ pub struct App {
     fullscreen_restore: Option<Vec2>,
     last_pointer_move: Instant,
     channel_more_loading: bool,
-    channel_exhausted: bool,
+    /// The tab the open channel's page shows. A newly opened channel starts
+    /// on its videos.
+    channel_tab: ChannelTab,
+    /// The open channel's podcasts, asked for when its Podcasts tab is first
+    /// shown.
+    channel_podcasts: Load<Vec<PodcastCard>>,
     search_input: String,
     toast: Option<(String, Instant)>,
     clear_armed: bool,
@@ -846,24 +1700,41 @@ pub struct App {
     last_pos: f64,
     last_flush: Instant,
     attempted: Option<String>,
+    /// The video that was last started, when it is live. Its card says so,
+    /// or the player response or the watch page did afterwards: a card from
+    /// history, the saved list or the queue cannot know. A length of 0 never
+    /// means live; feed and library cards have that for ordinary videos.
+    live_id: Option<String>,
     autoplay_first: bool,
     /// Last few submitted searches, newest first. Empty queries never land here.
     recent: Vec<db::SearchEntry>,
-    /// Autocomplete terms from the instance, shown above channel matches.
+    /// Autocomplete terms from YouTube, shown above channel matches.
     suggest_terms: Vec<String>,
     remote_playlist: Load<RemotePlaylist>,
     remote_playlist_id: String,
+    remote_playlist_request: u64,
+    /// A playlist arrives a hundred videos at a time; true while the pages
+    /// after the first are still on their way.
+    remote_playlist_rest: bool,
+    /// A podcast's episodes come a page at a time when asked for, rather than
+    /// all at once: one can have a thousand. The token of the next page.
+    remote_playlist_next: Option<String>,
+    /// The next page of a podcast's episodes is on its way.
+    remote_playlist_more_loading: bool,
     summary: Load<String>,
     summary_for: String,
     summary_open: bool,
     notes: Load<Vec<db::VideoNote>>,
     notes_for: String,
     note_draft: String,
+    /// The Markdown note in the editor, on the watch page or the Notes page.
+    note: Option<NoteEditor>,
+    notes_page: NotesPage,
     /// Videos lined up to play after the current one, oldest first.
     queue: Vec<VideoCard>,
     autoplay_next: bool,
     continue_watching: Load<Vec<HistoryEntry>>,
-    chapters: Vec<crate::api::Chapter>,
+    chapters: Vec<Chapter>,
     chapters_for: String,
     sponsor: HashMap<String, Load<Vec<crate::sponsor::Segment>>>,
     sleep_deadline: Option<Instant>,
@@ -876,6 +1747,55 @@ pub struct App {
     recommended_pending: bool,
     gamepad: Option<gilrs::Gilrs>,
     ai_test: Load<String>,
+    /// Whose YouTube the app shows: what the session folder held at launch,
+    /// as signing in and out changed it since.
+    account: SessionState,
+    /// `%LOCALAPPDATA%\RustTube\session`, or why sign-in is refused.
+    session_folder: Result<PathBuf, String>,
+    /// What the last Account card action did, or why it failed.
+    account_note: Option<Result<String, String>>,
+    /// The sign-in page while it is open.
+    sign_in: Option<SignInFlow>,
+    /// How many times YouTube was asked about a sign-in's cookies. Each
+    /// answer carries its number, so a late one is told apart.
+    sign_in_attempts: u64,
+    /// Where the sign-in view goes, in points: the content area below the
+    /// sign-in page's bar, as the last frame laid it out.
+    sign_in_rect: Option<Rect>,
+    /// The view's profile folder is being deleted. No view opens until it is
+    /// gone, so a new view never shares it with the one before.
+    sign_in_profile_removing: bool,
+    /// The step the import from the YouTube account is on; `None` when no
+    /// import runs. Only one runs at a time.
+    account_import: Option<account_import::Step>,
+    /// When the last import from the account ran, in unix milliseconds, and
+    /// what it said.
+    account_import_last: Option<(i64, String)>,
+    /// Frames drawn since launch, up to 2: the launch import waits for the
+    /// first one, so it never delays the window.
+    frames_drawn: u8,
+}
+
+/// The sign-in page while it is open: its view, and how far the sign-in got.
+/// Whether the sign-in page is still waiting for the answer to `attempt`. It
+/// is not once the person cancelled or left, or started over.
+fn sign_in_awaits(flow: Option<&SignInFlow>, attempt: u64) -> bool {
+    flow.and_then(|flow| flow.finishing) == Some(attempt)
+}
+
+struct SignInFlow {
+    /// `None` until the page has had a frame to say where the view goes.
+    view: Option<signin::View>,
+    opened: Instant,
+    last_read: Instant,
+    /// When a sign-in first showed in the view, with the cookies then. They
+    /// are read once more a little later, and these are the fallback.
+    found: Option<(Instant, String)>,
+    /// YouTube was asked about the cookies and has not answered yet: the
+    /// number of that attempt.
+    finishing: Option<u64>,
+    first_page_logged: bool,
+    bounds: [i32; 4],
 }
 
 impl App {
@@ -896,7 +1816,20 @@ impl App {
         }
         let conn = db::open(&db_path).expect("Could not open the RustTube database");
         let device = db::device_id(&conn).unwrap_or_else(|_| "unknown".to_string());
-        let api_base = db::get_setting(&conn, "api_base").unwrap_or_default();
+        // No download survives the app: what the last session left waiting or
+        // running is listed as interrupted, with Retry.
+        let _ = db::interrupt_downloads(&conn, db::now_ms());
+        // Debug aid: RUSTTUBE_SET="quality=2160,hardware_decoding=off" stores
+        // those settings before they are read, for a launch nobody can click in.
+        if let Ok(pairs) = std::env::var("RUSTTUBE_SET") {
+            for (key, value) in pairs.split(',').filter_map(|pair| pair.split_once('=')) {
+                let _ = db::set_setting(&conn, key.trim(), value.trim());
+            }
+        }
+        let download_folder = db::get_setting(&conn, "download_folder")
+            .filter(|folder| !folder.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(downloads::default_folder);
         let volume = db::get_setting(&conn, "volume")
             .and_then(|v| v.parse::<i32>().ok())
             .unwrap_or(80);
@@ -913,6 +1846,13 @@ impl App {
         let preview_enabled = db::get_setting(&conn, "previews")
             .map(|v| v != "0")
             .unwrap_or(true);
+        let streamlink_enabled = db::get_setting(&conn, "streamlink")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        let account_playback = db::get_setting(&conn, ACCOUNT_PLAYBACK_KEY).map(|v| v != "0").unwrap_or(true);
+        let hardware_decoding = crate::embed::HardwareDecoding::from_setting(
+            &db::get_setting(&conn, "hardware_decoding").unwrap_or_default(),
+        );
         let mode = PlaybackMode::from_setting(
             &db::get_setting(&conn, "playback").unwrap_or_default(),
         );
@@ -920,6 +1860,9 @@ impl App {
             .map(|v| v != "0")
             .unwrap_or(true);
         let sidebar_hover = db::get_setting(&conn, "sidebar_hover")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        let top_bar_pinned = db::get_setting(&conn, "top_bar_pinned")
             .map(|v| v == "1")
             .unwrap_or(false);
         let anim_speed = anim_preset(&db::get_setting(&conn, "anim_speed").unwrap_or_default())
@@ -934,6 +1877,14 @@ impl App {
         let autoplay_next = db::get_setting(&conn, "autoplay_next")
             .map(|value| value != "0")
             .unwrap_or(true);
+        let views = ViewPrefs::read(&conn);
+        let saved_ids = match db::saved_ids(&conn) {
+            Ok(ids) => ids.into_iter().collect(),
+            Err(err) => {
+                eprintln!("[saved] could not read the saved videos: {err}");
+                HashSet::new()
+            }
+        };
         let queue: Vec<VideoCard> = db::get_setting(&conn, "queue_json")
             .and_then(|json| serde_json::from_str::<Vec<VideoCard>>(&json).ok())
             .unwrap_or_default();
@@ -946,6 +1897,7 @@ impl App {
             None
         };
 
+        let away = away::AwayState::load(&conn);
         let player = Backend::new(
             mode,
             volume,
@@ -954,8 +1906,9 @@ impl App {
             quality,
             mpv_path,
             ctx.clone(),
+            hardware_decoding,
         );
-        let preview = crate::embed::Player::new_preview(ctx.clone());
+        let preview = crate::embed::Player::new_preview(ctx.clone(), hardware_decoding);
 
         let mut app = App {
             thumbs: Thumbs::new(rt.handle().clone()),
@@ -963,7 +1916,7 @@ impl App {
             tx,
             rx,
             ctx,
-            api: Api::new(if api_base.trim().is_empty() { None } else { Some(api_base) }),
+            youtube: YouTube::new(),
             db: Arc::new(Mutex::new(conn)),
             device,
             db_path,
@@ -971,29 +1924,63 @@ impl App {
             preview,
             streams: Streams::default(),
             pending_play: None,
+            opened: None,
             hover_card: None,
             hover_now: None,
+            details: DetailCache::default(),
             preview_id: None,
             avatar_requests: HashSet::new(),
+            avatar_backfill: false,
             prefetched: HashSet::new(),
             prefetch_top: None,
             load_probe: None,
             route: Route::Subscriptions,
             stack: Vec::new(),
             forward_stack: Vec::new(),
-            trending: Load::Idle,
             feed: Load::Idle,
+            feed_refreshing: false,
+            feed_again: false,
+            feed_asked: 0,
+            feed_failed: 0,
+            feed_note: None,
+            feed_tabs: Vec::new(),
+            feed_tab: None,
+            feed_tab_size: 0,
+            new_tab: None,
+            tab_editor: None,
+            feed_hidden: HashSet::new(),
+            all_editor: None,
+            channel_tabs: None,
+            channel_tab_name: None,
+            podcast_tab: PodcastTab::Episodes,
+            podcasts: Vec::new(),
+            podcast_ids: HashSet::new(),
+            podcast_feed: Load::Idle,
+            podcast_refreshing: false,
+            podcast_again: false,
+            podcast_asked: 0,
+            podcast_failed: 0,
+            podcast_note: None,
+            podcast_search: PodcastSearch::default(),
+            unfollow_armed: None,
             search: Load::Idle,
             search_query: String::new(),
-            search_page: 0,
+            search_next: None,
+            search_more_loading: false,
             channel: Load::Idle,
             channel_id: String::new(),
             channel_videos: Vec::new(),
-            channel_page: 1,
+            channel_next: None,
             detail: Load::Idle,
+            detail_chapters: Vec::new(),
+            detail_upcoming: false,
             detail_id: String::new(),
             detail_request: 0,
             description: Load::Idle,
+            comments: None,
+            comments_changed: false,
+            comments_for: String::new(),
+            replies: HashMap::new(),
             history: Load::Idle,
             stats: Load::Idle,
             saved: Load::Idle,
@@ -1001,19 +1988,37 @@ impl App {
             playlist_items: Load::Idle,
             playlist_id: String::new(),
             new_playlist_name: String::new(),
-            playlist_picker: false,
+            menu_playlists: None,
             delete_playlist_armed: None,
             subs: Vec::new(),
             skins: Vec::new(),
             settings: SettingsDraft::default(),
+            settings_tab: SettingsTab::Playback,
             sync_status: SyncStatus::default(),
             sync_busy: false,
+            library_busy: false,
+            library_note: None,
+            downloads: Vec::new(),
+            openable: HashSet::new(),
+            running: HashMap::new(),
+            download_folder,
+            folder_picking: false,
+            ffmpeg: None,
+            streamlink_enabled,
+            account_playback,
+            bot_check_until: None,
+            streamlink_found: None,
+            hardware_decoding,
+            away,
             last_auto_sync: Instant::now(),
             update: UpdateState::Idle,
             wide_player: false,
             preview_enabled,
             playback_menu_open: false,
             bookmark_menu_open: false,
+            card_picker: None,
+            views,
+            saved_ids,
             scrubbing: false,
             sidebar_visible,
             sidebar_hover,
@@ -1036,7 +2041,8 @@ impl App {
             fullscreen_restore: None,
             last_pointer_move: Instant::now(),
             channel_more_loading: false,
-            channel_exhausted: false,
+            channel_tab: ChannelTab::Videos,
+            channel_podcasts: Load::Idle,
             search_input: String::new(),
             toast: None,
             clear_armed: false,
@@ -1050,10 +2056,11 @@ impl App {
                 .unwrap_or(Duration::from_secs(4)),
             shot_requested: false,
             search_rect: None,
-            topbar_reveal: 0.0,
-            topbar_from: 0.0,
-            topbar_to: 0.0,
+            topbar_reveal: if top_bar_pinned { 1.0 } else { 0.0 },
+            topbar_from: if top_bar_pinned { 1.0 } else { 0.0 },
+            topbar_to: if top_bar_pinned { 1.0 } else { 0.0 },
             topbar_started: Instant::now(),
+            top_bar_pinned,
             search_focused: false,
             #[cfg(target_os = "macos")]
             traffic_lights: Some(false),
@@ -1066,17 +2073,24 @@ impl App {
             last_pos: 0.0,
             last_flush: Instant::now(),
             attempted: None,
+            live_id: None,
             autoplay_first: std::env::var_os("RUSTTUBE_AUTOPLAY").is_some(),
             recent,
             suggest_terms: Vec::new(),
             remote_playlist: Load::Idle,
             remote_playlist_id: String::new(),
+            remote_playlist_request: 0,
+            remote_playlist_rest: false,
+            remote_playlist_next: None,
+            remote_playlist_more_loading: false,
             summary: Load::Idle,
             summary_for: String::new(),
             summary_open: false,
             notes: Load::Idle,
             notes_for: String::new(),
             note_draft: String::new(),
+            note: None,
+            notes_page: NotesPage::default(),
             queue: queue.into_iter().take(200).collect(),
             autoplay_next,
             continue_watching: Load::Idle,
@@ -1092,9 +2106,25 @@ impl App {
             recommended_pending: false,
             gamepad,
             ai_test: Load::Idle,
+            account: SessionState::Private,
+            session_folder: Err(String::new()),
+            account_note: None,
+            sign_in: None,
+            sign_in_attempts: 0,
+            sign_in_rect: None,
+            sign_in_profile_removing: false,
+            account_import: None,
+            account_import_last: None,
+            frames_drawn: 0,
         };
+        app.load_session();
 
         app.refresh_subs();
+        app.feed_tabs = app.with_db(db::list_feed_tabs).unwrap_or_default();
+        let stored = app.with_db(|conn| db::get_setting(conn, FEED_TAB_KEY)).flatten();
+        app.feed_tab = remembered_feed_tab(stored.as_deref(), &app.feed_tabs);
+        app.reload_podcasts();
+        app.reload_downloads();
         app.load_settings_draft();
         app.settings.appearance.apply(&app.ctx);
         app.skins = t::scan_skins(&skins_dir());
@@ -1104,16 +2134,60 @@ impl App {
         app.adopt_cloud_if_unconfigured();
         app.maybe_sync_on_launch();
         app.ensure_loaded();
+        // After the first page, so that a feed refresh it started goes first.
+        app.backfill_avatars();
         app.check_updates_on_launch();
+        let start = std::env::var("RUSTTUBE_START").unwrap_or_default();
+        let podcast_start = start_podcast_tab(&start);
         if let Ok(query) = std::env::var("RUSTTUBE_SHOT_QUERY") {
-            if !query.trim().is_empty() {
+            // On the podcast search the query goes to that page's own field.
+            if podcast_start == Some(PodcastTab::Search) && !query.trim().is_empty() {
+                app.podcast_search.input = query;
+                app.start_podcast_search();
+            } else if !query.trim().is_empty() {
                 app.search_input = query.clone();
-                app.route = Route::Search(query.clone(), 1);
+                app.route = Route::Search(query.clone());
                 // Mimic a submitted search, so the dropdown does not cover the
                 // results in the capture.
                 app.suggest_dismissed = Some(query);
                 app.suggest_visible = false;
                 app.ensure_loaded();
+            }
+        }
+        // Debug aid for captures: open a page other than the first one.
+        if let Ok(value) = std::env::var("RUSTTUBE_START") {
+            if let Some(route) = start_route(&value) {
+                app.route = route;
+                if let Some(tab) = start_settings_tab(&value) {
+                    app.settings_tab = tab;
+                }
+                // `feed:<tab>` opens that tab for this launch only; plain
+                // `feed` opens "All", and `feed-edit` opens it with the list
+                // of what it shows. None of them is remembered.
+                if let Some(spec) = start_feed_tab(&value) {
+                    let tab = find_feed_tab(&app.feed_tabs, spec).map(|tab| tab.tab_id.clone());
+                    app.show_feed_tab(tab);
+                } else if matches!(value.trim(), "feed" | "feed-edit") {
+                    app.show_feed_tab(None);
+                    if value.trim() == "feed-edit" {
+                        app.open_all_editor();
+                    }
+                }
+                app.notes_page.selected = start_notes_video(&value);
+                if let Some(tab) = podcast_start {
+                    app.podcast_tab = tab;
+                }
+                app.ensure_loaded();
+                // After the load, which starts a channel on its videos.
+                if value.trim().starts_with("channel-podcasts:") {
+                    app.channel_tab = ChannelTab::Podcasts;
+                }
+            }
+        }
+        // Debug aid for captures: RUSTTUBE_TOAST="Saved" raises that toast.
+        if app.shot_path.is_some() {
+            if let Ok(message) = std::env::var("RUSTTUBE_TOAST") {
+                app.toast(message);
             }
         }
         // Warm the public YouTube visitor context alongside the first screen,
@@ -1149,9 +2223,20 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return true;
         }
-        if !self.shot_requested && self.shot_started.elapsed() > self.shot_delay {
-            self.shot_requested = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+        // A still page draws no frames of its own: wake when the delay is up.
+        let waited = self.shot_started.elapsed();
+        if !self.shot_requested && waited <= self.shot_delay {
+            ctx.request_repaint_after(self.shot_delay - waited + Duration::from_millis(10));
+        }
+        if !self.shot_requested && waited > self.shot_delay {
+            if self.away.aids.shot_popout {
+                // The pop-out window saves its own frame and closes the app;
+                // until it is open there is nothing to capture.
+                self.shot_requested = self.ask_pop_out_capture();
+            } else {
+                self.shot_requested = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+            }
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         false
@@ -1168,6 +2253,12 @@ impl App {
             let _ = tx.send(message);
             ctx.request_repaint();
         });
+    }
+
+    /// Debug aid for captures: whether `RUSTTUBE_SHOT_MENU` names this
+    /// menu or panel, to show it open in a frame nobody can click.
+    fn shot_menu(&self, name: &str) -> bool {
+        self.shot_path.is_some() && std::env::var("RUSTTUBE_SHOT_MENU").is_ok_and(|menu| menu.trim() == name)
     }
 
     fn toast(&mut self, message: impl Into<String>) {
@@ -1196,8 +2287,8 @@ impl App {
         let _ = self.with_db(|conn| db::set_setting(conn, "queue_json", &json));
     }
 
-    /// SponsorBlock is a third-party request, so it only runs when the user has
-    /// enabled it, and segments are fetched once per video per session.
+    /// SponsorBlock is a third-party request, so it stops when the user turns
+    /// it off, and segments are fetched once per video per session.
     fn load_sponsor(&mut self, video_id: &str) {
         if !self.settings.sponsor_enabled || self.sponsor.contains_key(video_id) {
             return;
@@ -1213,8 +2304,8 @@ impl App {
         });
     }
 
-    /// Seed search suggestions with the channels this device watches most. The
-    /// instance's own autocomplete supplies the actual terms; nothing more is
+    /// Seed search suggestions with the channels this device watches most.
+    /// YouTube's own autocomplete supplies the actual terms; nothing more is
     /// inferred about the user.
     fn load_recommendations(&mut self) {
         if self.recommended_loaded || self.recommended_pending {
@@ -1250,15 +2341,15 @@ impl App {
             return;
         }
         self.recommended_pending = true;
-        let api = self.api.clone();
+        let youtube = self.youtube.clone();
         self.spawn(async move {
+            // The seeds are asked together; their answers are read in seed order.
+            let answers = futures::future::join_all(seeds.iter().map(|seed| youtube.search_terms(seed))).await;
             let mut terms: Vec<String> = Vec::new();
-            for seed in seeds {
-                if let Ok(found) = api.search_terms(&seed).await {
-                    for term in found {
-                        if !terms.iter().any(|existing| existing.eq_ignore_ascii_case(&term)) {
-                            terms.push(term);
-                        }
+            for found in answers.into_iter().flatten() {
+                for term in found {
+                    if !terms.iter().any(|existing| existing.eq_ignore_ascii_case(&term)) {
+                        terms.push(term);
                     }
                 }
             }
@@ -1267,25 +2358,53 @@ impl App {
         });
     }
 
-    fn test_ai_connection(&mut self) {
-        let key = {
-            let draft = self.settings.ai_key.trim().to_string();
-            if draft.is_empty() {
-                self.with_db(|conn| db::get_setting(conn, "ai_key"))
-                    .flatten()
-                    .unwrap_or_default()
-            } else {
-                draft
-            }
+    /// What a summary request needs, from the settings as they are shown: the
+    /// chosen provider, its model, and the key typed in or else the one
+    /// stored for that provider. `None` when there is no key.
+    fn ai_config(&self) -> Option<crate::summary::SummaryConfig> {
+        let provider = self.settings.ai_provider;
+        let typed = self.settings.ai_key.trim();
+        let key = if typed.is_empty() {
+            self.with_db(|conn| crate::summary::stored_key(conn, provider)).unwrap_or_default()
+        } else {
+            typed.to_string()
         };
         if key.trim().is_empty() {
+            return None;
+        }
+        // A blank model field shows the provider's default as its hint, so
+        // that is the model asked for.
+        let model = match self.settings.ai_model.trim() {
+            "" => provider.default_model(),
+            typed => typed,
+        };
+        Some(crate::summary::SummaryConfig {
+            provider,
+            endpoint: self.settings.ai_endpoint.trim().to_string(),
+            model: model.to_string(),
+            key,
+        })
+    }
+
+    /// Shows another provider's model and whether it has a key. A key typed
+    /// for the provider shown before is dropped rather than carried over.
+    fn select_ai_provider(&mut self, provider: crate::summary::Provider) {
+        let stored = self.with_db(|conn| {
+            (crate::summary::stored_model(conn, provider), !crate::summary::stored_key(conn, provider).is_empty())
+        });
+        let (model, has_key) = stored.unwrap_or_else(|| (provider.default_model().to_string(), false));
+        let settings = &mut self.settings;
+        settings.ai_provider = provider;
+        settings.ai_model = model;
+        settings.has_ai_key = has_key;
+        settings.ai_key.clear();
+        self.ai_test = Load::Idle;
+    }
+
+    fn test_ai_connection(&mut self) {
+        let Some(config) = self.ai_config() else {
             self.ai_test = Load::Failed("Enter an API key first.".into());
             return;
-        }
-        let config = crate::summary::SummaryConfig {
-            endpoint: self.settings.ai_endpoint.trim().to_string(),
-            model: self.settings.ai_model.trim().to_string(),
-            key,
         };
         self.ai_test = Load::Loading;
         self.spawn(async move { Msg::AiTest(crate::summary::test(&config).await) });
@@ -1424,6 +2543,241 @@ impl App {
         });
     }
 
+    /// Runs one action of the Library card in the background. A native file
+    /// dialog blocks the thread that opens it until it is answered, so it gets
+    /// a thread of its own and the window keeps drawing the player.
+    fn start_library_job(&mut self, job: LibraryJob) {
+        if self.library_busy {
+            return;
+        }
+        self.library_busy = true;
+        let conn = Arc::clone(&self.db);
+        let device = self.device.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let outcome = run_library_job(job, &conn, &device);
+            let _ = tx.send(Msg::Library(job, outcome));
+            ctx.request_repaint();
+        });
+    }
+
+    // -------------------------------------------------------------- downloads
+
+    /// Where ffmpeg is, if anywhere. Looked for once a session, the first time
+    /// a page or a menu needs to know; "Check again" on the Downloads page
+    /// forgets the answer.
+    fn ffmpeg(&mut self) -> Option<PathBuf> {
+        self.ffmpeg
+            .get_or_insert_with(|| crate::tools::locate("ffmpeg"))
+            .clone()
+    }
+
+    /// The Streamlink switch of the Playback card, with a line saying whether
+    /// Streamlink is installed. It belongs to this device, where Streamlink is
+    /// or is not installed, so it is stored at once and is not synced.
+    fn streamlink_setting(&mut self, ui: &mut Ui) {
+        let mut enabled = self.streamlink_enabled;
+        if t::checkbox(ui, &mut enabled, "Use Streamlink for live streams when installed")
+            .changed()
+        {
+            let value = if enabled { "1" } else { "0" };
+            if self.with_db(|conn| db::set_setting(conn, "streamlink", value).is_ok()) == Some(true) {
+                self.streamlink_enabled = enabled;
+            } else {
+                self.toast("Could not save the Streamlink setting");
+            }
+        }
+        let found = self
+            .streamlink_found
+            .get_or_insert_with(|| crate::tools::locate("streamlink"));
+        let note = match found {
+            Some(path) => format!("Streamlink found at {}. This applies at once.", path.display()),
+            None => "Streamlink was not found next to RustTube or on PATH, so live streams play the built-in way. This applies at once."
+                .to_string(),
+        };
+        ui.label(RichText::new(note).size(11.0).color(t::dim_2()));
+    }
+
+    /// The Hardware decoding choice of the Playback card. It is about this
+    /// device's graphics card, so it is stored at once and is not synced.
+    fn hardware_decoding_setting(&mut self, ui: &mut Ui) {
+        use crate::embed::HardwareDecoding;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Hardware decoding").size(12.0).color(t::dim()));
+            let mut choice = self.hardware_decoding;
+            egui::ComboBox::from_id_salt("settings-hardware-decoding")
+                .selected_text(choice.label())
+                .show_ui(ui, |ui| {
+                    t::neutral_choices(ui);
+                    for option in [HardwareDecoding::Auto, HardwareDecoding::Off] {
+                        ui.selectable_value(&mut choice, option, option.label());
+                    }
+                });
+            if choice != self.hardware_decoding {
+                if self.with_db(|conn| db::set_setting(conn, "hardware_decoding", choice.setting()).is_ok()) == Some(true) {
+                    self.hardware_decoding = choice;
+                    self.player.set_hardware_decoding(choice);
+                    self.preview.set_hardware_decoding(choice);
+                } else {
+                    self.toast("Could not save the hardware decoding setting");
+                }
+            }
+        });
+        ui.label(
+            RichText::new(
+                "Auto lets the graphics card decode video in the built-in player and in previews. Choose Off if the picture goes black or stutters. This applies at once.",
+            )
+            .size(11.0)
+            .color(t::dim_2()),
+        );
+    }
+
+    /// Read the download list again, and which finished files can be opened.
+    fn reload_downloads(&mut self) {
+        self.downloads = self.with_db(|conn| db::list_downloads(conn)).unwrap_or_default();
+        self.openable = self
+            .downloads
+            .iter()
+            .filter(|row| {
+                row.state == DownloadState::Done
+                    && downloads::can_open(Path::new(&row.file_path), &self.download_folder)
+            })
+            .map(|row| row.id)
+            .collect();
+    }
+
+    /// Write where a download stands. False when the database refused.
+    fn set_download_state(&mut self, id: i64, state: DownloadState, file: &str, error: &str) -> bool {
+        self.with_db(|conn| db::set_download_state(conn, id, state, file, error, db::now_ms()))
+            .is_some_and(|written| written.is_ok())
+    }
+
+    /// Queue a video, or queue it again in the row it already has: the menu
+    /// entry, Retry and "Download again" all come here.
+    fn queue_download(&mut self, video_id: &str, title: &str, channel_name: &str) {
+        if self.ffmpeg().is_none() {
+            self.toast(downloads::FFMPEG_NOTICE);
+            return;
+        }
+        let queued =
+            self.with_db(|conn| db::queue_download(conn, video_id, title, channel_name, db::now_ms()));
+        match queued {
+            Some(Ok(true)) => self.toast("Added to downloads"),
+            Some(Ok(false)) => self.toast("Already in the download queue"),
+            _ => self.toast("Couldn’t add the download"),
+        }
+        self.pump_downloads();
+    }
+
+    /// Start waiting downloads while there is room for them, and re-read the
+    /// list. Called after everything that changes a download's state.
+    fn pump_downloads(&mut self) {
+        loop {
+            self.reload_downloads();
+            let Some(next) = downloads::next_to_start(&self.downloads, self.running.len()).cloned() else {
+                return;
+            };
+            let Some(ffmpeg) = self.ffmpeg() else {
+                // It was there when the entry was queued and "Check again"
+                // has not found it since.
+                if !self.set_download_state(next.id, DownloadState::Failed, "", downloads::FFMPEG_NOTICE) {
+                    return;
+                }
+                continue;
+            };
+            // An entry that cannot be marked running would be picked again.
+            if !self.set_download_state(next.id, DownloadState::Running, "", "") {
+                return;
+            }
+            let request = downloads::Request {
+                row_id: next.id,
+                video_id: next.video_id,
+                folder: self.download_folder.clone(),
+                max_height: self.player.quality.height(),
+                ytdlp: crate::tools::ytdlp(),
+                ffmpeg,
+            };
+            let id = next.id;
+            let tx = self.tx.clone();
+            let ctx = self.ctx.clone();
+            let handle = downloads::start(request, move |event| {
+                let _ = tx.send(Msg::Download(id, event));
+                ctx.request_repaint();
+            });
+            self.running.insert(id, RunningDownload { handle, progress: None, cancelling: false });
+        }
+    }
+
+    fn cancel_download(&mut self, id: i64) {
+        if let Some(running) = self.running.get_mut(&id) {
+            // The worker answers once yt-dlp has ended and the temp folder is
+            // gone; the entry is cancelled then.
+            running.cancelling = true;
+            running.handle.cancel();
+        } else {
+            self.set_download_state(id, DownloadState::Cancelled, "", "");
+            self.pump_downloads();
+        }
+    }
+
+    /// Take a finished entry off the list. The saved file stays; what an
+    /// unfinished download had fetched goes, because nothing else would ever
+    /// remove it.
+    fn remove_download(&mut self, id: i64) {
+        if self.running.contains_key(&id) {
+            return;
+        }
+        let _ = self.with_db(|conn| db::remove_download(conn, id));
+        downloads::remove_temp(&self.download_folder, &downloads::temp_dir(&self.download_folder, id));
+        self.reload_downloads();
+    }
+
+    /// Ask for the download folder. A native dialog blocks the thread that
+    /// opens it, so it gets one of its own.
+    fn pick_download_folder(&mut self) {
+        if self.folder_picking {
+            return;
+        }
+        self.folder_picking = true;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let folder = rfd::FileDialog::new().set_title("Download folder").pick_folder();
+            let _ = tx.send(Msg::DownloadFolder(folder));
+            ctx.request_repaint();
+        });
+    }
+
+    /// End every running download because the app is going away. Their rows
+    /// stay as they are and load as interrupted next time; partial files stay
+    /// too, so Retry continues from them.
+    fn stop_downloads(&mut self) {
+        for running in self.running.values() {
+            running.handle.stop();
+        }
+    }
+
+    /// The Download entry of a video's menu. It is disabled, and says why
+    /// underneath, when the video cannot be downloaded.
+    fn download_entry(&mut self, ui: &mut Ui, card: &VideoCard, upcoming: bool) {
+        let blocked = downloads::blocked(card.live, upcoming, self.ffmpeg().is_some());
+        let clicked = ui
+            .add_enabled_ui(blocked.is_none(), |ui| t::menu_item(ui, "Download"))
+            .inner
+            .clicked();
+        if let Some(reason) = blocked {
+            ui.scope(|ui| {
+                ui.set_max_width(260.0);
+                ui.add(egui::Label::new(RichText::new(reason).size(11.0).color(t::dim_2())).wrap());
+            });
+        }
+        if clicked {
+            self.queue_download(&card.id, &card.title, &card.channel_name);
+            ui.close();
+        }
+    }
+
     /// Install in place when the build can replace itself (a macOS bundle or the
     /// packaged Windows exe), otherwise fetch the zip and show the user where it
     /// landed.
@@ -1454,12 +2808,12 @@ impl App {
 
     // ------------------------------------------------------------- navigation
 
-    /// Leaving the watch page ends playback: otherwise backing out of a live
-    /// stream or a video leaves it running under the next page.
+    /// Leaving the watch page keeps the video playing: its picture goes where
+    /// the "When you browse away" setting says, and Now playing controls it.
+    /// The position is saved, as it is every few seconds.
     fn leave_watch(&mut self) {
         if matches!(self.route, Route::Watch(_)) {
             self.invalidate_pending_detail();
-            self.playlist_picker = false;
             self.bookmark_menu_open = false;
             self.playback_menu_open = false;
             self.continue_watching = Load::Idle;
@@ -1471,14 +2825,15 @@ impl App {
                     .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             }
             self.flush_watch();
-            if self.player.is_active() {
-                self.player.stop();
-                self.attempted = None;
-            }
+            self.left_watch_page();
         }
     }
 
     fn remember(stack: &mut Vec<Route>, route: Route) {
+        // Going back to the sign-in page would open a new sign-in.
+        if route == Route::SignIn {
+            return;
+        }
         stack.push(route);
         if stack.len() > 40 {
             stack.remove(0);
@@ -1488,7 +2843,6 @@ impl App {
     fn navigate(&mut self, route: Route) {
         self.cancel_opening();
         self.closing = None;
-        self.playlist_picker = false;
         self.delete_playlist_armed = None;
         if self.sidebar_hover && !self.sidebar_visible && self.sidebar_reveal > 0.01 {
             self.drawer_hold = true;
@@ -1502,6 +2856,12 @@ impl App {
         }
         self.route = route;
         self.ensure_loaded();
+    }
+
+    /// Opens Settings on the tab that answers what sent the user there.
+    fn open_settings(&mut self, link: SettingsLink) {
+        self.settings_tab = link.tab();
+        self.navigate(Route::Settings);
     }
 
     fn back(&mut self) {
@@ -1595,13 +2955,80 @@ impl App {
         self.detail_request += 1;
         self.description = Load::Loading;
         let request = self.detail_request;
-        let api = self.api.clone();
+        // Resting on the video usually fetched its page already. That page is
+        // handed over as a message, the way a fetched one arrives, so an open
+        // goes through the same steps in the same order either way.
+        if let Some(watch) = self.details.get(id, Instant::now()).cloned() {
+            if stream::timing_enabled() {
+                eprintln!("[rusttube timing] details for {id}: from memory");
+            }
+            let id = id.to_string();
+            self.spawn(async move { Msg::Detail(id, request, Ok(Box::new(watch))) });
+            return;
+        }
+        // A fetch a hover started and that is still on its way answers this.
+        self.fetch_detail(id);
+    }
+
+    /// Fetch a video's watch page, unless a fresh one is kept or one is on its
+    /// way. Hover and open share it, so the page is asked for once. The call
+    /// is the anonymous one in every mode: nothing signed goes out on a hover.
+    fn fetch_detail(&mut self, id: &str) {
+        if !self.details.claim(id, Instant::now()) {
+            return;
+        }
+        let youtube = self.youtube.clone();
         let id = id.to_string();
         self.spawn(async move {
-            let result = tokio::time::timeout(Duration::from_secs(12), api.video(&id))
+            let started = Instant::now();
+            let result = tokio::time::timeout(Duration::from_secs(12), youtube.video(&id))
                 .await
                 .unwrap_or_else(|_| Err("The video API timed out".into()));
-            Msg::Detail(id, request, result.map(Box::new))
+            if stream::timing_enabled() {
+                let outcome = if result.is_ok() { "fetched in" } else { "failed after" };
+                eprintln!(
+                    "[rusttube timing] details for {id}: {outcome} {:.2}s",
+                    started.elapsed().as_secs_f64()
+                );
+            }
+            Msg::DetailFetched(id, result.map(Box::new))
+        });
+    }
+
+    /// Starts the comments of the video whose watch page just arrived.
+    fn start_comments(&mut self, id: &str, section: CommentSection) {
+        self.comments_for = id.to_string();
+        self.comments_changed = section == CommentSection::Changed;
+        self.comments = match section {
+            CommentSection::Token(token) => Some(CommentList::starting(token)),
+            CommentSection::Off | CommentSection::Changed => None,
+        };
+        self.replies.clear();
+        // With comments off the list keeps its first token and nothing is
+        // asked for; the watch page asks once they are turned on.
+        if first_comments_due(self.views.shows(ViewSwitch::Comments), self.comments.as_ref()) {
+            self.load_comments(None);
+        }
+    }
+
+    /// Asks for the next page of the comments, or of the replies to the
+    /// comment `parent`. Comments are read without the account in every mode.
+    fn load_comments(&mut self, parent: Option<String>) {
+        let list = match &parent {
+            None => self.comments.as_mut(),
+            Some(comment) => self.replies.get_mut(comment),
+        };
+        let Some(token) = list.and_then(CommentList::ask) else {
+            return;
+        };
+        let youtube = self.youtube.clone();
+        let id = self.comments_for.clone();
+        self.spawn(async move {
+            let result = match &parent {
+                None => youtube.comments(&token).await,
+                Some(_) => youtube.replies(&token).await.map(Some),
+            };
+            Msg::Comments(id, parent, token, result)
         });
     }
 
@@ -1620,18 +3047,17 @@ impl App {
 
     fn ensure_loaded(&mut self) {
         match self.route.clone() {
-            Route::Trending if self.trending.is_idle() => self.load_trending(),
-            Route::Search(query, page) => {
+            Route::Search(query) => {
                 if self.search.is_idle() || query != self.search_query {
                     self.search_query = query.clone();
-                    self.search_page = page;
-                    self.load_search(query, page);
+                    self.load_search(query);
                 }
             }
             Route::Subscriptions => {
                 if self.feed.is_idle() {
-                    self.load_feed();
+                    self.read_feed();
                 }
+                self.refresh_feed(FeedRefresh::Stale);
                 if self.continue_watching.is_idle() {
                     self.continue_watching = loaded(Ok(self
                         .with_db(|conn| db::continue_watching(conn, 12))
@@ -1648,14 +3074,19 @@ impl App {
                     .with_db(db::list_playlists)
                     .unwrap_or_default()));
             }
-            Route::RemotePlaylist(id) => {
+            Route::Podcasts => {
+                if self.podcast_feed.is_idle() {
+                    self.read_podcast_feed();
+                }
+                if self.podcast_tab == PodcastTab::Episodes {
+                    self.refresh_podcasts(PodcastRefresh::Stale);
+                }
+            }
+            Route::RemotePlaylist(id) | Route::Podcast(id) => {
                 if self.remote_playlist.is_idle() || self.remote_playlist_id != id {
                     self.remote_playlist_id = id.clone();
                     self.remote_playlist = Load::Loading;
-                    let api = self.api.clone();
-                    self.spawn(async move {
-                        Msg::RemotePlaylist(id.clone(), api.playlist(&id).await)
-                    });
+                    self.load_remote_playlist(id);
                 }
             }
             Route::Playlist(id) => {
@@ -1674,25 +3105,31 @@ impl App {
             Route::Channel(id) => {
                 if self.channel.is_idle() || self.channel_id != id {
                     self.channel_id = id.clone();
-                    self.channel_page = 1;
+                    self.channel_next = None;
                     self.channel_more_loading = false;
-                    self.channel_exhausted = false;
                     self.channel_videos.clear();
+                    self.channel_tab = ChannelTab::Videos;
+                    self.channel_podcasts = Load::Idle;
                     self.channel = Load::Loading;
-                    let api = self.api.clone();
+                    let youtube = self.youtube.clone();
                     self.spawn(async move {
-                        Msg::Channel(id.clone(), api.channel(&id).await)
+                        Msg::Channel(id.clone(), youtube.channel(&id).await)
                     });
                 }
             }
             Route::Watch(id) => {
                 self.load_detail(&id);
-                self.load_sponsor(&id);
                 if self.notes_for != id {
                     self.load_notes(&id);
                 }
                 if let Some(card) = self.find_card(&id) {
                     self.maybe_start(&card);
+                    // A live stream has no segments to ask SponsorBlock for.
+                    // A video opened without a card waits for its watch
+                    // page, which says whether it is live.
+                    if !card.live && !self.is_live(&id) {
+                        self.load_sponsor(&id);
+                    }
                 }
             }
             Route::History if self.history.is_idle() => {
@@ -1700,6 +3137,10 @@ impl App {
                     .with_db(|conn| db::list_history(conn, 300))
                     .unwrap_or_default()));
             }
+            // Files may have been moved or deleted since the list was read.
+            Route::Downloads => self.reload_downloads(),
+            // Notes are written on the watch page too; read them afresh.
+            Route::Notes => self.reload_notes_page(),
             Route::Stats if self.stats.is_idle() => {
                 self.stats = Load::Ready(
                     self.with_db(|conn| db::stats_overview(conn))
@@ -1709,67 +3150,356 @@ impl App {
             Route::Settings => {
                 self.load_settings_draft();
                 self.refresh_sync_status();
+                // Streamlink may have been installed since the last look.
+                self.streamlink_found = None;
             }
             _ => {}
         }
     }
 
-    fn load_trending(&mut self) {
-        self.trending = Load::Loading;
-        let api = self.api.clone();
-        let region = if self.settings.region.is_empty() {
-            "US".to_string()
-        } else {
-            self.settings.region.clone()
-        };
-        self.spawn(async move { Msg::Trending(api.trending(&region).await) });
-    }
-
-    fn load_search(&mut self, query: String, page: u32) {
+    fn load_search(&mut self, query: String) {
         self.search = Load::Loading;
-        let api = self.api.clone();
-        self.spawn(async move { Msg::Search(query.clone(), page, api.search_all(&query, page).await) });
+        self.search_next = None;
+        self.search_more_loading = false;
+        let youtube = self.youtube.clone();
+        self.spawn(async move { Msg::Search(query.clone(), youtube.search(&query).await) });
     }
 
-    fn load_feed(&mut self) {
-        let ids: Vec<String> = self.subs.iter().map(|s| s.channel_id.clone()).collect();
-        self.feed = Load::Loading;
-        if ids.is_empty() {
-            self.feed = Load::Ready(Vec::new());
-            return;
-        }
-        let api = self.api.clone();
-        self.spawn(async move {
-            let mut newest = ids;
-            newest.truncate(12);
-            let results = futures::stream::iter(newest.into_iter().map(|id| {
-                let api = api.clone();
-                async move { api.channel_videos(&id, 1).await.unwrap_or_default() }
-            }))
-            .buffer_unordered(4)
-            .collect::<Vec<Vec<VideoCard>>>()
-            .await;
-
-            let mut seen = std::collections::HashSet::new();
-            let mut feed: Vec<VideoCard> = results
-                .into_iter()
-                .flatten()
-                .filter(|card| seen.insert(card.id.clone()))
-                .collect();
-            feed.sort_by(|a, b| b.published_unix.cmp(&a.published_unix));
-            feed.truncate(60);
-            Msg::Feed(Ok(feed))
+    /// The first page of a playlist, then the rest of it a page at a time, so
+    /// that Play all and Queue all work on the whole list.
+    fn load_remote_playlist(&mut self, id: String) {
+        self.remote_playlist_request += 1;
+        self.remote_playlist_rest = false;
+        self.remote_playlist_next = None;
+        self.remote_playlist_more_loading = false;
+        let request = self.remote_playlist_request;
+        let youtube = self.youtube.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let first = youtube.playlist(&id).await;
+            // A podcast's later episodes are asked for with Load more instead.
+            let podcast = first.as_ref().is_ok_and(|page| page.playlist.podcast.is_some());
+            let mut next = first.as_ref().ok().filter(|_| !podcast).and_then(|page| page.next.clone());
+            let _ = tx.send(Msg::RemotePlaylist(request, first));
+            ctx.request_repaint();
+            while let Some(token) = next {
+                let more = youtube.playlist_more(&token).await;
+                next = more.as_ref().ok().and_then(|page| page.next.clone());
+                let _ = tx.send(Msg::RemotePlaylistMore(request, more));
+                ctx.request_repaint();
+            }
         });
     }
 
-    fn history_card(item: &HistoryEntry) -> VideoCard {
+    /// Shows the cached feed of the shown tab. Nothing is asked of YouTube.
+    fn read_feed(&mut self) {
+        let (rows, members) = match &self.feed_tab {
+            None => (self.with_db(|conn| db::list_feed(conn, FEED_LIMIT)).unwrap_or_default(), Vec::new()),
+            Some(tab) => self
+                .with_db(|conn| (db::list_tab_feed(conn, tab, FEED_LIMIT), db::list_feed_tab_channels(conn, tab)))
+                .unwrap_or_default(),
+        };
+        self.feed_tab_size = members.len();
+        // A tab channel that is not a subscription brings its own avatar.
+        let mut avatars: HashMap<&str, &str> = members
+            .iter()
+            .filter(|member| is_youtube_image(&member.channel_avatar))
+            .map(|member| (member.channel_id.as_str(), member.channel_avatar.as_str()))
+            .collect();
+        for sub in self.subs.iter().filter(|sub| !sub.channel_avatar.is_empty()) {
+            avatars.insert(sub.channel_id.as_str(), sub.channel_avatar.as_str());
+        }
+        let cards = rows
+            .into_iter()
+            .map(|row| {
+                let avatar = avatars.get(row.channel_id.as_str()).copied().unwrap_or_default();
+                feed_card(row, avatar)
+            })
+            .collect();
+        self.feed = Load::Ready(cards);
+    }
+
+    /// Asks YouTube for the feeds of the channels `which` names, in the
+    /// background. Does nothing while a refresh is running or while YouTube
+    /// asked for a pause, and makes no request when no channel is due.
+    fn refresh_feed(&mut self, which: FeedRefresh) {
+        let now = db::now_ms();
+        if !both_feeds_may_refresh(self.feed_refreshing, self.podcast_refreshing, self.feed_cooldown_until(), now) {
+            if self.feed_refreshing {
+                self.feed_again |= which == FeedRefresh::Missing;
+            } else if self.podcast_refreshing {
+                // Asked when the podcasts' refresh ends.
+                self.feed_again |= which == FeedRefresh::Missing;
+                if matches!(which, FeedRefresh::All | FeedRefresh::Tab(_)) {
+                    self.toast("Podcasts are refreshing. Try again in a moment.");
+                }
+            } else if matches!(which, FeedRefresh::All | FeedRefresh::Tab(_)) {
+                self.toast("YouTube asked for a pause. Try again later.");
+            }
+            return;
+        }
+        let channels = self
+            .with_db(|conn| {
+                let _ = db::prune_feed(conn);
+                match &which {
+                    FeedRefresh::Stale => db::stale_feed_channels(conn, now),
+                    FeedRefresh::Missing => db::unfetched_feed_channels(conn),
+                    FeedRefresh::All => db::followed_feed_channels(conn),
+                    FeedRefresh::Tab(tab) => db::list_feed_tab_channels(conn, tab)
+                        .into_iter()
+                        .map(|member| member.channel_id)
+                        .collect(),
+                }
+            })
+            .unwrap_or_default();
+        if channels.is_empty() {
+            return;
+        }
+        self.feed_refreshing = true;
+        self.feed_asked = channels.len();
+        self.feed_failed = 0;
+        self.feed_note = None;
+
+        let youtube = self.youtube.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let send = |message: Msg| {
+                let _ = tx.send(message);
+                ctx.request_repaint();
+            };
+            let mut blocked = false;
+            let mut batch = Vec::new();
+            // The channels whose feeds failed. Their Videos tab is asked next.
+            let mut failed = Vec::new();
+
+            let mut feeds = futures::stream::iter(channels.into_iter().map(|id| {
+                let youtube = youtube.clone();
+                async move {
+                    let answer = youtube.channel_feed_rss(&id).await;
+                    (id, answer)
+                }
+            }))
+            .buffer_unordered(FEED_RSS_CHANNELS);
+            while let Some((id, answer)) = feeds.next().await {
+                match answer {
+                    Ok(feed) => batch.push((id, Ok(feed))),
+                    Err(FeedError::Failed(_)) => failed.push(id),
+                    Err(FeedError::Blocked) => {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if batch.len() >= FEED_BATCH {
+                    send(Msg::FeedBatch(std::mem::take(&mut batch)));
+                }
+            }
+
+            if !blocked {
+                let mut tabs = futures::stream::iter(failed.into_iter().map(|id| {
+                    let youtube = youtube.clone();
+                    async move {
+                        let answer = youtube.channel_feed_tab(&id).await;
+                        (id, answer)
+                    }
+                }))
+                .buffer_unordered(FEED_TAB_CHANNELS);
+                while let Some((id, answer)) = tabs.next().await {
+                    match answer {
+                        Ok(feed) => batch.push((id, Ok(feed))),
+                        Err(FeedError::Failed(error)) => batch.push((id, Err(error))),
+                        Err(FeedError::Blocked) => {
+                            blocked = true;
+                            break;
+                        }
+                    }
+                    if batch.len() >= FEED_BATCH {
+                        send(Msg::FeedBatch(std::mem::take(&mut batch)));
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                send(Msg::FeedBatch(batch));
+            }
+            send(Msg::FeedDone(blocked));
+        });
+    }
+
+    /// When the pause YouTube asked for ends, in milliseconds; 0 for never.
+    fn feed_cooldown_until(&self) -> i64 {
+        self.with_db(cooldown_until).unwrap_or(0)
+    }
+
+    /// YouTube turned a refresh away: nothing is refreshed for half an hour.
+    fn start_feed_cooldown(&mut self) {
+        let _ = self.with_db(|conn| start_cooldown(conn, db::now_ms()));
+    }
+
+    // ---------------------------------------------------------------- podcasts
+
+    /// Reads the followed podcasts after a follow, an unfollow or a merge.
+    fn reload_podcasts(&mut self) {
+        self.podcasts = self.with_db(db::list_podcasts).unwrap_or_default();
+        self.podcast_ids = self.podcasts.iter().map(|podcast| podcast.playlist_id.clone()).collect();
+    }
+
+    /// Shows the cached episodes of the followed podcasts. Nothing is asked of
+    /// YouTube.
+    fn read_podcast_feed(&mut self) {
+        let rows = self.with_db(|conn| db::list_podcast_feed(conn, PODCAST_FEED_LIMIT)).unwrap_or_default();
+        self.podcast_feed = Load::Ready(rows.into_iter().map(episode_card).collect());
+    }
+
+    /// Asks YouTube for the newest episodes of the podcasts `which` names, in
+    /// the background, with the subscriptions feed's manners: one refresh at
+    /// a time, and none while that feed refreshes or during the pause YouTube
+    /// asked either of them for. A podcast that fails keeps its episodes.
+    fn refresh_podcasts(&mut self, which: PodcastRefresh) {
+        let now = db::now_ms();
+        if !both_feeds_may_refresh(self.feed_refreshing, self.podcast_refreshing, self.feed_cooldown_until(), now) {
+            if self.podcast_refreshing || self.feed_refreshing {
+                // Asked when the running refresh ends.
+                self.podcast_again |= which == PodcastRefresh::Missing;
+                if which == PodcastRefresh::All && !self.podcast_refreshing {
+                    self.toast("Subscriptions are refreshing. Try again in a moment.");
+                }
+            } else if which == PodcastRefresh::All {
+                self.toast("YouTube asked for a pause. Try again later.");
+            }
+            return;
+        }
+        let podcasts = self
+            .with_db(|conn| {
+                let _ = db::prune_podcast_episodes(conn);
+                match which {
+                    PodcastRefresh::Stale => db::stale_podcasts(conn, now),
+                    PodcastRefresh::Missing => db::unfetched_podcasts(conn),
+                    PodcastRefresh::All => db::followed_podcasts(conn),
+                }
+            })
+            .unwrap_or_default();
+        if podcasts.is_empty() {
+            return;
+        }
+        self.podcast_refreshing = true;
+        self.podcast_asked = podcasts.len();
+        self.podcast_failed = 0;
+        self.podcast_note = None;
+
+        let youtube = self.youtube.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let send = |message: Msg| {
+                let _ = tx.send(message);
+                ctx.request_repaint();
+            };
+            let mut blocked = false;
+            let mut batch = Vec::new();
+            let mut feeds = futures::stream::iter(podcasts.into_iter().map(|id| {
+                let youtube = youtube.clone();
+                async move {
+                    let answer = youtube.podcast_feed(&id).await;
+                    (id, answer)
+                }
+            }))
+            .buffer_unordered(PODCAST_FETCHES);
+            while let Some((id, answer)) = feeds.next().await {
+                match answer {
+                    Ok(feed) => batch.push((id, Ok(feed))),
+                    Err(FeedError::Failed(error)) => batch.push((id, Err(error))),
+                    // Asking for more podcasts would make the pause longer.
+                    Err(FeedError::Blocked) => {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if batch.len() >= FEED_BATCH {
+                    send(Msg::PodcastBatch(std::mem::take(&mut batch)));
+                }
+            }
+            if !batch.is_empty() {
+                send(Msg::PodcastBatch(batch));
+            }
+            send(Msg::PodcastDone(blocked));
+        });
+    }
+
+    /// Follows or unfollows a podcast. Nothing is written to YouTube, and the
+    /// channel's subscription is left as it is. A new follow has its
+    /// episodes fetched at once.
+    fn set_podcast_follow(&mut self, podcast: &db::Podcast, follow: bool) {
+        match self.with_db(|conn| db::set_podcast_follow(conn, podcast, follow)) {
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
+                self.toast(format!("Could not save the podcast: {error}"));
+                return;
+            }
+            None => return,
+        }
+        self.unfollow_armed = None;
+        self.reload_podcasts();
+        self.read_podcast_feed();
+        if follow {
+            self.refresh_podcasts(PodcastRefresh::Missing);
+        }
+    }
+
+    /// Runs the query in the podcast search field, replacing the results.
+    fn start_podcast_search(&mut self) {
+        let query = self.podcast_search.input.trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let search = &mut self.podcast_search;
+        search.request += 1;
+        search.query = query.clone();
+        search.results.clear();
+        search.next = None;
+        search.loading = true;
+        search.more_loading = false;
+        search.failed = None;
+        let request = search.request;
+        let youtube = self.youtube.clone();
+        self.spawn(async move { Msg::PodcastSearch(request, youtube.search_podcasts(&query).await) });
+    }
+
+    /// Asks for the results after the ones shown.
+    fn more_podcast_results(&mut self) {
+        let search = &mut self.podcast_search;
+        let Some(token) = search.next.clone().filter(|_| !search.more_loading && !search.loading) else {
+            return;
+        };
+        search.more_loading = true;
+        search.failed = None;
+        let request = search.request;
+        let youtube = self.youtube.clone();
+        self.spawn(async move { Msg::PodcastSearchMore(request, youtube.search_podcasts_more(&token).await) });
+    }
+
+    /// The next page of the open podcast's episodes.
+    fn more_podcast_episodes(&mut self) {
+        if self.remote_playlist_more_loading {
+            return;
+        }
+        let Some(token) = self.remote_playlist_next.clone() else { return };
+        self.remote_playlist_more_loading = true;
+        let request = self.remote_playlist_request;
+        let youtube = self.youtube.clone();
+        self.spawn(async move { Msg::RemotePlaylistMore(request, youtube.playlist_more(&token).await) });
+    }
+
+    /// The card of a row the database keeps (History, Saved, a local playlist),
+    /// which stores less about a video than a listing from YouTube shows.
+    fn stored_card(video_id: &str, title: &str, channel_id: &str, channel_name: &str, duration: i64) -> VideoCard {
         VideoCard {
-            id: item.video_id.clone(),
-            title: item.title.clone(),
-            channel_id: item.channel_id.clone(),
-            channel_name: item.channel_name.clone(),
+            id: video_id.to_string(),
+            title: title.to_string(),
+            channel_id: channel_id.to_string(),
+            channel_name: channel_name.to_string(),
             channel_avatar: String::new(),
-            duration: item.duration,
+            duration,
             views: 0,
             published: String::new(),
             published_unix: 0,
@@ -1778,11 +3508,19 @@ impl App {
         }
     }
 
+    fn history_card(item: &HistoryEntry) -> VideoCard {
+        Self::stored_card(&item.video_id, &item.title, &item.channel_id, &item.channel_name, item.duration)
+    }
+
     fn find_card(&self, id: &str) -> Option<VideoCard> {
+        if let Some(card) = self.opened.as_ref().filter(|card| card.id == id) {
+            return Some(card.clone());
+        }
         for list in [
-            self.trending.ready(),
             self.search.ready().map(|results| &results.videos),
             self.feed.ready(),
+            self.podcast_feed.ready(),
+            self.remote_playlist.ready().map(|playlist| &playlist.videos),
         ] {
             if let Some(list) = list {
                 if let Some(card) = list.iter().find(|card| card.id == id) {
@@ -1826,9 +3564,11 @@ impl App {
     fn load_settings_draft(&mut self) {
         let Some(mut draft) = self.with_db(|conn| {
             let sync = SyncSettings::load(conn).info(conn);
+            if let Err(err) = crate::summary::migrate_settings(conn) {
+                eprintln!("[ai] could not sort the settings of an older build: {err}");
+            }
+            let ai_provider = crate::summary::stored_provider(conn);
             SettingsDraft {
-                region: db::get_setting(conn, "region").unwrap_or_else(|| "US".into()),
-                api_base: db::get_setting(conn, "api_base").unwrap_or_default(),
                 playback: db::get_setting(conn, "playback")
                     .unwrap_or_else(|| "embedded".into()),
                 wide_player: db::get_setting(conn, "wide_player")
@@ -1846,6 +3586,9 @@ impl App {
                 sidebar_hover: db::get_setting(conn, "sidebar_hover")
                     .map(|value| value == "1")
                     .unwrap_or(false),
+                top_bar_pinned: db::get_setting(conn, "top_bar_pinned")
+                    .map(|value| value == "1")
+                    .unwrap_or(false),
                 watch_zoom: db::get_setting(conn, "watch_zoom")
                     .map(|value| value != "0")
                     .unwrap_or(true),
@@ -1859,27 +3602,21 @@ impl App {
                     .map(|value| value != "0")
                     .unwrap_or(true),
                 mpv_path: db::get_setting(conn, "mpv_path").unwrap_or_default(),
-                api_current: self.api.current_endpoint(),
                 history_enabled: db::get_setting(conn, "history_enabled")
                     .map(|v| v != "0")
                     .unwrap_or(true),
                 ai_enabled: db::get_setting(conn, "ai_enabled")
                     .map(|v| v == "1")
                     .unwrap_or(false),
-                ai_endpoint: db::get_setting(conn, "ai_endpoint")
-                    .unwrap_or_else(|| "https://api.openai.com/v1".to_string()),
-                ai_model: db::get_setting(conn, "ai_model")
-                    .unwrap_or_else(|| "gpt-4o-mini".to_string()),
+                ai_provider,
+                ai_endpoint: db::get_setting(conn, "ai_endpoint").unwrap_or_default(),
+                ai_model: crate::summary::stored_model(conn, ai_provider),
                 ai_key: String::new(),
-                has_ai_key: db::get_setting(conn, "ai_key")
-                    .map(|v| !v.is_empty())
-                    .unwrap_or(false),
+                has_ai_key: !crate::summary::stored_key(conn, ai_provider).is_empty(),
                 autoplay_next: db::get_setting(conn, "autoplay_next")
                     .map(|v| v != "0")
                     .unwrap_or(true),
-                sponsor_enabled: db::get_setting(conn, "sponsor_enabled")
-                    .map(|v| v == "1")
-                    .unwrap_or(false),
+                sponsor_enabled: crate::sponsor::enabled(conn),
                 sponsor_categories: db::get_setting(conn, "sponsor_categories")
                     .unwrap_or_else(|| "sponsor,selfpromo,intro,outro".to_string()),
                 gamepad_enabled: db::get_setting(conn, "gamepad")
@@ -1900,10 +3637,10 @@ impl App {
         }) else {
             return;
         };
-        draft.api_current = self.api.current_endpoint();
         self.wide_player = draft.wide_player;
         self.preview_enabled = draft.previews;
         self.sidebar_hover = draft.sidebar_hover;
+        self.set_top_bar_pinned(draft.top_bar_pinned);
         self.watch_zoom = draft.watch_zoom;
         self.anim_speed = draft.anim_speed.clone();
         if !self.sidebar_hover {
@@ -1930,8 +3667,6 @@ impl App {
         let mode_changed = new_mode != self.player.mode;
         let path_changed = new_path != self.player.mpv;
         let saved = self.with_db(|conn| {
-            let _ = db::set_setting(conn, "region", &draft.region);
-            let _ = db::set_setting(conn, "api_base", draft.api_base.trim());
             let _ = db::set_setting(conn, "playback", new_mode.setting());
             let _ = db::set_setting(
                 conn,
@@ -1956,6 +3691,11 @@ impl App {
             );
             let _ = db::set_setting(
                 conn,
+                "top_bar_pinned",
+                if draft.top_bar_pinned { "1" } else { "0" },
+            );
+            let _ = db::set_setting(
+                conn,
                 "watch_zoom",
                 if draft.watch_zoom { "1" } else { "0" },
             );
@@ -1977,10 +3717,12 @@ impl App {
                 "ai_enabled",
                 if draft.ai_enabled { "1" } else { "0" },
             );
+            let provider = draft.ai_provider;
+            let _ = db::set_setting(conn, crate::summary::PROVIDER_SETTING, provider.id());
             let _ = db::set_setting(conn, "ai_endpoint", draft.ai_endpoint.trim());
-            let _ = db::set_setting(conn, "ai_model", draft.ai_model.trim());
+            let _ = db::set_setting(conn, provider.model_setting(), draft.ai_model.trim());
             if !draft.ai_key.trim().is_empty() {
-                let _ = db::set_setting(conn, "ai_key", draft.ai_key.trim());
+                let _ = db::set_setting(conn, provider.key_setting(), draft.ai_key.trim());
             }
             let _ = db::set_setting(
                 conn,
@@ -2014,11 +3756,6 @@ impl App {
             sync.auto = draft.sync_auto;
             sync.save(conn).is_ok()
         });
-        self.api.set_custom(if draft.api_base.trim().is_empty() {
-            None
-        } else {
-            Some(draft.api_base.trim().to_string())
-        });
         if mode_changed || path_changed {
             self.player.configure(new_mode, new_path);
             self.attempted = None;
@@ -2037,10 +3774,6 @@ impl App {
         self.player.set_speed(self.settings.playback_speed as f64);
         self.set_quality(Quality::from_setting(&self.settings.quality));
         self.refresh_sync_status();
-        self.trending = Load::Idle;
-        if matches!(self.route, Route::Trending) {
-            self.ensure_loaded();
-        }
         if saved != Some(true) {
             self.toast("Could not save settings");
         }
@@ -2119,31 +3852,96 @@ impl App {
         }
     }
 
+    /// Drops what is held in memory of the library after a merge changed the
+    /// database underneath: a finished sync, or an imported library file.
+    fn reload_library(&mut self) {
+        self.refresh_subs();
+        self.reload_feed_tabs();
+        self.history = Load::Idle;
+        self.stats = Load::Idle;
+        self.read_feed();
+        self.refresh_feed(FeedRefresh::Missing);
+        self.backfill_avatars();
+        self.reload_podcasts();
+        self.read_podcast_feed();
+        self.refresh_podcasts(PodcastRefresh::Missing);
+        self.saved = Load::Idle;
+        self.reload_saved_ids();
+        self.playlists = Load::Idle;
+        self.playlist_items = Load::Idle;
+        self.reload_synced_settings();
+        self.ensure_loaded();
+    }
+
     fn refresh_subs(&mut self) {
         self.subs = self
             .with_db(|conn| db::list_subscriptions(conn))
             .unwrap_or_default();
+        // An avatar that is not on one of YouTube's image hosts counts as
+        // missing: it is not fetched, and the backfill replaces it.
+        for sub in &mut self.subs {
+            if !is_youtube_image(&sub.channel_avatar) {
+                sub.channel_avatar.clear();
+            }
+        }
+        self.reload_feed_hidden();
+    }
 
-        // Subscriptions saved before avatars were stored have no image.
-        // Fetch each one once so the sidebar can show the real logo.
+    fn reload_feed_hidden(&mut self) {
+        self.feed_hidden = self.with_db(db::feed_hidden_channels).unwrap_or_default();
+    }
+
+    /// Fetches the avatar of each subscription that has none, three channel
+    /// pages at a time, so the sidebar can show the real logo.
+    ///
+    /// It waits for a running feed refresh, which learns the avatar of every
+    /// channel it had to read the Videos tab of, and asks only for what is
+    /// still missing after it. Opening a channel's page stores its avatar too.
+    fn backfill_avatars(&mut self) {
+        let waiting = self.avatar_backfill || self.feed_refreshing;
+        if !may_refresh(waiting, self.feed_cooldown_until(), db::now_ms()) {
+            return;
+        }
         let missing: Vec<String> = self
             .subs
             .iter()
-            .filter(|sub| sub.channel_avatar.is_empty())
+            .filter(|sub| sub.channel_avatar.is_empty() && !self.avatar_requests.contains(&sub.channel_id))
             .map(|sub| sub.channel_id.clone())
             .collect();
-        for id in missing {
-            if !self.avatar_requests.insert(id.clone()) {
-                continue;
-            }
-            let api = self.api.clone();
-            self.spawn(async move {
-                Msg::SubAvatar(
-                    id.clone(),
-                    api.channel(&id).await.map(|channel| channel.avatar).ok(),
-                )
-            });
+        if missing.is_empty() {
+            return;
         }
+        self.avatar_backfill = true;
+
+        let youtube = self.youtube.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.rt.spawn(async move {
+            let send = |message: Msg| {
+                let _ = tx.send(message);
+                ctx.request_repaint();
+            };
+            let mut blocked = false;
+            let mut pages = futures::stream::iter(missing.into_iter().map(|id| {
+                let youtube = youtube.clone();
+                async move {
+                    let answer = youtube.channel_feed_tab(&id).await;
+                    (id, answer)
+                }
+            }))
+            .buffer_unordered(FEED_TAB_CHANNELS);
+            while let Some((id, answer)) = pages.next().await {
+                match answer {
+                    Ok(page) => send(Msg::SubAvatar(id, Some(page.avatar))),
+                    Err(FeedError::Failed(_)) => send(Msg::SubAvatar(id, None)),
+                    Err(FeedError::Blocked) => {
+                        blocked = true;
+                        break;
+                    }
+                }
+            }
+            send(Msg::AvatarsDone(blocked));
+        });
     }
 
     /// First launch on a machine that has exactly one cloud client signed in:
@@ -2192,7 +3990,14 @@ impl App {
     /// Auto-sync runs in the background every few minutes, so a second device
     /// catches up without anyone pressing anything.
     fn auto_sync_tick(&mut self) {
-        if self.sync_busy || self.last_auto_sync.elapsed() < Duration::from_secs(300) {
+        const EVERY: Duration = Duration::from_secs(300);
+        if self.sync_busy {
+            return;
+        }
+        let since = self.last_auto_sync.elapsed();
+        if since < EVERY {
+            // An idle window is not drawn, so wake for the next one.
+            self.ctx.request_repaint_after(EVERY - since);
             return;
         }
         self.adopt_rclone_if_needed();
@@ -2298,11 +4103,11 @@ impl App {
             };
             ui.painter().line_segment(
                 [point(0.1, 0.55), point(0.42, 0.85)],
-                egui::Stroke::new(1.8, color),
+                egui::Stroke::new(1.8_f32, color),
             );
             ui.painter().line_segment(
                 [point(0.42, 0.85), point(0.92, 0.18)],
-                egui::Stroke::new(1.8, color),
+                egui::Stroke::new(1.8_f32, color),
             );
         } else {
             ui.painter().circle_filled(icon.center(), 3.5, color);
@@ -2315,7 +4120,7 @@ impl App {
             color,
         );
         if response.clicked() {
-            self.navigate(Route::Settings);
+            self.open_settings(SettingsLink::Sync);
         }
         let hint = if !self.sync_status.last_error.is_empty() {
             self.sync_status.last_error.clone()
@@ -2363,11 +4168,11 @@ impl App {
             };
             painter.line_segment(
                 [point(0.1, 0.55), point(0.42, 0.85)],
-                egui::Stroke::new(1.8, color),
+                egui::Stroke::new(1.8_f32, color),
             );
             painter.line_segment(
                 [point(0.42, 0.85), point(0.92, 0.18)],
-                egui::Stroke::new(1.8, color),
+                egui::Stroke::new(1.8_f32, color),
             );
         } else {
             painter.circle_filled(rect.center(), 3.5, color);
@@ -2436,16 +4241,17 @@ impl App {
     /// keeps the usual resume point.
     fn start_playback_at(&mut self, card: &VideoCard, at: Option<f64>) {
         self.flush_watch();
-        let resume = self
-            .with_db(|conn| db::history_position(conn, &card.id))
-            .unwrap_or(0);
-        let start_at = at.unwrap_or_else(|| {
-            if resume > 5 && (card.duration == 0 || resume < card.duration - 10) {
-                resume as f64
-            } else {
-                0.0
-            }
-        });
+        self.opened = Some(card.clone());
+        self.live_id = card.live.then(|| card.id.clone());
+        // A card that does not know its length asks history, so a video
+        // watched to its end starts over instead of resuming at its end.
+        let (resume, length) = self
+            .with_db(|conn| {
+                let length = if card.duration > 0 { card.duration } else { db::history_duration(conn, &card.id) };
+                (db::history_position(conn, &card.id), length)
+            })
+            .unwrap_or((0, card.duration));
+        let start_at = at.unwrap_or_else(|| resume_point(card.live, resume, length));
         // The player bar appears now, before the stream URL is even known.
         if let Err(err) = self.player.begin(
             &card.id,
@@ -2481,43 +4287,160 @@ impl App {
                 height,
                 restore_pause: false,
             });
-            self.resolve(&card.id, height);
+            self.resolve(&card.id, height, stream::Intent::Play);
         }
     }
 
+    /// Hand a resolved stream to the player. What was resolved is the latest
+    /// word on whether the video is live: a card can be older than the end of
+    /// a stream, and a card from the library never knew.
     fn load_stream(&mut self, id: &str, stream: &Resolved, start_at: f64) {
         if let Some(probe) = &mut self.load_probe {
             if probe.id == id {
                 probe.loaded_at = Some(Instant::now());
             }
         }
+        self.live_id = stream.live.then(|| id.to_string());
+        // What loads has started, whatever the watch page said a moment ago.
+        if self.detail_id == id {
+            self.detail_upcoming = false;
+        }
+        // A live stream starts where it is now, never at a stored position.
+        let start_at = if stream.live { 0.0 } else { start_at };
+        if self.away.aids.log {
+            eprintln!("[away] load {id} at {start_at:.1}");
+        }
         self.player
             .load(&stream.video, stream.audio.as_deref(), id, start_at);
     }
 
+    /// Whether the video that was last started is this one and is live.
+    fn is_live(&self, id: &str) -> bool {
+        self.live_id.as_deref() == Some(id)
+    }
+
+    /// End what was started for a stream that turned out not to have begun.
+    /// Nothing failed, so nothing is said: the watch page shows when it
+    /// starts. `attempted` stays set, so nothing starts it again by itself.
+    fn stop_unstarted(&mut self, id: &str) {
+        if self.pending_play.as_ref().is_some_and(|pending| pending.card.id == id) {
+            self.pending_play = None;
+            self.player.stop();
+        }
+    }
+
     /// Resolve a video's stream URLs in the background. Deduplicated by the
     /// cache, so hovering and then clicking only ever runs yt-dlp once.
-    fn resolve(&mut self, id: &str, height: u32) {
+    fn resolve(&mut self, id: &str, height: u32, intent: stream::Intent) {
+        // While YouTube refuses this network a hover asks for nothing: it
+        // would be refused too, and keeps the network flagged.
+        let refused = self.bot_check_until.is_some_and(|until| Instant::now() < until);
+        if refused && intent == stream::Intent::Prefetch {
+            return;
+        }
         if !self.streams.claim(id, height) {
             return;
         }
         self.player.warm();
+        // A video the user opens meanwhile is asked for as them at once,
+        // where that is allowed, instead of being refused first.
+        if refused {
+            if let Some(cookies) = self.session_copy() {
+                self.resolve_signed(id, height, cookies);
+                return;
+            }
+        }
+        let options = stream::Options {
+            intent,
+            known_live: self.is_live(id),
+            streamlink: self.streamlink_enabled,
+            ..stream::Options::from(height)
+        };
         let id = id.to_string();
         self.spawn(async move {
-            let result = stream::resolve(&id, height).await;
+            let result = stream::resolve(&id, options).await;
             Msg::Stream(id, height, result)
         });
     }
 
+    /// A private copy of the session's cookies for one signed stream lookup,
+    /// when the user is signed in and has left "Play as me" on. The lookup
+    /// deletes it.
+    fn session_copy(&self) -> Option<stream::CookieCopy> {
+        if !self.account_playback || self.youtube.session_state() != SessionState::SignedIn {
+            return None;
+        }
+        let folder = self.session_folder.as_ref().ok()?;
+        match self.youtube.write_session_cookies(folder, &stream::session_copy_name()) {
+            Ok(path) => Some(stream::CookieCopy::new(path)),
+            Err(err) => {
+                eprintln!("[stream] {err}");
+                None
+            }
+        }
+    }
+
+    /// Asks for a video's stream as the signed-in user. Only for a video the
+    /// user opened, after YouTube refused the anonymous lookup.
+    fn resolve_signed(&mut self, id: &str, height: u32, cookies: stream::CookieCopy) {
+        let known_live = self.is_live(id);
+        let id = id.to_string();
+        self.spawn(async move {
+            let result = stream::resolve_signed(&id, height, known_live, cookies).await;
+            Msg::Stream(id, height, result)
+        });
+    }
+
+    /// The "Play as me" switch of the Account card. It belongs to this device
+    /// and its sign-in, so it is stored at once and is not synced.
+    fn account_playback_setting(&mut self, ui: &mut Ui) {
+        let mut enabled = self.account_playback;
+        if t::checkbox(ui, &mut enabled, "Play as me when YouTube asks for a sign-in").changed() {
+            let value = if enabled { "1" } else { "0" };
+            if self.with_db(|conn| db::set_setting(conn, ACCOUNT_PLAYBACK_KEY, value).is_ok()) == Some(true) {
+                self.account_playback = enabled;
+            } else {
+                self.toast("Could not save the setting");
+            }
+        }
+        ui.label(
+            RichText::new(
+                "YouTube sometimes refuses to play anything on a network until the viewer signs in (\u{201c}confirm you\u{2019}re not a bot\u{201d}). With this on, a video you open is then asked for with your account. Hovers, previews and downloads never use it, and nothing is written to your account. YouTube does not support using an account outside its own apps and can restrict one that is.",
+            )
+            .size(12.0)
+            .color(t::dim_2()),
+        );
+    }
+
     /// Prefetch once the pointer has rested on a card, so sweeping across the
     /// grid does not launch a resolver per card. The same timer gates previews.
-    fn prefetch_hover(&mut self, id: &str) {
-        if self.hover_card.as_ref().map(|(hovered, _)| hovered.as_str()) != Some(id) {
-            self.hover_card = Some((id.to_string(), Instant::now()));
+    ///
+    /// A card marked live is left alone: prefetched, it would sit in the
+    /// cache from the built-in path and a click would never reach Streamlink.
+    /// Its watch page is fetched like any other.
+    ///
+    /// Every list calls this for the video under the pointer, with or without
+    /// a thumbnail to preview: it is the one way a hover starts anything.
+    fn prefetch_hover(&mut self, id: &str, live: bool) {
+        // Without this the end of the frame takes the pointer to have left,
+        // and restarts the timer. A hovered thumbnail adds its preview after.
+        self.hover_now = Some((id.to_string(), live, None));
+        if self.hover_card.as_ref().map(|(hovered, ..)| hovered.as_str()) != Some(id) {
+            self.hover_card = Some((id.to_string(), Instant::now(), false));
+        }
+        let mut ask = false;
+        if let Some((_, since, asked)) = &mut self.hover_card {
+            if !*asked && since.elapsed() >= Duration::from_millis(140) {
+                *asked = true;
+                ask = true;
+            }
+        }
+        if ask {
+            self.fetch_detail(id);
         }
         let height = self.player.quality.height();
-        if self.streams.get(id, height).is_none() {
-            if let Some((_, since)) = &self.hover_card {
+        if !live && self.streams.get(id, height).is_none() {
+            if let Some((_, since, _)) = &self.hover_card {
                 if since.elapsed() >= Duration::from_millis(140)
                     && !self.prefetched.contains(&(id.to_string(), height))
                 {
@@ -2529,7 +4452,7 @@ impl App {
                         );
                     }
                     self.prefetched.insert((id.to_string(), height));
-                    self.resolve(id, height);
+                    self.resolve(id, height, stream::Intent::Prefetch);
                     // The card grid only shows the 320 px thumb; having the
                     // full still ready is what makes the expand sharp.
                     self.thumbs.get(
@@ -2555,12 +4478,17 @@ impl App {
             self.stop_preview();
             return;
         };
+        // The pointer is on the video's row, not on a thumbnail that previews.
+        let Some(start_at) = start_at else {
+            self.stop_preview();
+            return;
+        };
         if live || !self.preview_enabled {
             self.stop_preview();
             return;
         }
         let elapsed = match &self.hover_card {
-            Some((hovered, since)) if hovered == &id => since.elapsed(),
+            Some((hovered, since, _)) if hovered == &id => since.elapsed(),
             _ => {
                 self.stop_preview();
                 return;
@@ -2649,7 +4577,7 @@ impl App {
                 height: quality.height(),
                 restore_pause,
             });
-            self.resolve(&card.id, quality.height());
+            self.resolve(&card.id, quality.height(), stream::Intent::Play);
         }
     }
 
@@ -2683,7 +4611,9 @@ impl App {
                 .unwrap_or(false)
         });
         self.refresh_subs();
-        self.feed = Load::Idle;
+        self.read_feed();
+        self.refresh_feed(FeedRefresh::Missing);
+        self.backfill_avatars();
     }
 
     fn account_watch(&mut self) {
@@ -2707,7 +4637,9 @@ impl App {
         }
 
         if self.settings.sponsor_enabled && !snapshot.paused {
-            if let Some(id) = self.player.now().map(|now| now.video_id.clone()) {
+            // Segments can have arrived before the video was found to be live.
+            let recorded = self.player.now().map(|now| now.video_id.clone()).filter(|id| !self.is_live(id));
+            if let Some(id) = recorded {
                 let target = self.sponsor.get(&id).and_then(|state| match state {
                     Load::Ready(segments) => {
                         crate::sponsor::skip_target(segments, snapshot.position)
@@ -2721,6 +4653,7 @@ impl App {
         }
 
         if snapshot.ended {
+            let ended = self.player.now().map(|now| now.video_id.clone());
             self.flush_watch();
             self.player.stop();
             self.attempted = None;
@@ -2734,10 +4667,15 @@ impl App {
                 if let Some(next) = self.queue.first().cloned() {
                     self.queue.remove(0);
                     self.persist_queue();
-                    // Navigate first: leaving one watch page for another stops
-                    // the player, which would kill a stream started before it.
-                    self.navigate(Route::Watch(next.id.clone()));
-                    if self.attempted.as_deref() != Some(next.id.as_str()) {
+                    // On the ended video's page the next one opens there. On
+                    // any other page it plays where the last one did, without
+                    // taking the user anywhere.
+                    if away::next_opens_its_page(&self.route, ended.as_deref()) {
+                        self.navigate(Route::Watch(next.id.clone()));
+                        if self.attempted.as_deref() != Some(next.id.as_str()) {
+                            self.start_playback(&next);
+                        }
+                    } else {
                         self.start_playback(&next);
                     }
                 }
@@ -2789,7 +4727,13 @@ impl App {
             return;
         };
         let seconds = self.watch_acc.floor() as i64;
-        let position = self.player.snapshot().position as i64;
+        let snapshot = self.player.snapshot();
+        let (position, duration) = watch_progress(
+            self.is_live(&now.video_id),
+            now.duration_hint,
+            snapshot.position,
+            snapshot.duration,
+        );
         self.watch_acc = 0.0;
         self.last_flush = Instant::now();
         let _ = self.with_db(|conn| {
@@ -2800,7 +4744,7 @@ impl App {
                     title: &now.title,
                     channel_id: &now.channel_id,
                     channel_name: &now.channel_name,
-                    duration: now.duration_hint,
+                    duration,
                     position,
                     seconds,
                     new_view: false,
@@ -2814,10 +4758,11 @@ impl App {
 
     fn handle(&mut self, message: Msg) {
         match message {
-            Msg::Trending(result) => self.trending = loaded(result),
-            Msg::Search(query, page, result) => {
-                if self.route == Route::Search(query, page) {
-                    self.search = loaded(result);
+            Msg::Search(query, result) => {
+                // An answer to a query the user has since replaced is dropped.
+                if self.search_query == query {
+                    self.search_next = result.as_ref().ok().and_then(|page| page.next.clone());
+                    self.search = loaded(result.map(|page| page.results));
                     // Debug aid for screenshots: open the first result so an
                     // embedded video can be inspected without a click.
                     if self.autoplay_first && !self.player.is_active() {
@@ -2834,6 +4779,20 @@ impl App {
                     }
                 }
             }
+            Msg::SearchMore(query, more) => {
+                if self.search_query == query {
+                    self.search_more_loading = false;
+                    if let Load::Ready(results) = &mut self.search {
+                        self.search_next = more.next;
+                        // Pages can repeat an item.
+                        for card in more.items {
+                            if !results.videos.iter().any(|existing| existing.id == card.id) {
+                                results.videos.push(card);
+                            }
+                        }
+                    }
+                }
+            }
             Msg::Suggestions(query, (terms, channels)) => {
                 if self.search_input.trim() == query {
                     self.suggest_terms = terms;
@@ -2846,9 +4805,53 @@ impl App {
                     self.ctx.request_repaint();
                 }
             }
-            Msg::RemotePlaylist(id, result) => {
-                if self.remote_playlist_id == id {
-                    self.remote_playlist = loaded(result);
+            Msg::RemotePlaylist(request, result) => {
+                if request == self.remote_playlist_request {
+                    let podcast = result.as_ref().is_ok_and(|page| page.playlist.podcast.is_some());
+                    if podcast {
+                        self.remote_playlist_next = result.as_ref().ok().and_then(|page| page.next.clone());
+                    } else {
+                        self.remote_playlist_rest = result.as_ref().is_ok_and(|page| page.next.is_some());
+                    }
+                    self.remote_playlist = loaded(result.map(|page| page.playlist));
+                    if let Load::Ready(playlist) = &mut self.remote_playlist {
+                        newest_first_if_podcast(playlist);
+                    }
+                }
+            }
+            Msg::RemotePlaylistMore(request, result) => {
+                if request != self.remote_playlist_request {
+                    return;
+                }
+                let podcast = self.remote_playlist.ready().is_some_and(|playlist| playlist.podcast.is_some());
+                if podcast {
+                    self.remote_playlist_more_loading = false;
+                    match result {
+                        Ok(page) => {
+                            self.remote_playlist_next = page.next;
+                            if let Load::Ready(playlist) = &mut self.remote_playlist {
+                                let known: HashSet<String> =
+                                    playlist.videos.iter().map(|video| video.id.clone()).collect();
+                                playlist.videos.extend(page.items.into_iter().filter(|video| !known.contains(&video.id)));
+                                newest_first_if_podcast(playlist);
+                            }
+                        }
+                        // The token stays, so Load more can ask again.
+                        Err(error) => self.toast(format!("More episodes could not be loaded: {error}")),
+                    }
+                    return;
+                }
+                match result {
+                    Ok(page) => {
+                        self.remote_playlist_rest = page.next.is_some();
+                        if let Load::Ready(playlist) = &mut self.remote_playlist {
+                            playlist.videos.extend(page.items);
+                        }
+                    }
+                    Err(_) => {
+                        self.remote_playlist_rest = false;
+                        self.toast("The rest of this playlist could not be loaded");
+                    }
                 }
             }
             Msg::Summary(id, result) => {
@@ -2889,7 +4892,36 @@ impl App {
                             }
                         }
                     }
-                    Err(err) => {
+                    Err(stream::NoStream::Upcoming) => {
+                        self.streams.release(&id, height);
+                        if self.detail_id == id {
+                            self.detail_upcoming = true;
+                        }
+                        self.stop_unstarted(&id);
+                    }
+                    Err(stream::NoStream::BotCheck) => {
+                        self.streams.release(&id, height);
+                        self.bot_check_until = Some(Instant::now() + BOT_CHECK_PAUSE);
+                        if waiting {
+                            // The user opened this video: ask once more, as
+                            // them. That lookup never answers with the bot
+                            // check, so this cannot go round again.
+                            match self.session_copy() {
+                                Some(cookies) => {
+                                    self.streams.claim(&id, height);
+                                    self.resolve_signed(&id, height, cookies);
+                                }
+                                None => {
+                                    self.pending_play = None;
+                                    self.player.stop();
+                                    self.attempted = None;
+                                    let signed_in = self.youtube.session_state() == SessionState::SignedIn;
+                                    self.toast(bot_check_message(signed_in));
+                                }
+                            }
+                        }
+                    }
+                    Err(stream::NoStream::Failed(err)) => {
                         self.streams.release(&id, height);
                         if waiting {
                             self.pending_play = None;
@@ -2900,40 +4932,140 @@ impl App {
                     }
                 }
             }
-            Msg::Feed(result) => self.feed = loaded(result),
-            Msg::ChannelMore(id, mut more) => {
-                self.channel_more_loading = false;
-                if more.is_empty() {
-                    self.channel_exhausted = true;
+            Msg::FeedBatch(answers) => {
+                let mut avatars = false;
+                let now = db::now_ms();
+                for (id, answer) in &answers {
+                    self.feed_failed += usize::from(answer.is_err());
+                    let _ = self.with_db(|conn| store_channel_feed(conn, id, answer, now));
+                    // The Videos tab brought the channel's avatar along.
+                    let avatar = answer.as_ref().map(|feed| feed.avatar.as_str()).unwrap_or_default();
+                    let missing = self
+                        .subs
+                        .iter()
+                        .any(|sub| sub.channel_id == *id && sub.channel_avatar.is_empty());
+                    if missing && !avatar.is_empty() {
+                        let _ = self.with_db(|conn| db::set_subscription_avatar(conn, id, avatar));
+                        avatars = true;
+                    }
+                    // A channel that is only in a tab has no other way to get one.
+                    if !avatar.is_empty() {
+                        let _ = self.with_db(|conn| db::set_feed_tab_channel_avatar(conn, id, avatar));
+                    }
                 }
+                if avatars {
+                    self.refresh_subs();
+                }
+                self.read_feed();
+            }
+            Msg::FeedDone(blocked) => {
+                self.feed_refreshing = false;
+                self.feed_note = feed_note(self.feed_asked, self.feed_failed, blocked);
+                if blocked {
+                    self.start_feed_cooldown();
+                }
+                if std::mem::take(&mut self.feed_again) {
+                    self.refresh_feed(FeedRefresh::Missing);
+                }
+                self.backfill_avatars();
+                // The episodes refresh waited for this one to end.
+                if std::mem::take(&mut self.podcast_again) {
+                    self.refresh_podcasts(PodcastRefresh::Missing);
+                } else if self.route == Route::Podcasts {
+                    self.refresh_podcasts(PodcastRefresh::Stale);
+                }
+            }
+            Msg::PodcastSearch(request, result) => {
+                let search = &mut self.podcast_search;
+                if request != search.request {
+                    return;
+                }
+                search.loading = false;
+                match result {
+                    Ok(page) => {
+                        search.results = page.items;
+                        search.next = page.next;
+                    }
+                    Err(error) => search.failed = Some(error),
+                }
+            }
+            Msg::PodcastSearchMore(request, result) => {
+                let search = &mut self.podcast_search;
+                if request != search.request {
+                    return;
+                }
+                search.more_loading = false;
+                match result {
+                    Ok(page) => {
+                        let known: HashSet<String> = search.results.iter().map(|card| card.id.clone()).collect();
+                        search.results.extend(page.items.into_iter().filter(|card| !known.contains(&card.id)));
+                        search.next = page.next;
+                    }
+                    // The token stays, so Load more asks again.
+                    Err(error) => search.failed = Some(error),
+                }
+            }
+            Msg::PodcastBatch(answers) => {
+                let now = db::now_ms();
+                for (id, answer) in &answers {
+                    self.podcast_failed += usize::from(answer.is_err());
+                    let _ = self.with_db(|conn| store_podcast_feed(conn, id, answer, now));
+                }
+                self.read_podcast_feed();
+            }
+            Msg::PodcastDone(blocked) => {
+                self.podcast_refreshing = false;
+                self.podcast_note = podcast_note(self.podcast_asked, self.podcast_failed, blocked);
+                if blocked {
+                    self.start_feed_cooldown();
+                }
+                if std::mem::take(&mut self.podcast_again) {
+                    self.refresh_podcasts(PodcastRefresh::Missing);
+                }
+                // The subscriptions refresh waited for this one to end.
+                if std::mem::take(&mut self.feed_again) {
+                    self.refresh_feed(FeedRefresh::Missing);
+                } else if self.route == Route::Subscriptions {
+                    self.refresh_feed(FeedRefresh::Stale);
+                }
+            }
+            Msg::ChannelMore(id, more) => {
+                self.channel_more_loading = false;
                 // A page that arrives after the user left must not leak into
                 // another channel's list, and pages can repeat an item.
                 let still_open = matches!(&self.route, Route::Channel(open) if open == &id);
                 if id == self.channel_id && still_open {
-                    let arrived = more.len();
-                    let mut appended = 0;
-                    for card in more.drain(..) {
+                    self.channel_next = more.next;
+                    for card in more.items {
                         if !self
                             .channel_videos
                             .iter()
                             .any(|existing| existing.id == card.id)
                         {
                             self.channel_videos.push(card);
-                            appended += 1;
                         }
                     }
-                    // An instance that ignores the page parameter repeats the
-                    // first page forever; stop instead of fetching 25 copies.
-                    if arrived > 0 && appended == 0 {
-                        self.channel_exhausted = true;
-                    }
+                }
+            }
+            Msg::ChannelPodcasts(id, result) => {
+                if self.channel_id == id {
+                    self.channel_podcasts = loaded(result);
                 }
             }
             Msg::Channel(id, result) => {
                 if self.route == Route::Channel(id.clone()) {
+                    if let Ok(page) = &result {
+                        self.channel_next = page.next.clone();
+                    }
+                    let result = result.map(|page| page.channel);
                     if let Ok(channel) = &result {
                         if self.channel_videos.is_empty() {
                             self.channel_videos = channel.videos.clone();
+                        }
+                        if !channel.avatar.is_empty() {
+                            let _ = self.with_db(|conn| {
+                                db::set_feed_tab_channel_avatar(conn, &channel.id, &channel.avatar)
+                            });
                         }
                         if !channel.avatar.is_empty()
                             && self
@@ -2949,23 +5081,54 @@ impl App {
                     self.channel = loaded(result);
                 }
             }
+            Msg::DetailFetched(id, result) => {
+                match &result {
+                    Ok(watch) => self.details.store(&id, (**watch).clone(), Instant::now()),
+                    Err(_) => self.details.release(&id),
+                }
+                // A hover's page is only kept. The page of the video being
+                // opened is shown, whichever of the two asked for it.
+                if self.detail_id == id && matches!(self.description, Load::Loading) {
+                    self.handle(Msg::Detail(id, self.detail_request, result));
+                }
+            }
             Msg::Detail(id, request, result) => {
                 if !self.expects_detail(&id, request) {
                     return;
                 }
-                if let Ok(mut detail) = result {
-                    if detail.card.channel_avatar.is_empty() {
-                        if let Some(previous) = self.find_card(&id) {
+                self.detail_chapters.clear();
+                self.detail_upcoming = false;
+                if let Ok(watch) = result {
+                    let Watch { mut detail, chapters, comments, upcoming } = *watch;
+                    self.detail_upcoming = upcoming;
+                    if let Some(previous) = self.find_card(&id) {
+                        if detail.card.channel_avatar.is_empty() {
                             detail.card.channel_avatar = previous.channel_avatar;
                         }
+                        // The watch page does not say how long the video is;
+                        // the card it was opened from does.
+                        if detail.card.duration == 0 {
+                            detail.card.duration = previous.duration;
+                        }
                     }
+                    self.detail_chapters = chapters;
+                    self.start_comments(&id, comments);
                     let card = detail.card.clone();
                     let has_description = !detail.description.trim().is_empty();
                     if has_description {
                         self.description = Load::Ready(detail.description.clone());
                     }
-                    self.detail = Load::Ready(*detail);
-                    self.maybe_start(&card);
+                    self.detail = Load::Ready(detail);
+                    if upcoming {
+                        self.stop_unstarted(&id);
+                    } else {
+                        // The watch page knows a live stream that a card from
+                        // the library was started as an ordinary video.
+                        if card.live && self.player.now().is_some_and(|now| now.video_id == id) {
+                            self.live_id = Some(id.clone());
+                        }
+                        self.maybe_start(&card);
+                    }
                     if has_description {
                         return;
                     }
@@ -2973,12 +5136,29 @@ impl App {
                 self.spawn(async move {
                     let started = Instant::now();
                     let result = stream::video_metadata(&id).await
-                        .and_then(|value| crate::api::ytdlp_detail(&value, &id));
+                        .and_then(|value| rusttube_youtube::text::ytdlp_detail(&value, &id));
                     if stream::timing_enabled() && result.is_ok() {
                         eprintln!("yt-dlp metadata recovered for {id} in {:?}", started.elapsed());
                     }
                     Msg::Description(id, request, result.map(Box::new))
                 });
+            }
+            Msg::Comments(id, parent, token, result) => {
+                // The user has moved on to another video.
+                if id != self.comments_for {
+                    return;
+                }
+                let Some(result) = result.transpose() else {
+                    self.comments = None;
+                    return;
+                };
+                let list = match &parent {
+                    None => self.comments.as_mut(),
+                    Some(comment) => self.replies.get_mut(comment),
+                };
+                if let Some(list) = list {
+                    list.receive(&token, result);
+                }
             }
             Msg::Description(id, request, result) => {
                 if !self.expects_detail(&id, request) {
@@ -3021,32 +5201,147 @@ impl App {
                     });
                     self.refresh_subs();
                 }
+                self.avatar_requests.insert(id);
+            }
+            Msg::AvatarsDone(blocked) => {
+                self.avatar_backfill = false;
+                if blocked {
+                    self.start_feed_cooldown();
+                }
             }
             Msg::Sync(result) => {
                 self.sync_busy = false;
                 match result {
-                    Ok(_) => {
-                        self.refresh_subs();
-                        self.history = Load::Idle;
-                        self.stats = Load::Idle;
-                        self.feed = Load::Idle;
-                        self.saved = Load::Idle;
-                        self.playlists = Load::Idle;
-                        self.playlist_items = Load::Idle;
-                        self.reload_synced_settings();
-                        self.ensure_loaded();
-                    }
+                    Ok(_) => self.reload_library(),
                     Err(err) => self.toast(err),
                 }
                 self.refresh_sync_status();
             }
+            Msg::Download(id, downloads::Event::Progress(progress)) => {
+                if let Some(running) = self.running.get_mut(&id) {
+                    running.progress = Some(progress);
+                }
+            }
+            Msg::Download(id, downloads::Event::Finished(outcome)) => {
+                self.running.remove(&id);
+                let title = self
+                    .downloads
+                    .iter()
+                    .find(|row| row.id == id)
+                    .map(|row| row.title.clone())
+                    .unwrap_or_default();
+                match outcome {
+                    downloads::Outcome::Done(file) => {
+                        self.set_download_state(id, DownloadState::Done, &file.to_string_lossy(), "");
+                        self.toast(format!("Downloaded {title}"));
+                    }
+                    downloads::Outcome::Failed(error) => {
+                        self.set_download_state(id, DownloadState::Failed, "", &error);
+                        self.toast(format!("Download failed: {title}"));
+                    }
+                    downloads::Outcome::Cancelled => {
+                        self.set_download_state(id, DownloadState::Cancelled, "", "");
+                    }
+                }
+                // A slot is free.
+                self.pump_downloads();
+            }
+            Msg::DownloadFolder(folder) => {
+                self.folder_picking = false;
+                // A dialog closed without a folder leaves everything as it was.
+                if let Some(folder) = folder {
+                    let _ = self.with_db(|conn| {
+                        db::set_setting(conn, "download_folder", &folder.to_string_lossy())
+                    });
+                    self.download_folder = folder;
+                    self.reload_downloads();
+                }
+            }
+            Msg::SignedIn(attempt, verified) => {
+                // Cancelled or left since: the answer is dropped, so nothing
+                // is stored and nothing is imported.
+                if !sign_in_awaits(self.sign_in.as_ref(), attempt) {
+                    return;
+                }
+                let result = verified.and_then(|verified| {
+                    let folder = self.session_folder.clone()?;
+                    self.youtube.adopt_sign_in(verified, &folder)
+                });
+                self.account = self.youtube.session_state();
+                let stop = if result.is_ok() { "signed in" } else { "YouTube did not take the sign-in" };
+                let signed_in = result.is_ok();
+                self.account_note = Some(result.map(|()| "Signed in to YouTube.".to_string()));
+                self.close_sign_in(stop);
+                self.leave_sign_in_page();
+                if signed_in {
+                    self.start_account_import();
+                }
+            }
+            Msg::AccountImportStep(step) => self.account_import = Some(step),
+            Msg::AccountImported(report) => {
+                self.account_import = None;
+                // An expired sign-in moved the session to Expired; the card says so.
+                self.account = self.youtube.session_state();
+                let line = account_import::summary(&report);
+                let now = db::now_ms();
+                let _ = self.with_db(|conn| {
+                    if report.succeeded() {
+                        let _ = db::set_setting(conn, account_import::LAST_SUCCESS_KEY, &now.to_string());
+                    }
+                    db::set_setting(conn, account_import::LAST_RESULT_KEY, &format!("{now}\t{line}"))
+                });
+                self.account_import_last = Some((now, line.clone()));
+                self.toast(line);
+                self.refresh_subs();
+                self.read_feed();
+                self.refresh_feed(FeedRefresh::Missing);
+                self.backfill_avatars();
+                self.history = Load::Idle;
+                self.saved = Load::Idle;
+                self.reload_saved_ids();
+                self.playlists = Load::Idle;
+                self.playlist_items = Load::Idle;
+                self.ensure_loaded();
+            }
+            Msg::SignInProfileRemoved(result) => {
+                self.sign_in_profile_removing = false;
+                match result {
+                    Ok(()) => sign_in_timing("closed, profile removed"),
+                    Err(why) => {
+                        sign_in_timing("closed, profile NOT removed");
+                        self.account_note = Some(Err(why));
+                    }
+                }
+            }
+            Msg::Library(job, outcome) => {
+                self.library_busy = false;
+                // A dialog closed without a file leaves everything as it was.
+                if let Some(outcome) = outcome {
+                    if outcome.is_ok() {
+                        match job {
+                            LibraryJob::Takeout => {
+                                self.refresh_subs();
+                                self.read_feed();
+                                self.refresh_feed(FeedRefresh::Missing);
+                                self.backfill_avatars();
+                            }
+                            LibraryJob::Import => self.reload_library(),
+                            LibraryJob::Export => {}
+                        }
+                    }
+                    let (Ok(line) | Err(line)) = &outcome;
+                    self.toast(line.clone());
+                    self.library_note = Some(outcome);
+                }
+            }
             Msg::UpdateCheck(result) => {
                 self.update = match result {
-                    Ok(Some(release)) => {
+                    Ok(update::Found::Newer(release)) => {
                         self.toast(format!("RustTube {} is available", release.version));
                         UpdateState::Available(release)
                     }
-                    Ok(None) => UpdateState::Current,
+                    Ok(update::Found::Current) => UpdateState::Current,
+                    Ok(update::Found::Unpublished) => UpdateState::Unpublished,
                     // Offline, rate limited, or the repo moved: say nothing and
                     // try again on a later launch.
                     Err(_) => UpdateState::Idle,
@@ -3061,12 +5356,14 @@ impl App {
                         // DLLs before it replaces the folder and starts the new
                         // build. Try to flush first, then go.
                         self.flush_watch();
+                        self.stop_downloads();
                         self.player.quit();
                         self.preview.quit();
                         std::process::exit(0);
                     } else {
                         // The bundle on disk is already the new build; re-exec
-                        // into it.
+                        // into it. The downloads would outlive this process.
+                        self.stop_downloads();
                         if let Err(err) = update::restart() {
                             self.update = UpdateState::Failed {
                                 err,
@@ -3155,21 +5452,9 @@ impl App {
                     } else {
                         back
                     };
-                    let back_tint = if !can_go_back {
-                        t::dim_2().gamma_multiply(0.6)
-                    } else if back.hovered() {
-                        t::text()
-                    } else {
-                        t::dim()
-                    };
-                    if can_go_back && back.hovered() {
-                        ui.painter().rect_filled(
-                            back_rect,
-                            CornerRadius::same(t::RADIUS),
-                            t::panel_2(),
-                        );
-                    }
-                    t::paint_icon(ui.painter(), back_rect, &t::Icon::Back, back_tint);
+                    t::paint_chrome_button(ui, back_rect, &back, can_go_back, |painter, rect, color| {
+                        t::paint_icon(painter, rect, &t::Icon::Back, color);
+                    });
                     if can_go_back && back.clicked() {
                         self.back();
                     }
@@ -3180,6 +5465,10 @@ impl App {
                         .desired_width(field_width - 20.0)
                         .margin(Vec2::new(10.0, 8.0));
                     let response = ui.add(field);
+                    if focus_aid("search") {
+                        response.request_focus();
+                    }
+                    select_aid(ui.ctx(), &response, "search", &self.search_input);
                     self.search_rect = Some(response.rect);
                     self.search_focused = response.has_focus();
                     if response.changed() {
@@ -3203,7 +5492,7 @@ impl App {
                             self.suggest_terms.clear();
                             self.record_search(&query);
                             self.suggest_dismissed = Some(query.clone());
-                            self.navigate(Route::Search(query, 1));
+                            self.navigate(Route::Search(query));
                             response.surrender_focus();
                         }
                     }
@@ -3217,26 +5506,9 @@ impl App {
                     } else {
                         forward_button
                     };
-                    let forward_tint = if !can_go_forward {
-                        t::dim_2().gamma_multiply(0.6)
-                    } else if forward_button.hovered() {
-                        t::text()
-                    } else {
-                        t::dim()
-                    };
-                    if can_go_forward && forward_button.hovered() {
-                        ui.painter().rect_filled(
-                            forward_rect,
-                            CornerRadius::same(t::RADIUS),
-                            t::panel_2(),
-                        );
-                    }
-                    t::paint_icon(
-                        ui.painter(),
-                        forward_rect,
-                        &t::Icon::Forward,
-                        forward_tint,
-                    );
+                    t::paint_chrome_button(ui, forward_rect, &forward_button, can_go_forward, |painter, rect, color| {
+                        t::paint_icon(painter, rect, &t::Icon::Forward, color);
+                    });
                     if can_go_forward && forward_button.clicked() {
                         self.forward();
                     }
@@ -3255,26 +5527,23 @@ impl App {
                     let response = ui
                         .interact(pill, ui.id().with("update-pill"), Sense::click())
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    ui.painter().rect_filled(
-                        pill,
-                        CornerRadius::same(t::RADIUS),
-                        if response.hovered() { t::panel_3() } else { t::panel_2() },
-                    );
+                    t::paint_row_fill(ui.painter(), pill, &response, true);
                     ui.painter().text(
                         pill.center(),
                         Align2::CENTER_CENTER,
                         "Update",
-                        t::semibold(12.0),
-                        t::accent(),
+                        t::medium(12.0),
+                        t::accent_soft(),
                     );
                     if response.clicked() {
-                        self.navigate(Route::Settings);
+                        self.open_settings(SettingsLink::Update);
                     }
                     response.on_hover_text(format!("Update to RustTube {}", release.version));
                 }
 
                 // The update pill owns this corner when there is one, so the
                 // sync chip only draws when it cannot collide with it.
+                let group_right = center + group_width / 2.0;
                 if self.update.installable().is_none() {
                     let chip = Rect::from_min_size(
                         egui::pos2(
@@ -3283,7 +5552,10 @@ impl App {
                         ),
                         Vec2::new(118.0, 26.0),
                     );
-                    self.sync_chip(ui, chip);
+                    // In a narrow window it would sit on the search field.
+                    if chip.left() >= group_right + t::SPACE_2 {
+                        self.sync_chip(ui, chip);
+                    }
                 }
 
                 // Keep the toggle out of the centered navigation: reveal it
@@ -3312,19 +5584,9 @@ impl App {
                             Sense::click(),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if toggle.hovered() {
-                        ui.painter().rect_filled(
-                            toggle_rect,
-                            CornerRadius::same(t::RADIUS),
-                            t::panel_2(),
-                        );
-                    }
-                    t::paint_icon(
-                        ui.painter(),
-                        toggle_rect,
-                        &t::Icon::Sidebar,
-                        if toggle.hovered() { t::text() } else { t::dim() },
-                    );
+                    t::paint_chrome_button(ui, toggle_rect, &toggle, true, |painter, rect, color| {
+                        t::paint_icon(painter, rect, &t::Icon::Sidebar, color);
+                    });
                     if toggle.clicked() {
                         self.sidebar_visible = !self.sidebar_visible;
                         let visible = self.sidebar_visible;
@@ -3413,26 +5675,27 @@ impl App {
             });
     }
 
-    /// The top bar is chrome, not content: the whole thing stays away until
-    /// the pointer comes near the top of the window.
+    /// Pinning shows the bar at once, as turning sidebar hover off snaps the
+    /// sidebar; unpinning lets it slide away on its own once the pointer leaves.
+    fn set_top_bar_pinned(&mut self, pinned: bool) {
+        self.top_bar_pinned = pinned;
+        if pinned {
+            self.topbar_reveal = 1.0;
+            self.topbar_from = 1.0;
+            self.topbar_to = 1.0;
+        }
+    }
+
+    /// The top bar is chrome, not content: unless pinned, the whole thing
+    /// stays away until the pointer comes near the top of the window.
     fn animate_top_bar(&mut self, ctx: &egui::Context) {
-        // Once open, the bar keeps itself open while the pointer is anywhere
-        // over it; closed, only the top edge of the window reopens it.
-        let band = if self.topbar_reveal > 0.01 {
-            t::TOP_BAR_HEIGHT + CHROME_HOT_MARGIN
-        } else {
-            TOP_BAR_EDGE
-        };
-        let near = ctx
-            .pointer_hover_pos()
-            .is_some_and(|pos| pos.y <= ctx.screen_rect().top() + band);
-        // A field being typed in, or a channel dropdown under it, must not
-        // disappear while it is in use.
-        let target = if near || self.search_focused || self.suggest_visible {
-            1.0
-        } else {
-            0.0
-        };
+        let target = top_bar_target(
+            self.top_bar_pinned,
+            self.topbar_reveal,
+            ctx.pointer_hover_pos(),
+            ctx.screen_rect(),
+            self.search_focused || self.suggest_visible,
+        );
         if target != self.topbar_to {
             self.topbar_from = self.topbar_reveal;
             self.topbar_to = target;
@@ -3442,7 +5705,7 @@ impl App {
             travel_duration(CHROME_DURATION * self.anim_scale(), self.topbar_from, target);
         let progress = (self.topbar_started.elapsed().as_secs_f32() / duration).clamp(0.0, 1.0);
         self.topbar_reveal =
-            self.topbar_from + (self.topbar_to - self.topbar_from) * t::smoothstep(progress);
+            self.topbar_from + (self.topbar_to - self.topbar_from) * t::ease_drawer(progress);
         if progress < 1.0 {
             ctx.request_repaint();
         }
@@ -3450,10 +5713,10 @@ impl App {
 
     /// Minimize, maximize/restore and close for the undecorated Windows window.
     /// They appear only over the top-right corner, so they stay out of the way
-    /// exactly like the macOS traffic lights.
+    /// exactly like the macOS traffic lights, unless the top bar is pinned.
     fn caption_buttons(&self, ui: &mut Ui, ctx: &egui::Context) {
         let bar = ui.max_rect();
-        let near = ctx.pointer_hover_pos().is_some_and(|pos| {
+        let near = self.top_bar_pinned || ctx.pointer_hover_pos().is_some_and(|pos| {
             let screen = ctx.screen_rect();
             pos.x >= screen.right() - t::WINDOW_BUTTONS_WIDTH - CAPTION_HOT_PAD
                 && pos.y <= screen.top() + t::TOP_BAR_HEIGHT + CHROME_HOT_MARGIN
@@ -3483,22 +5746,26 @@ impl App {
             let response = ui
                 .interact(rect, ui.id().with(("caption", index)), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if response.hovered() {
-                ui.painter().rect_filled(
-                    rect.shrink2(Vec2::new(1.0, 3.0)),
-                    CornerRadius::same(t::RADIUS_SMALL),
-                    if close { t::DANGER } else { t::panel_2() },
-                );
+            let held = response.is_pointer_button_down_on();
+            let plate = rect.shrink2(Vec2::new(1.0, 3.0));
+            if close && (response.hovered() || held) {
+                let fill = if held { t::DANGER_FILL.gamma_multiply(0.85) } else { t::DANGER_FILL };
+                ui.painter().rect_filled(plate, CornerRadius::same(t::RADIUS), fill);
+            } else {
+                t::paint_row_fill(ui.painter(), plate, &response, false);
             }
+            let glyph_color = if close && (response.hovered() || held) {
+                t::ON_MEDIA
+            } else if response.hovered() || held {
+                t::text()
+            } else {
+                t::dim()
+            };
             t::paint_window_glyph(
                 ui.painter(),
-                Rect::from_center_size(rect.center(), Vec2::splat(12.0)),
+                Rect::from_center_size(rect.center(), Vec2::splat(if held { 11.0 } else { 12.0 })),
                 glyph,
-                if response.hovered() {
-                    Color32::WHITE
-                } else {
-                    t::dim()
-                },
+                glyph_color,
             );
             if response.clicked() {
                 match index {
@@ -3512,7 +5779,7 @@ impl App {
 
     /// An undecorated Windows window loses the native resize border with the
     /// frame, so the app hit-tests the edges and hands the drag back to the OS.
-    fn resize_edges(&self, ctx: &egui::Context) {
+    fn resize_edges(ctx: &egui::Context) {
         if !cfg!(windows) {
             return;
         }
@@ -3643,8 +5910,10 @@ impl App {
         // open, which read as a pop instead of a slide.
         let duration = travel_duration(SIDEBAR_DURATION * self.anim_scale(), self.sidebar_from, target);
         let t = (self.sidebar_started.elapsed().as_secs_f32() / duration).clamp(0.0, 1.0);
+        // The drawer curve leaves at once and settles slowly. Time-based,
+        // so the first frame moves only its share of the way.
         self.sidebar_reveal =
-            self.sidebar_from + (self.sidebar_to - self.sidebar_from) * t::smoothstep(t);
+            self.sidebar_from + (self.sidebar_to - self.sidebar_from) * t::ease_drawer(t);
         if t < 1.0 {
             ctx.request_repaint();
         }
@@ -3678,7 +5947,7 @@ impl App {
             self.traffic_lights = None;
             return;
         }
-        let visible = ctx.pointer_hover_pos().is_some_and(|pos| {
+        let visible = self.top_bar_pinned || ctx.pointer_hover_pos().is_some_and(|pos| {
             let screen = ctx.screen_rect();
             pos.x <= screen.left() + TRAFFIC_HOT_WIDTH
                 && pos.y <= screen.top() + t::TOP_BAR_HEIGHT + CHROME_HOT_MARGIN
@@ -3697,6 +5966,7 @@ impl App {
         matches!(self.route, Route::Watch(_))
             && self.player.is_active()
             && !self.player.is_external()
+            && self.away.detached != crate::pip::Detached::PopOut
     }
 
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
@@ -3745,10 +6015,15 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
             }
         }
+        let since_toggle = self.fullscreen_toggled_at.elapsed();
+        if self.fullscreen && actual != Some(true) && !self.fullscreen_fallback && since_toggle <= FULLSCREEN_FALLBACK_AFTER {
+            // A paused picture draws nothing: wake to check again.
+            ctx.request_repaint_after(FULLSCREEN_FALLBACK_AFTER - since_toggle + Duration::from_millis(10));
+        }
         if self.fullscreen
             && actual != Some(true)
             && !self.fullscreen_fallback
-            && self.fullscreen_toggled_at.elapsed() > Duration::from_secs(2)
+            && since_toggle > FULLSCREEN_FALLBACK_AFTER
         {
             if let Some(size) = ctx.input(|input| input.viewport().monitor_size) {
                 self.fullscreen_fallback = true;
@@ -3796,7 +6071,7 @@ impl App {
             width = height * aspect;
         }
         let poster = Rect::from_center_size(screen.center(), Vec2::new(width, height));
-        ui.painter().rect_filled(screen, 0.0, Color32::BLACK);
+        ui.painter().rect_filled(screen, 0.0, t::scrim(255));
         // Same still underlay as the watch page, so a dropped frame is never a
         // black rectangle.
         self.paint_poster(ui, poster, &id);
@@ -3815,6 +6090,12 @@ impl App {
         // it moves, like a normal video player.
         let idle = self.last_pointer_move.elapsed().as_secs_f32();
         let hint = (1.0 - (idle - 2.0).max(0.0) / 0.8).clamp(0.0, 1.0);
+        // A paused picture draws nothing by itself: wake for the fade.
+        if idle < 2.0 {
+            ui.ctx().request_repaint_after(Duration::from_secs_f32(2.0 - idle));
+        } else if hint > 0.0 {
+            ui.ctx().request_repaint();
+        }
         if hint > 0.0 {
             ui.painter().text(
                 egui::pos2(screen.center().x, screen.top() + 16.0),
@@ -3829,20 +6110,14 @@ impl App {
     fn opening_progress(&self) -> f32 {
         self.opening
             .as_ref()
-            .map(|open| {
-                (open.started.elapsed().as_secs_f32()
-                    / (REVEAL_DURATION * self.anim_scale()))
-                    .clamp(0.0, 1.0)
-            })
+            .map(|open| motion_progress(open.started.elapsed().as_secs_f32(), REVEAL_DURATION * self.anim_scale()))
             .unwrap_or(0.0)
     }
 
     fn closing_progress(&self) -> f32 {
         self.closing
             .as_ref()
-            .map(|close| {
-                (close.started.elapsed().as_secs_f32() / self.close_duration()).clamp(0.0, 1.0)
-            })
+            .map(|close| motion_progress(close.started.elapsed().as_secs_f32(), self.close_duration()))
             .unwrap_or(0.0)
     }
 
@@ -3862,7 +6137,7 @@ impl App {
     /// Start the card-to-player motion. Playback and the detail fetch begin in
     /// this same frame, so the animation covers the load instead of adding to
     /// it, and the watch page is not drawn until the card has arrived.
-    fn begin_open(&mut self, id: String, from: Rect) {
+    fn begin_open(&mut self, card: VideoCard, from: Rect) {
         if self.opening.is_some() || self.closing.is_some() {
             return;
         }
@@ -3870,13 +6145,10 @@ impl App {
         // if this page is left before its own poster has been drawn.
         self.last_poster = None;
         if !self.watch_zoom {
-            self.navigate(Route::Watch(id));
+            self.open_without_motion(&card);
             return;
         }
-        let Some(card) = self.find_card(&id) else {
-            self.navigate(Route::Watch(id));
-            return;
-        };
+        let id = card.id.clone();
         // Ask for the 1280 px still now (hover usually fetched it already) and
         // use it for the whole flight when it is ready. The card's thumb is the
         // fallback, so the animation never starts from a blank image.
@@ -3891,16 +6163,21 @@ impl App {
             format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"),
         );
         let Some(texture) = hq.or(mq) else {
-            self.navigate(Route::Watch(id));
+            self.open_without_motion(&card);
             return;
         };
         let Some(target) = self.watch_target_rect() else {
-            self.navigate(Route::Watch(id));
+            self.open_without_motion(&card);
             return;
         };
         self.hover_now = None;
         self.stop_preview();
-        self.start_playback(&card);
+        // The video playing in the mini player or the pop-out goes on where
+        // it is; it is not loaded again.
+        let started_playback = !self.player.now().is_some_and(|now| now.video_id == id);
+        if started_playback {
+            self.start_playback(&card);
+        }
         self.load_detail(&id);
         self.open_origins
             .insert(id.clone(), (self.route.clone(), from));
@@ -3910,8 +6187,18 @@ impl App {
             target,
             started: Instant::now(),
             texture,
+            started_playback,
         });
         self.ctx.request_repaint();
+    }
+
+    /// Open a video with no card-to-player motion. Playback still starts from
+    /// the card, before the details arrive.
+    fn open_without_motion(&mut self, card: &VideoCard) {
+        // Navigate first: leaving one watch page for another stops the player,
+        // which would kill a stream started before it.
+        self.navigate(Route::Watch(card.id.clone()));
+        self.maybe_start(card);
     }
 
     /// Swap to the watch page once the card has reached the player rect. Until
@@ -3938,9 +6225,9 @@ impl App {
     /// Abandon an opening (Escape or another navigation) and stop the stream it
     /// already started, so a cancelled open never plays under the grid.
     fn cancel_opening(&mut self) {
-        if self.opening.take().is_some() {
+        if let Some(open) = self.opening.take() {
             self.invalidate_pending_detail();
-            if self.player.is_active() {
+            if open.started_playback && self.player.is_active() {
                 self.player.stop();
                 self.attempted = None;
                 self.last_pos = 0.0;
@@ -3965,8 +6252,8 @@ impl App {
         let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("opening-card"));
         ctx.layer_painter(layer).rect_filled(
             rect.translate(Vec2::new(0.0, 8.0)),
-            CornerRadius::same(t::RADIUS),
-            Color32::from_black_alpha(110),
+            CornerRadius::same(t::RADIUS_CARD),
+            t::scrim(110),
         );
         paint_rounded_image(
             ctx,
@@ -3974,7 +6261,7 @@ impl App {
             egui::Id::new("opening-image"),
             rect,
             &texture,
-            t::RADIUS,
+            t::RADIUS_CARD,
         );
         ctx.request_repaint();
     }
@@ -3998,8 +6285,8 @@ impl App {
             let rect = t::lerp_rect(close.from, close.to, t::smoothstep(t));
             painter.rect_filled(
                 rect.translate(Vec2::new(0.0, 6.0)),
-                CornerRadius::same(t::RADIUS),
-                Color32::from_black_alpha(90),
+                CornerRadius::same(t::RADIUS_CARD),
+                t::scrim(90),
             );
             paint_rounded_image(
                 ctx,
@@ -4007,7 +6294,7 @@ impl App {
                 egui::Id::new("closing-image"),
                 rect,
                 &texture,
-                t::RADIUS,
+                t::RADIUS_CARD,
             );
         }
         ctx.request_repaint();
@@ -4052,8 +6339,8 @@ impl App {
         ))
         .rect_filled(
             rect,
-            CornerRadius::same(2),
-            t::accent().gamma_multiply(if hovered { 0.95 } else { 0.35 }),
+            CornerRadius::same(t::RADIUS_SMALL),
+            if hovered { t::text() } else { t::dim_2() },
         );
     }
 
@@ -4109,17 +6396,13 @@ impl App {
             .show(ctx, |ui| {
                 egui::Frame::NONE
                     .fill(t::panel())
-                    .shadow(egui::epaint::Shadow {
-                        offset: [3, 0],
-                        blur: 24,
-                        spread: 0,
-                        color: Color32::from_black_alpha(150),
-                    })
+                    .stroke(Stroke::new(1.0_f32, t::line()))
+                    .shadow(egui::epaint::Shadow { offset: [16, 0], ..t::float_shadow() })
                     .corner_radius(CornerRadius {
                         nw: 0,
-                        ne: t::RADIUS,
+                        ne: t::RADIUS_FLOAT,
                         sw: 0,
-                        se: t::RADIUS,
+                        se: t::RADIUS_FLOAT,
                     })
                     .inner_margin(Margin::symmetric(12, 12))
                     .show(ui, |ui| {
@@ -4142,10 +6425,12 @@ impl App {
                 let active = self.route.nav_key();
                 let items = [
                     ("subscriptions", "Subscriptions", Route::Subscriptions),
+                    ("podcasts", "Podcasts", Route::Podcasts),
                     ("saved", "Saved", Route::Saved),
                     ("playlists", "Playlists", Route::Playlists),
-                    ("trending", "Trending", Route::Trending),
+                    ("notes", "Notes", Route::Notes),
                     ("history", "History", Route::History),
+                    ("downloads", "Downloads", Route::Downloads),
                     ("stats", "Statistics", Route::Stats),
                     ("settings", "Settings", Route::Settings),
                 ];
@@ -4169,53 +6454,79 @@ impl App {
                         top: 0,
                         bottom: 0,
                     })
-                    .show(ui, |ui| t::section(ui, "Subscriptions"));
+                    .show(ui, |ui| {
+                        ui.add_space(t::SPACE_2);
+                        t::caption(ui, "Subscriptions");
+                    });
 
-                let subs = self.subs.clone();
-                let height = (ui.available_height() - 16.0).max(60.0);
+                // Now playing sits under the list, so it shows however long
+                // the list is.
+                let now_playing = if self.player.is_active() {
+                    away::NOW_PLAYING_HEIGHT + 16.0
+                } else {
+                    0.0
+                };
+                let height = (ui.available_height() - t::SPACE_2 - now_playing).max(0.0);
+                // Less than a row's room shows no row at all, not a sliver of one.
+                let height = if height < t::ROW_HEIGHT { 0.0 } else { height };
+                let mut open: Option<String> = None;
                 egui::ScrollArea::vertical()
                     .id_salt("subs")
                     .max_height(height)
+                    .min_scrolled_height(0.0)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        if subs.is_empty() {
+                        if self.subs.is_empty() {
                             ui.label(
                                 RichText::new("Channels you subscribe to appear here and sync across devices.")
                                     .size(12.0)
                                     .color(t::dim_2()),
                             );
                         }
-                        for sub in subs {
+                        let shown = match &self.route {
+                            Route::Channel(id) => Some(id.clone()),
+                            _ => None,
+                        };
+                        for sub in &self.subs {
                             let label = if sub.channel_name.is_empty() {
-                                sub.channel_id.clone()
+                                sub.channel_id.as_str()
                             } else {
-                                sub.channel_name.clone()
+                                sub.channel_name.as_str()
                             };
-                            let row = ui
-                                .horizontal(|ui| {
-                                ui.add_space(SUB_ROW_INDENT as f32);
-                                self.paint_avatar(ui, &label, &sub.channel_avatar, 22.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&label).size(13.0).color(t::dim()),
-                                    )
-                                    .truncate(),
-                                );
-                            })
-                            .response;
-                            // The whole row, avatar included, opens the channel.
-                            // Before this only the text label was clickable, so
-                            // clicking the round icon did nothing.
-                            if row
-                                .interact(egui::Sense::click())
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                self.navigate(Route::Channel(sub.channel_id.clone()));
+                            // The whole row, avatar included, opens the
+                            // channel, and answers like a navigation row.
+                            let width = ui.available_width();
+                            let (row, response) =
+                                ui.allocate_exact_size(Vec2::new(width, t::ROW_HEIGHT), Sense::click());
+                            let active = shown.as_deref() == Some(sub.channel_id.as_str());
+                            t::paint_row_fill(ui.painter(), row, &response, active);
+                            let avatar = Rect::from_min_size(
+                                egui::pos2(row.left() + SUB_ROW_INDENT as f32, row.center().y - 11.0),
+                                Vec2::splat(22.0),
+                            );
+                            let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(avatar));
+                            self.paint_avatar(&mut cell, label, &sub.channel_avatar, 22.0);
+                            let text_left = avatar.right() + 10.0;
+                            let painter = ui.painter().with_clip_rect(Rect::from_min_max(
+                                egui::pos2(text_left, row.top()),
+                                egui::pos2(row.right() - t::SPACE_2, row.bottom()),
+                            ));
+                            let color = if active || response.hovered() { t::text() } else { t::dim() };
+                            let name = elided(&painter, label, t::medium(13.0), color, row.right() - t::SPACE_2 - text_left, 1);
+                            let name_top = row.center().y - name.size().y * 0.5;
+                            painter.galley(egui::pos2(text_left, name_top), name, color);
+                            if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                open = Some(sub.channel_id.clone());
                             }
-                            ui.add_space(4.0);
                         }
                     });
+                if let Some(id) = open {
+                    self.navigate(Route::Channel(id));
+                }
+                if now_playing > 0.0 {
+                    ui.add_space(8.0);
+                    self.now_playing(ui);
+                }
     }
 
     fn paint_thumb(&self, ui: &mut Ui, rect: Rect, video_id: &str, quality: &str) {
@@ -4224,7 +6535,7 @@ impl App {
         match self.thumbs.get(&self.ctx, &key, url) {
             Some(texture) => {
                 egui::Image::from_texture(egui::load::SizedTexture::from_handle(&texture))
-                    .corner_radius(CornerRadius::same(t::RADIUS))
+                    .corner_radius(CornerRadius::same(t::RADIUS_CARD))
                     .paint_at(ui, rect);
             }
             None => t::placeholder_thumbnail(ui.painter(), rect),
@@ -4240,7 +6551,7 @@ impl App {
         match self.thumbs.get(&self.ctx, &key, url) {
             Some(texture) => {
                 egui::Image::from_texture(egui::load::SizedTexture::from_handle(&texture))
-                    .corner_radius(CornerRadius::same(t::RADIUS))
+                    .corner_radius(CornerRadius::same(t::RADIUS_CARD))
                     .paint_at(ui, rect);
             }
             None => self.paint_thumb(ui, rect, video_id, "mq"),
@@ -4276,39 +6587,9 @@ impl App {
 
     // -------------------------------------------------------------------- views
 
-    fn view_trending(&mut self, ui: &mut Ui) {
-        t::h1(ui, "Trending");
-        t::sub(
-            ui,
-            &format!(
-                "YouTube's trending list for {} · change it under Settings > Trending region",
-                self.settings.region
-            ),
-        );
-        ui.add_space(14.0);
-
-        let failure = match &self.trending {
-            Load::Failed(err) => Some(err.clone()),
-            _ => None,
-        };
-        if let Some(err) = failure {
-            self.error_block(ui, &err, Which::Trending);
-            return;
-        }
-        let Some(cards) = self.trending.ready().cloned() else {
-            ui.spinner();
-            return;
-        };
-        if cards.is_empty() {
-            ui.label(RichText::new("Nothing came back from the video source.").color(t::dim()));
-            return;
-        }
-        self.video_grid(ui, cards);
-    }
-
-    fn view_search(&mut self, ui: &mut Ui, query: String, page: u32) {
+    fn view_search(&mut self, ui: &mut Ui, query: String) {
         t::h1(ui, &format!("Results for \"{query}\""));
-        t::sub(ui, "Channels, playlists and videos from the metadata source");
+        t::sub(ui, "Channels, playlists and videos from YouTube");
         ui.add_space(14.0);
 
         let failure = match &self.search {
@@ -4320,7 +6601,7 @@ impl App {
             return;
         }
         let Some(results) = self.search.ready().cloned() else {
-            ui.spinner();
+            t::spinner(ui);
             return;
         };
 
@@ -4352,7 +6633,7 @@ impl App {
                             .is_some_and(|pos| row.contains(pos));
                         if hovering {
                             ui.painter()
-                                .rect_filled(row, CornerRadius::same(t::RADIUS), t::panel_2());
+                                .rect_filled(row, CornerRadius::same(t::RADIUS), t::tint(t::TINT_HOVER));
                         }
                         let icon = Rect::from_min_size(
                             egui::pos2(row.left() + 8.0, row.center().y - 18.0),
@@ -4378,7 +6659,7 @@ impl App {
                             egui::pos2(icon.right() + 10.0, row.center().y - 8.0),
                             Align2::LEFT_CENTER,
                             &channel.name,
-                            t::medium(13.5),
+                            t::medium(14.0),
                             t::text(),
                         );
                         painter.text(
@@ -4389,31 +6670,21 @@ impl App {
                             } else {
                                 "Channel".to_string()
                             },
-                            t::regular(10.5),
+                            t::regular(11.0),
                             t::dim_2(),
                         );
                         if hovering {
                             let subscribed = self
                                 .with_db(|conn| db::is_subscribed(conn, &channel.id))
                                 .unwrap_or(false);
-                            let (label, fill, stroke, text_color) = if subscribed {
-                                ("Subscribed", Color32::TRANSPARENT, t::line(), t::text())
+                            // One row shows it at a time, so the accent
+                            // marks one action on the page.
+                            let (label, kind) = if subscribed {
+                                ("Subscribed", t::Kind::Quiet)
                             } else {
-                                ("Subscribe", t::accent(), Color32::TRANSPARENT, t::ON_ACCENT)
+                                ("Subscribe", t::Kind::Accent)
                             };
-                            let button = ui
-                                .put(
-                                    button_rect,
-                                    egui::Button::new(
-                                        RichText::new(label)
-                                            .font(t::medium(10.5))
-                                            .color(text_color),
-                                    )
-                                    .fill(fill)
-                                    .stroke(Stroke::new(1.0_f32, stroke))
-                                    .corner_radius(CornerRadius::same(t::RADIUS)),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let button = t::button_at(ui, button_rect, kind, label, 12.0);
                             if button.clicked() {
                                 self.toggle_subscription(
                                     &channel.id,
@@ -4463,7 +6734,7 @@ impl App {
                                     egui::Image::from_texture(
                                         egui::load::SizedTexture::from_handle(&texture),
                                     )
-                                    .corner_radius(CornerRadius::same(t::RADIUS))
+                                    .corner_radius(CornerRadius::same(t::RADIUS_CARD))
                                     .paint_at(ui, thumb);
                                 }
                                 None => {
@@ -4485,7 +6756,7 @@ impl App {
                                 ui.set_width((width - 150.0).max(120.0));
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(&playlist.title).size(13.5),
+                                        RichText::new(&playlist.title).size(14.0),
                                     )
                                     .truncate(),
                                 );
@@ -4495,7 +6766,7 @@ impl App {
                                         playlist.channel_name,
                                         playlist.video_count
                                     ))
-                                    .size(11.5)
+                                    .size(12.0)
                                     .color(t::dim_2()),
                                 );
                             });
@@ -4529,13 +6800,486 @@ impl App {
         }
 
         t::section(ui, "Videos");
-        self.video_grid(ui, results.videos.clone());
-        ui.add_space(10.0);
-        if t::quiet_button(ui, "Load more").clicked() {
-            let next = page + 1;
-            self.search = Load::Loading;
-            self.search_page = next;
-            self.load_search(query.clone(), next);
+        self.video_grid(ui, &results.videos.clone(), Grid::Search);
+
+        if self.search_more_loading {
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                t::spinner(ui);
+                ui.label(RichText::new("Loading more…").size(12.0).color(t::dim_2()));
+            });
+        } else if let (true, Some(token)) = (
+            wants_more_page(
+                ui.clip_rect().bottom(),
+                ui.min_rect().bottom(),
+                self.search_more_loading,
+                self.search_next.is_some(),
+            ),
+            self.search_next.clone(),
+        ) {
+            self.search_more_loading = true;
+            let youtube = self.youtube.clone();
+            self.spawn(async move {
+                // A failed request ends the results the way the last page
+                // does, rather than asking again every frame.
+                let more = youtube
+                    .search_videos_more(&token)
+                    .await
+                    .unwrap_or(Page { items: Vec::new(), next: None });
+                Msg::SearchMore(query, more)
+            });
+        }
+    }
+
+    /// The Podcasts page: New episodes, Following and Search, in a tab row
+    /// like the Subscriptions page's. Nothing here touches subscriptions, and
+    /// nothing is written to YouTube.
+    fn view_podcasts(&mut self, ui: &mut Ui) {
+        t::h1(ui, "Podcasts");
+        t::sub(ui, "New episodes from the shows you follow, kept apart from your subscriptions");
+        ui.add_space(14.0);
+        let mut select = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
+            for tab in PodcastTab::ALL {
+                if settings_tab_chip(ui, self.podcast_tab == tab, tab.label()).clicked() {
+                    select = Some(tab);
+                }
+            }
+        });
+        if let Some(tab) = select {
+            self.select_podcast_tab(tab);
+        }
+        ui.add_space(14.0);
+        match self.podcast_tab {
+            PodcastTab::Episodes => self.podcast_episodes_tab(ui),
+            PodcastTab::Following => self.podcast_following_tab(ui),
+            PodcastTab::Search => self.podcast_search_tab(ui),
+        }
+    }
+
+    fn select_podcast_tab(&mut self, tab: PodcastTab) {
+        if self.podcast_tab == tab {
+            return;
+        }
+        self.podcast_tab = tab;
+        self.unfollow_armed = None;
+        match tab {
+            PodcastTab::Episodes => self.refresh_podcasts(PodcastRefresh::Stale),
+            PodcastTab::Search => self.podcast_search.focus = true,
+            PodcastTab::Following => {}
+        }
+    }
+
+    /// The newest episodes across the followed podcasts, as ordinary cards
+    /// with the podcast's name where the channel's would be.
+    fn podcast_episodes_tab(&mut self, ui: &mut Ui) {
+        if self.podcasts.is_empty() {
+            self.empty_block(
+                ui,
+                "Follow a podcast to see its new episodes here",
+                "Podcasts you follow stay apart from your subscriptions, and nothing is written to YouTube.",
+            );
+            ui.add_space(12.0);
+            if t::accent_button(ui, "Search podcasts").clicked() {
+                self.select_podcast_tab(PodcastTab::Search);
+            }
+            return;
+        }
+        let mut refresh = false;
+        ui.horizontal(|ui| {
+            if self.podcast_refreshing {
+                t::spinner(ui);
+                ui.label(RichText::new("Refreshing…").size(12.0).color(t::dim_2()));
+            } else {
+                refresh = t::quiet_button(ui, "Refresh").clicked();
+                if let Some(note) = &self.podcast_note {
+                    ui.label(RichText::new(note).size(12.0).color(t::dim_2()));
+                }
+            }
+        });
+        if refresh {
+            self.refresh_podcasts(PodcastRefresh::All);
+        }
+        ui.add_space(12.0);
+        // Drawn from where the cards are kept, not from a copy per frame.
+        let feed = std::mem::replace(&mut self.podcast_feed, Load::Idle);
+        let shown = feed.ready().is_some_and(|cards| !cards.is_empty());
+        if let Some(cards) = feed.ready() {
+            self.video_grid(ui, cards, Grid::Other);
+        }
+        // Drawing a card can read the feed afresh; that newer list wins.
+        if self.podcast_feed.is_idle() {
+            self.podcast_feed = feed;
+        }
+        if !shown && !self.podcast_refreshing {
+            ui.label(RichText::new("No episodes yet. Refresh to look for them.").color(t::dim()));
+        }
+    }
+
+    /// The followed podcasts, newest follow first, each with Unfollow, which
+    /// asks for a second click. A row opens the podcast's own page, wherever
+    /// it is clicked: the channel's page has everything else the channel
+    /// uploads, and is reached from the podcast's page.
+    fn podcast_following_tab(&mut self, ui: &mut Ui) {
+        if self.podcasts.is_empty() {
+            self.empty_block(
+                ui,
+                "You don’t follow any podcasts yet",
+                "Find a show in Search and press Follow. Following a podcast does not subscribe to its channel.",
+            );
+            ui.add_space(12.0);
+            if t::accent_button(ui, "Search podcasts").clicked() {
+                self.select_podcast_tab(PodcastTab::Search);
+            }
+            return;
+        }
+        let mut open: Option<String> = None;
+        let mut press: Option<String> = None;
+        for podcast in &self.podcasts {
+            let armed = self.unfollow_armed.as_deref() == Some(podcast.playlist_id.as_str());
+            let width = ui.available_width();
+            let (row, response) = ui.allocate_exact_size(Vec2::new(width, 76.0), Sense::click());
+            let hovering = ui.ctx().pointer_hover_pos().is_some_and(|pos| row.contains(pos));
+            if hovering {
+                ui.painter().rect_filled(row, CornerRadius::same(t::RADIUS), t::tint(t::TINT_HOVER));
+            }
+            let cover = Rect::from_min_size(egui::pos2(row.left() + 8.0, row.top() + 8.0), Vec2::splat(60.0));
+            self.paint_cover(ui, cover, &podcast.playlist_id, &podcast.cover);
+            let button = Rect::from_min_max(
+                egui::pos2(row.right() - if armed { 172.0 } else { 96.0 }, row.center().y - 14.0),
+                egui::pos2(row.right() - 8.0, row.center().y + 14.0),
+            );
+            let text_left = cover.right() + 14.0;
+            let painter = ui.painter().with_clip_rect(Rect::from_min_max(
+                egui::pos2(text_left, row.top()),
+                egui::pos2(button.left() - 12.0, row.bottom()),
+            ));
+            let text_width = (button.left() - 12.0 - text_left).max(40.0);
+            let title = elided(&painter, &podcast.title, t::medium(14.0), t::text(), text_width, 1);
+            painter.galley(egui::pos2(text_left, row.center().y - 19.0), title, t::text());
+            let channel = elided(&painter, &podcast.channel_name, t::regular(12.0), t::dim(), text_width, 1);
+            painter.galley(egui::pos2(text_left, row.center().y + 3.0), channel, t::dim());
+            let label = if armed { "Click again to unfollow" } else { "Unfollow" };
+            let kind = if armed { t::Kind::Danger } else { t::Kind::Quiet };
+            let unfollow = t::button_at(ui, button, kind, label, 12.0);
+            if unfollow.clicked() {
+                press = Some(podcast.playlist_id.clone());
+            } else if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                open = Some(podcast.playlist_id.clone());
+            }
+            ui.add_space(4.0);
+        }
+        if let Some(id) = press {
+            if self.unfollow_armed.as_deref() == Some(id.as_str()) {
+                let podcast = db::Podcast { playlist_id: id, ..Default::default() };
+                self.set_podcast_follow(&podcast, false);
+            } else {
+                self.unfollow_armed = Some(id);
+            }
+        } else if let Some(id) = open {
+            self.navigate(Route::Podcast(id));
+        }
+    }
+
+    /// The podcast search: its own field, results as tiles with Follow, and
+    /// Load more at the end.
+    fn podcast_search_tab(&mut self, ui: &mut Ui) {
+        let mut submit = false;
+        ui.horizontal(|ui| {
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut self.podcast_search.input)
+                    .hint_text(RichText::new("Search podcasts").color(t::dim_2()))
+                    .desired_width(ui.available_width().min(420.0) - 90.0)
+                    .margin(Vec2::new(10.0, 7.0)),
+            );
+            if std::mem::take(&mut self.podcast_search.focus) {
+                response.request_focus();
+            }
+            submit = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if t::accent_button(ui, "Search").clicked() {
+                submit = true;
+            }
+        });
+        if submit {
+            self.start_podcast_search();
+        }
+        ui.add_space(16.0);
+
+        let search = &self.podcast_search;
+        if search.loading {
+            t::spinner(ui);
+            return;
+        }
+        if search.query.is_empty() {
+            ui.label(
+                RichText::new("Find shows by name or topic. Only podcasts are listed, not other playlists.")
+                    .size(13.0)
+                    .color(t::dim()),
+            );
+            return;
+        }
+        if search.results.is_empty() {
+            match search.failed.clone() {
+                Some(error) => {
+                    ui.label(RichText::new("Something went wrong").font(t::semibold(16.0)));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(error).size(13.0).color(t::dim()));
+                    ui.add_space(10.0);
+                    if t::quiet_button(ui, "Try again").clicked() {
+                        self.podcast_search.input = self.podcast_search.query.clone();
+                        self.start_podcast_search();
+                    }
+                }
+                None => {
+                    let query = search.query.clone();
+                    let further = search.next.is_some();
+                    ui.label(RichText::new(format!("No podcasts found for \"{query}\".")).color(t::dim()));
+                    // The first pages held only ordinary playlists.
+                    if further {
+                        ui.add_space(8.0);
+                        if t::quiet_button(ui, "Look further").clicked() {
+                            self.more_podcast_results();
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        let (open, toggle) = self.podcast_tiles(ui, &self.podcast_search.results);
+        if let Some(card) = toggle {
+            self.toggle_podcast_follow(card);
+        } else if let Some(id) = open {
+            self.navigate(Route::Podcast(id));
+            return;
+        }
+
+        ui.add_space(16.0);
+        let search = &self.podcast_search;
+        if search.more_loading {
+            ui.horizontal(|ui| {
+                t::spinner(ui);
+                ui.label(RichText::new("Loading more…").size(12.0).color(t::dim_2()));
+            });
+        } else if search.next.is_some() {
+            if let Some(error) = &search.failed {
+                ui.label(RichText::new(format!("More results could not be loaded: {error}")).size(12.0).color(t::dim_2()));
+                ui.add_space(6.0);
+            }
+            if t::quiet_button(ui, "Load more").clicked() {
+                self.more_podcast_results();
+            }
+        }
+    }
+
+    /// Follows the podcast of a tile, or unfollows it when it is followed.
+    fn toggle_podcast_follow(&mut self, card: PodcastCard) {
+        let follow = !self.podcast_ids.contains(&card.id);
+        let podcast = db::Podcast {
+            playlist_id: card.id,
+            title: card.title,
+            channel_id: card.channel_id,
+            channel_name: card.channel_name,
+            cover: card.cover,
+            ..Default::default()
+        };
+        self.set_podcast_follow(&podcast, follow);
+    }
+
+    /// Podcasts as tiles, for the podcast search and a channel's Podcasts
+    /// tab: a square cover, the title, the channel and the episode count,
+    /// and Follow. Returns the podcast to open and the podcast whose Follow
+    /// was pressed. A tile opens the podcast's own page wherever it is
+    /// clicked, as a row of Following does.
+    fn podcast_tiles(&self, ui: &mut Ui, cards: &[PodcastCard]) -> (Option<String>, Option<PodcastCard>) {
+        let mut open = None;
+        let mut toggle = None;
+        let gap = 18.0;
+        let available = ui.available_width();
+        let columns = (((available + gap) / (180.0 + gap)).floor() as usize).clamp(1, 8);
+        let width = ((available - gap * (columns - 1) as f32) / columns as f32).min(240.0);
+        for row in cards.chunks(columns) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for card in row {
+                    let (tile, response) = ui.allocate_exact_size(Vec2::new(width, width + 118.0), Sense::click());
+                    let cover = Rect::from_min_size(tile.min, Vec2::splat(width));
+                    self.paint_cover(ui, cover, &card.id, &card.cover);
+                    let painter = ui.painter().with_clip_rect(tile);
+                    // Two lines of title at most, whatever its length; the
+                    // lines under it follow it up.
+                    let title = elided(&painter, &card.title, t::medium(14.0), t::text(), width, 2);
+                    let mut y = cover.bottom() + 8.0;
+                    let title_height = title.size().y;
+                    painter.galley(egui::pos2(tile.left(), y), title, t::text());
+                    y += title_height + 3.0;
+                    let channel_name = if card.channel_name.is_empty() { "Podcast" } else { card.channel_name.as_str() };
+                    let byline = elided(&painter, channel_name, t::regular(12.0), t::dim(), width, 1);
+                    let byline_height = byline.size().y;
+                    painter.galley(egui::pos2(tile.left(), y), byline, t::dim());
+                    y += byline_height + 1.0;
+                    if card.episode_count > 0 {
+                        let count = elided(&painter, &episode_count_text(card.episode_count), t::regular(12.0), t::dim_2(), width, 1);
+                        painter.galley(egui::pos2(tile.left(), y), count, t::dim_2());
+                    }
+                    let followed = self.podcast_ids.contains(&card.id);
+                    let button_rect = Rect::from_min_size(
+                        egui::pos2(tile.left(), tile.bottom() - 28.0),
+                        Vec2::new(if followed { 92.0 } else { 74.0 }, 28.0),
+                    );
+                    let label = if followed { "Following" } else { "Follow" };
+                    let button = t::button_at(ui, button_rect, t::Kind::Quiet, label, 12.0);
+                    if button.clicked() {
+                        toggle = Some(card.clone());
+                    } else if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        open = Some(card.id.clone());
+                    }
+                }
+            });
+            ui.add_space(14.0);
+        }
+        (open, toggle)
+    }
+
+    /// The heading of a podcast's page: the cover, the title, the channel,
+    /// the counts, Follow, and the description.
+    fn podcast_header(&mut self, ui: &mut Ui, playlist: &RemotePlaylist, watched: usize) {
+        let Some(info) = &playlist.podcast else { return };
+        let mut back = false;
+        let mut channel = false;
+        let mut toggle = false;
+        let followed = self.podcast_ids.contains(&playlist.id);
+        ui.horizontal(|ui| {
+            back = t::quiet_button(ui, "Back").clicked();
+        });
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            let (cover, _) = ui.allocate_exact_size(Vec2::splat(148.0), Sense::hover());
+            let image = if info.cover.is_empty() { &playlist.thumbnail } else { &info.cover };
+            self.paint_cover(ui, cover, &playlist.id, image);
+            ui.add_space(18.0);
+            ui.vertical(|ui| {
+                ui.add_space(4.0);
+                t::caption(ui, "Podcast");
+                ui.add(egui::Label::new(RichText::new(&playlist.title).font(t::semibold(24.0))).wrap());
+                if !playlist.channel_name.is_empty() {
+                    let link = ui
+                        .add(
+                            egui::Label::new(RichText::new(&playlist.channel_name).size(13.0).color(t::dim()))
+                                .sense(Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    channel = link.clicked() && !playlist.channel_id.is_empty();
+                }
+                let episodes = if info.episode_count > 0 { info.episode_count } else { playlist.videos.len() as i64 };
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {watched} watched · newest first · from YouTube",
+                        episode_count_text(episodes)
+                    ))
+                    .size(12.0)
+                    .color(t::dim_2()),
+                );
+                ui.add_space(8.0);
+                let (label, kind) = if followed { ("Following", t::Kind::Quiet) } else { ("Follow", t::Kind::Accent) };
+                toggle = t::button(ui, kind, label, 13.0, Vec2::new(96.0, 30.0)).clicked();
+            });
+        });
+        if !info.description.is_empty() {
+            ui.add_space(12.0);
+            let width = ui.available_width().min(760.0);
+            ui.allocate_ui(Vec2::new(width, 0.0), |ui| {
+                ui.label(RichText::new(short_description(&info.description)).size(13.0).color(t::dim()));
+            });
+        }
+        if back {
+            self.back();
+        } else if channel {
+            self.open_channel_podcasts(playlist.channel_id.clone());
+        } else if toggle {
+            let podcast = db::Podcast {
+                playlist_id: playlist.id.clone(),
+                title: playlist.title.clone(),
+                channel_id: playlist.channel_id.clone(),
+                channel_name: playlist.channel_name.clone(),
+                cover: info.cover.clone(),
+                ..Default::default()
+            };
+            self.set_podcast_follow(&podcast, !followed);
+        }
+    }
+
+    /// Opens a channel on its Podcasts tab. Where a podcast's page leads, so
+    /// that going from a podcast to its channel shows the channel's podcasts
+    /// and not everything it uploads.
+    fn open_channel_podcasts(&mut self, id: String) {
+        self.navigate(Route::Channel(id));
+        self.channel_tab = ChannelTab::Podcasts;
+    }
+
+    /// The Podcasts tab of a channel's page: the podcasts YouTube lists on
+    /// the channel's own Podcasts tab, as the tiles of the podcast search.
+    /// They are asked for when the tab is first shown.
+    fn channel_podcasts_tab(&mut self, ui: &mut Ui, channel_id: &str) {
+        if self.channel_podcasts.is_idle() {
+            self.channel_podcasts = Load::Loading;
+            let youtube = self.youtube.clone();
+            let id = channel_id.to_string();
+            self.spawn(async move {
+                let found = youtube.channel_podcasts(&id).await;
+                Msg::ChannelPodcasts(id, found)
+            });
+        }
+        // The tiles only read `self`, so the list is borrowed where it is.
+        let mut picked = (None, None);
+        let mut retry = false;
+        match &self.channel_podcasts {
+            Load::Idle | Load::Loading => {
+                t::spinner(ui);
+            }
+            Load::Failed(error) => {
+                ui.label(RichText::new(error).size(13.0).color(t::dim()));
+                ui.add_space(8.0);
+                retry = t::quiet_button(ui, "Try again").clicked();
+            }
+            Load::Ready(cards) if cards.is_empty() => {
+                ui.label(RichText::new("This channel lists no podcasts.").color(t::dim()));
+            }
+            Load::Ready(cards) => picked = self.podcast_tiles(ui, cards),
+        }
+        // Idle again after Try again, which asks once more on the next frame.
+        if retry {
+            self.channel_podcasts = Load::Idle;
+        }
+        match picked {
+            (_, Some(card)) => self.toggle_podcast_follow(card),
+            (Some(id), None) => self.navigate(Route::Podcast(id)),
+            (None, None) => {}
+        }
+    }
+
+    /// A podcast's cover, square, cut from the middle when the picture is
+    /// not square so that it is never stretched.
+    fn paint_cover(&self, ui: &Ui, rect: Rect, id: &str, url: &str) {
+        let texture = if url.is_empty() { None } else { self.thumbs.get(&self.ctx, &format!("cover-{id}"), url.to_string()) };
+        match texture {
+            Some(texture) => {
+                let [width, height] = texture.size();
+                egui::Image::from_texture(egui::load::SizedTexture::from_handle(&texture))
+                    .uv(cover_uv(width as f32, height as f32, rect.aspect_ratio()))
+                    .corner_radius(CornerRadius::same(t::RADIUS_CARD))
+                    .paint_at(ui, rect);
+            }
+            None => {
+                ui.painter().rect_filled(rect, CornerRadius::same(t::RADIUS_CARD), t::panel_2());
+                t::paint_icon(
+                    ui.painter(),
+                    Rect::from_center_size(rect.center(), Vec2::splat((rect.width() * 0.3).min(32.0))),
+                    &t::Icon::Play,
+                    t::dim_2(),
+                );
+            }
         }
     }
 
@@ -4543,21 +7287,61 @@ impl App {
         t::h1(ui, "Subscriptions");
         t::sub(ui, "Latest uploads from channels you follow");
         ui.add_space(14.0);
+        self.feed_tab_row(ui);
+        if self.tab_editor.is_some() {
+            ui.add_space(10.0);
+            self.tab_editor_panel(ui);
+        } else if self.all_editor.is_some() {
+            ui.add_space(10.0);
+            self.all_editor_panel(ui);
+        }
+        ui.add_space(14.0);
 
+        let tab = match &self.feed_tab {
+            Some(tab) => tab.clone(),
+            None => return self.view_all_feed(ui),
+        };
+        if self.feed_tab_size == 0 {
+            self.empty_block(
+                ui,
+                "This tab has no channels yet",
+                "Pick some from your subscriptions, or use Add to tab on any channel’s page.",
+            );
+            ui.add_space(12.0);
+            if self.tab_editor.is_none() && t::accent_button(ui, "Add channels").clicked() {
+                self.open_tab_editor();
+            }
+            return;
+        }
+        if self.feed_refresh_row(ui) {
+            self.refresh_feed(FeedRefresh::Tab(tab));
+        }
+        ui.add_space(12.0);
+        if !self.feed_grid(ui) && !self.feed_refreshing {
+            ui.label(RichText::new("No recent videos from these channels yet.").color(t::dim()));
+        }
+    }
+
+    /// The "All" tab: the Continue watching shelf, then every subscription's
+    /// newest videos.
+    fn view_all_feed(&mut self, ui: &mut Ui) {
         let resume = self.continue_watching.ready().cloned().unwrap_or_default();
         if !resume.is_empty() {
             t::section(ui, "Continue watching");
-            let mut open: Option<(String, Rect)> = None;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
+            let mut open: Option<(VideoCard, Rect)> = None;
+            // Top-aligned: `horizontal_wrapped` centres each card on the row
+            // so far, which dropped the second card half a card lower.
+            let shelf = Layout::left_to_right(Align::Min).with_main_wrap(true);
+            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 0.0), shelf, |ui| {
+                ui.spacing_mut().item_spacing.x = t::SPACE_4;
                 for entry in resume.iter().take(6) {
                     if let Some(thumb) = self.continue_card(ui, entry, 230.0) {
-                        open = Some((entry.video_id.clone(), thumb));
+                        open = Some((Self::history_card(entry), thumb));
                     }
                 }
             });
-            if let Some((id, rect)) = open {
-                self.begin_open(id, rect);
+            if let Some((card, rect)) = open {
+                self.begin_open(card, rect);
                 return;
             }
             ui.add_space(18.0);
@@ -4569,26 +7353,647 @@ impl App {
                 "No subscriptions yet",
                 "Open a video and press Subscribe. Your channels sync across devices.",
             );
+            ui.add_space(12.0);
+            ui.add_enabled_ui(!self.library_busy, |ui| {
+                if t::quiet_button(ui, "Import from Google Takeout…").clicked() {
+                    self.start_library_job(LibraryJob::Takeout);
+                }
+            });
             return;
         }
 
-        let failure = match &self.feed {
-            Load::Failed(err) => Some(err.clone()),
-            _ => None,
-        };
-        if let Some(err) = failure {
-            self.error_block(ui, &err, Which::Feed);
-            return;
+        if self.feed_refresh_row(ui) {
+            self.refresh_feed(FeedRefresh::All);
         }
-        let Some(cards) = self.feed.ready().cloned() else {
-            ui.spinner();
-            return;
-        };
-        if cards.is_empty() {
+        ui.add_space(12.0);
+        if !self.feed_grid(ui) && !self.feed_refreshing {
             ui.label(RichText::new("Nothing new right now.").color(t::dim()));
+        }
+    }
+
+    /// The Refresh button, or the spinner while a refresh runs, and what the
+    /// last refresh had to say. True when Refresh was pressed.
+    fn feed_refresh_row(&mut self, ui: &mut Ui) -> bool {
+        let mut refresh = false;
+        ui.horizontal(|ui| {
+            if self.feed_refreshing {
+                t::spinner(ui);
+                ui.label(RichText::new("Refreshing…").size(12.0).color(t::dim_2()));
+            } else {
+                refresh = t::quiet_button(ui, "Refresh").clicked();
+                if let Some(note) = &self.feed_note {
+                    ui.label(RichText::new(note).size(12.0).color(t::dim_2()));
+                }
+            }
+        });
+        refresh
+    }
+
+    /// The feed's cards, drawn from where they are kept rather than from a
+    /// copy made each frame. False when there are none.
+    fn feed_grid(&mut self, ui: &mut Ui) -> bool {
+        let feed = std::mem::replace(&mut self.feed, Load::Idle);
+        let shown = feed.ready().is_some_and(|cards| !cards.is_empty());
+        if let Some(cards) = feed.ready() {
+            self.video_grid(ui, cards, Grid::Other);
+        }
+        // Drawing a card can read the feed afresh; that newer list wins.
+        if self.feed.is_idle() {
+            self.feed = feed;
+        }
+        shown
+    }
+
+    /// "All", the user's tabs, "+", and Edit tab while a tab is shown, or
+    /// Edit feed and how many channels are hidden while "All" is. The chips
+    /// are the Settings page's; the row wraps when it runs out of room.
+    fn feed_tab_row(&mut self, ui: &mut Ui) {
+        let mut select: Option<Option<String>> = None;
+        let mut open_new = false;
+        let mut create = false;
+        let mut cancel = false;
+        let mut toggle_editor = false;
+        let mut toggle_all_editor = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
+            if settings_tab_chip(ui, self.feed_tab.is_none(), "All").clicked() {
+                select = Some(None);
+            }
+            for tab in &self.feed_tabs {
+                let selected = self.feed_tab.as_deref() == Some(tab.tab_id.as_str());
+                if settings_tab_chip(ui, selected, &tab.name).clicked() {
+                    select = Some(Some(tab.tab_id.clone()));
+                }
+            }
+            match &mut self.new_tab {
+                Some(field) => {
+                    let (enter, escape) = tab_name_input(ui, field, "New tab name", 170.0);
+                    create = enter || t::accent_button(ui, "Create").clicked();
+                    cancel = escape || t::quiet_button(ui, "Cancel").clicked();
+                }
+                None => {
+                    if settings_tab_chip(ui, false, "+").on_hover_text("New tab").clicked() {
+                        open_new = true;
+                    }
+                }
+            }
+            if self.feed_tab.is_some() {
+                ui.add_space(6.0);
+                let label = if self.tab_editor.is_some() { "Done" } else { "Edit tab" };
+                toggle_editor = t::quiet_button(ui, label).clicked();
+            } else if !self.subs.is_empty() {
+                ui.add_space(6.0);
+                let label = if self.all_editor.is_some() { "Done" } else { "Edit feed" };
+                toggle_all_editor = t::quiet_button(ui, label)
+                    .on_hover_text("Choose which subscriptions show in All")
+                    .clicked();
+                let note = match self.feed_hidden.len() {
+                    0 => None,
+                    1 => Some("1 channel hidden".to_string()),
+                    hidden => Some(format!("{hidden} channels hidden")),
+                };
+                if let Some(note) = note {
+                    ui.label(RichText::new(note).size(12.0).color(t::dim_2()));
+                }
+            }
+        });
+        if let Some(error) = self.new_tab.as_ref().and_then(|field| field.error.as_deref()) {
+            ui.label(RichText::new(error).size(12.0).color(t::DANGER));
+        }
+
+        if let Some(tab) = select {
+            self.select_feed_tab(tab);
+        }
+        if open_new {
+            self.new_tab = Some(TabNameField::focused(""));
+        }
+        if cancel {
+            self.new_tab = None;
+        } else if create {
+            self.create_tab_from_row();
+        }
+        if toggle_editor {
+            if self.tab_editor.is_some() {
+                self.tab_editor = None;
+            } else {
+                self.open_tab_editor();
+            }
+        }
+        if toggle_all_editor {
+            if self.all_editor.is_some() {
+                self.all_editor = None;
+            } else {
+                self.open_all_editor();
+            }
+        }
+    }
+
+    /// Makes the tab named in the row's "+" field, shows it and opens its
+    /// channel list. A refused name stays in the field with the reason.
+    fn create_tab_from_row(&mut self) {
+        let Some(name) = self.new_tab.as_ref().map(|field| field.text.clone()) else {
+            return;
+        };
+        let refused = match self.with_db(|conn| db::create_feed_tab(conn, &name)) {
+            Some(Ok(tab)) => {
+                self.new_tab = None;
+                self.reload_feed_tabs();
+                self.select_feed_tab(Some(tab.tab_id));
+                self.open_tab_editor();
+                return;
+            }
+            Some(Err(why)) => why,
+            None => "The tab could not be saved".into(),
+        };
+        if let Some(field) = self.new_tab.as_mut() {
+            field.error = Some(refused);
+            field.focus = true;
+        }
+    }
+
+    /// Reads the tabs again after one changed here or the library changed
+    /// underneath. A shown tab that is gone falls back to "All", and an
+    /// editor of a tab that is gone closes.
+    fn reload_feed_tabs(&mut self) {
+        self.feed_tabs = self.with_db(db::list_feed_tabs).unwrap_or_default();
+        self.channel_tabs = None;
+        let exists = |id: &str| self.feed_tabs.iter().any(|tab| tab.tab_id == id);
+        if self.tab_editor.as_ref().is_some_and(|editor| !exists(&editor.tab_id)) {
+            self.tab_editor = None;
+        }
+        if self.feed_tab.as_deref().is_some_and(|tab| !exists(tab)) {
+            self.show_feed_tab(None);
+        }
+    }
+
+    /// Shows a tab, or "All" for `None`, and remembers it on this device.
+    fn select_feed_tab(&mut self, tab: Option<String>) {
+        if tab == self.feed_tab {
             return;
         }
-        self.video_grid(ui, cards);
+        self.show_feed_tab(tab);
+        let stored = self.feed_tab.clone().unwrap_or_default();
+        if let Some(Err(err)) = self.with_db(|conn| db::set_setting(conn, FEED_TAB_KEY, &stored)) {
+            eprintln!("[feed] could not remember the tab: {err}");
+        }
+    }
+
+    /// Shows a tab without remembering it. A tab with channels whose feed was
+    /// never fetched starts a fetch of the never-fetched channels.
+    fn show_feed_tab(&mut self, tab: Option<String>) {
+        if self.tab_editor.as_ref().is_some_and(|editor| Some(&editor.tab_id) != tab.as_ref()) {
+            self.tab_editor = None;
+        }
+        if tab.is_some() {
+            self.all_editor = None;
+        }
+        self.feed_tab = tab;
+        self.read_feed();
+        let unfetched = match &self.feed_tab {
+            Some(tab) => self.with_db(|conn| !db::unfetched_tab_channels(conn, tab).is_empty()).unwrap_or(false),
+            None => false,
+        };
+        if unfetched {
+            self.refresh_feed(FeedRefresh::Missing);
+        }
+    }
+
+    /// Opens the editor of the shown tab, with the channel list read now.
+    fn open_tab_editor(&mut self) {
+        let Some(tab_id) = self.feed_tab.clone() else {
+            return;
+        };
+        let Some(tab) = self.feed_tabs.iter().find(|tab| tab.tab_id == tab_id) else {
+            return;
+        };
+        let rename = TabNameField { text: tab.name.clone(), error: None, focus: false };
+        let members = self.with_db(|conn| db::list_feed_tab_channels(conn, &tab_id)).unwrap_or_default();
+        let rows = picker_rows(&self.subs, &members);
+        let shown = filter_picker(&rows, "");
+        self.tab_editor = Some(TabEditor {
+            tab_id,
+            rename,
+            confirm_delete: false,
+            filter: String::new(),
+            rows,
+            shown,
+        });
+    }
+
+    /// The editor of the shown tab: rename, move, delete, and its channels.
+    /// Every change is saved at once; deleting a tab never unsubscribes.
+    fn tab_editor_panel(&mut self, ui: &mut Ui) {
+        // Taken out for the frame so the list can be drawn by `self`.
+        let Some(mut editor) = self.tab_editor.take() else {
+            return;
+        };
+        let index = self.feed_tabs.iter().position(|tab| tab.tab_id == editor.tab_id);
+        let Some(index) = index else {
+            return;
+        };
+        let last = self.feed_tabs.len() - 1;
+        let current_name = self.feed_tabs[index].name.clone();
+        let mut rename = false;
+        let mut step = 0;
+        let mut delete = false;
+        let mut toggled: Vec<usize> = Vec::new();
+
+        t::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            t::sunken_fields(ui);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                ui.label(RichText::new("Name").size(13.0).color(t::dim()));
+                let (enter, _) = tab_name_input(ui, &mut editor.rename, "Tab name", 220.0);
+                let changed = editor.rename.text.trim() != current_name;
+                let clicked = |ui: &mut Ui, enabled: bool, label: &str| {
+                    ui.add_enabled_ui(enabled, |ui| t::quiet_button(ui, label)).inner.clicked()
+                };
+                rename = clicked(ui, changed, "Rename") || (enter && changed);
+                ui.add_space(12.0);
+                step -= i64::from(clicked(ui, index > 0, "Move left"));
+                step += i64::from(clicked(ui, index < last, "Move right"));
+                ui.add_space(12.0);
+                let label = if editor.confirm_delete { "Click again to delete" } else { "Delete tab" };
+                if t::danger_button(ui, label)
+                    .on_hover_text("Deletes the tab only. Your subscriptions stay.")
+                    .clicked()
+                {
+                    delete = editor.confirm_delete;
+                    editor.confirm_delete = true;
+                }
+            });
+            if let Some(error) = &editor.rename.error {
+                ui.label(RichText::new(error).size(12.0).color(t::DANGER));
+            }
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            toggled = self.channel_picker(
+                ui,
+                "tab-picker",
+                "Channels in this tab",
+                "Subscribe to channels, or use Add to tab on a channel’s page.",
+                &mut editor.filter,
+                &editor.rows,
+                &mut editor.shown,
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Changes are saved as you tick. Removing a channel or the tab never unsubscribes.")
+                    .size(11.0)
+                    .color(t::dim_2()),
+            );
+        });
+
+        let tab_id = editor.tab_id.clone();
+        let mut added = false;
+        let mut changed = false;
+        let mut failed = false;
+        for row_index in toggled {
+            let row = &mut editor.rows[row_index];
+            let saved = self.with_db(|conn| {
+                db::set_feed_tab_channel(conn, &tab_id, &row.channel_id, &row.name, &row.avatar, !row.inside)
+            });
+            match saved {
+                Some(Ok(())) => {
+                    row.inside = !row.inside;
+                    added |= row.inside;
+                    changed = true;
+                }
+                Some(Err(err)) => {
+                    eprintln!("[feed] could not change the tab: {err}");
+                    failed = true;
+                }
+                None => failed = true,
+            }
+        }
+        if failed {
+            self.toast("Couldn’t save that change to the tab");
+        }
+
+        self.tab_editor = Some(editor);
+        if rename {
+            self.rename_shown_tab();
+        }
+        if step != 0 {
+            match self.with_db(|conn| db::move_feed_tab(conn, &tab_id, step)) {
+                Some(Ok(())) => self.reload_feed_tabs(),
+                _ => self.toast("Couldn’t move the tab"),
+            }
+        }
+        if delete {
+            match self.with_db(|conn| db::delete_feed_tab(conn, &tab_id)) {
+                Some(Ok(())) => {
+                    self.tab_editor = None;
+                    self.select_feed_tab(None);
+                    self.reload_feed_tabs();
+                    self.toast("Tab deleted");
+                }
+                _ => self.toast("Couldn’t delete the tab"),
+            }
+        }
+        if changed {
+            self.channel_tabs = None;
+            self.read_feed();
+        }
+        if added {
+            self.refresh_feed(FeedRefresh::Missing);
+        }
+    }
+
+    /// The channel list of an editor: a heading with how many are ticked, the
+    /// filter field, and a row per channel. `none` is what an empty list says.
+    /// `id_salt` keeps each editor's scroll position its own.
+    /// Returns the rows whose tick or name was clicked, as indices.
+    fn channel_picker(
+        &self,
+        ui: &mut Ui,
+        id_salt: &str,
+        heading: &str,
+        none: &str,
+        filter: &mut String,
+        rows: &[PickerRow],
+        shown: &mut Vec<usize>,
+    ) -> Vec<usize> {
+        let mut toggled = Vec::new();
+        let inside = rows.iter().filter(|row| row.inside).count();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(heading).font(t::semibold(13.0)));
+            ui.label(RichText::new(format!("{inside} of {}", rows.len())).size(12.0).color(t::dim_2()));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let field = ui.add(
+                    egui::TextEdit::singleline(filter)
+                        .hint_text(RichText::new("Filter channels").color(t::dim_2()))
+                        .desired_width(200.0)
+                        .margin(Vec2::new(8.0, 5.0)),
+                );
+                if field.changed() {
+                    *shown = filter_picker(rows, filter);
+                }
+            });
+        });
+        ui.add_space(6.0);
+        if rows.is_empty() {
+            ui.label(RichText::new(none).size(12.0).color(t::dim_2()));
+        } else if shown.is_empty() {
+            ui.label(RichText::new("No channel matches.").size(12.0).color(t::dim_2()));
+        }
+        let spacing = ui.spacing().item_spacing.y;
+        egui::ScrollArea::vertical()
+            .id_salt(id_salt)
+            .max_height(320.0)
+            .auto_shrink([false, true])
+            .show_rows(ui, TAB_PICKER_ROW - spacing, shown.len(), |ui, range| {
+                for &row_index in &shown[range] {
+                    if self.tab_picker_row(ui, &rows[row_index]) {
+                        toggled.push(row_index);
+                    }
+                }
+            });
+        toggled
+    }
+
+    /// Opens the editor of what "All" shows, with the subscriptions read now.
+    fn open_all_editor(&mut self) {
+        let mut rows = picker_rows(&self.subs, &[]);
+        for row in &mut rows {
+            row.inside = !self.feed_hidden.contains(&row.channel_id);
+        }
+        let shown = filter_picker(&rows, "");
+        self.all_editor = Some(AllEditor { filter: String::new(), rows, shown });
+    }
+
+    /// The editor of what "All" shows: a tick per subscription. Unticking a
+    /// channel leaves it out of "All" only: it stays subscribed and stays in
+    /// its tabs, and ticking it shows it again. Every change is saved at once.
+    fn all_editor_panel(&mut self, ui: &mut Ui) {
+        // Taken out for the frame so the list can be drawn by `self`.
+        let Some(mut editor) = self.all_editor.take() else {
+            return;
+        };
+        let mut toggled: Vec<usize> = Vec::new();
+        t::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            t::sunken_fields(ui);
+            toggled = self.channel_picker(
+                ui,
+                "all-picker",
+                "Channels shown in All",
+                "Subscribe to channels to choose which ones show here.",
+                &mut editor.filter,
+                &editor.rows,
+                &mut editor.shown,
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Changes are saved as you tick. A channel you untick stays subscribed and stays in your tabs.",
+                )
+                .size(11.0)
+                .color(t::dim_2()),
+            );
+        });
+
+        let mut changed = false;
+        let mut failed = false;
+        for row_index in toggled {
+            let row = &mut editor.rows[row_index];
+            // A ticked channel is shown, so clicking its tick hides it.
+            let hide = row.inside;
+            match self.with_db(|conn| db::set_feed_hidden(conn, &row.channel_id, hide)) {
+                Some(Ok(())) => {
+                    row.inside = !row.inside;
+                    changed = true;
+                }
+                Some(Err(err)) => {
+                    eprintln!("[feed] could not change what All shows: {err}");
+                    failed = true;
+                }
+                None => failed = true,
+            }
+        }
+        if failed {
+            self.toast("Couldn’t save that change to the feed");
+        }
+        self.all_editor = Some(editor);
+        if changed {
+            self.reload_feed_hidden();
+            self.read_feed();
+        }
+    }
+
+    /// Leaves a subscription out of "All" or shows it there again, from the
+    /// channel's page.
+    fn set_channel_hidden(&mut self, channel_id: &str, hidden: bool) {
+        let saved = self.with_db(|conn| db::set_feed_hidden(conn, channel_id, hidden));
+        if !matches!(saved, Some(Ok(()))) {
+            if let Some(Err(err)) = saved {
+                eprintln!("[feed] could not change what All shows: {err}");
+            }
+            self.toast("Couldn’t save that change to the feed");
+            return;
+        }
+        self.reload_feed_hidden();
+        // An open editor would show the old tick.
+        self.all_editor = None;
+        // The page reads it afresh when it is next shown.
+        self.feed = Load::Idle;
+        self.toast(if hidden { "Hidden from the All feed. You’re still subscribed." } else { "Showing in the All feed again" });
+    }
+
+    /// One channel of the editor's list: its tick, avatar and name, and
+    /// "not subscribed" for a channel that is only in tabs. True when the
+    /// tick or the name was clicked.
+    fn tab_picker_row(&self, ui: &mut Ui, row: &PickerRow) -> bool {
+        let mut clicked = false;
+        ui.horizontal(|ui| {
+            ui.set_height(TAB_PICKER_ROW - ui.spacing().item_spacing.y);
+            let mut inside = row.inside;
+            clicked |= t::checkbox(ui, &mut inside, "").changed();
+            self.paint_avatar(ui, &row.name, &row.avatar, 22.0);
+            let note_width = if row.subscribed { 0.0 } else { 104.0 };
+            let name_width = (ui.available_width() - note_width).max(40.0);
+            ui.allocate_ui_with_layout(Vec2::new(name_width, 22.0), Layout::left_to_right(Align::Center), |ui| {
+                let name = egui::Label::new(RichText::new(&row.name).size(13.0)).truncate().sense(Sense::click());
+                clicked |= ui.add(name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+            });
+            if !row.subscribed {
+                ui.label(RichText::new("not subscribed").size(11.0).color(t::dim_2()));
+            }
+        });
+        clicked
+    }
+
+    fn rename_shown_tab(&mut self) {
+        let Some((tab_id, name)) =
+            self.tab_editor.as_ref().map(|editor| (editor.tab_id.clone(), editor.rename.text.clone()))
+        else {
+            return;
+        };
+        let result = match self.with_db(|conn| db::rename_feed_tab(conn, &tab_id, &name)) {
+            Some(result) => result,
+            None => Err("The name could not be saved".into()),
+        };
+        if let Some(editor) = self.tab_editor.as_mut() {
+            match result {
+                Ok(()) => editor.rename = TabNameField { text: name.trim().to_string(), error: None, focus: false },
+                Err(why) => editor.rename.error = Some(why),
+            }
+        }
+        self.reload_feed_tabs();
+    }
+
+    /// "Add to tab" beside Subscribe on a channel's page: a menu with a tick
+    /// per tab and "New tab…". A channel need not be subscribed to: one that
+    /// is only in tabs stays out of "All" and out of the subscriptions.
+    fn add_to_tab_button(&mut self, ui: &mut Ui, channel_id: &str, name: &str, avatar: &str) {
+        if self.channel_tabs.as_ref().is_none_or(|(id, _)| id != channel_id) {
+            let tabs = self.with_db(|conn| db::feed_tabs_of_channel(conn, channel_id)).unwrap_or_default();
+            self.channel_tabs = Some((channel_id.to_string(), tabs.into_iter().collect()));
+        }
+        let count = self.channel_tabs.as_ref().map_or(0, |(_, tabs)| tabs.len());
+        let label = match count {
+            0 => "Add to tab".to_string(),
+            1 => "In 1 tab".to_string(),
+            n => format!("In {n} tabs"),
+        };
+        let response = t::quiet_button(ui, &label).on_hover_text("Group this channel in a Subscriptions tab");
+
+        let mut toggle: Option<(String, bool)> = None;
+        let mut create = false;
+        let mut open_field = false;
+        let shown = egui::Popup::menu(&response)
+            .align(egui::RectAlign::BOTTOM_END)
+            .gap(6.0)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_min_width(230.0);
+                t::sunken_fields(ui);
+                ui.label(RichText::new("Subscriptions tabs").font(t::semibold(13.0)));
+                ui.add_space(4.0);
+                if self.feed_tabs.is_empty() {
+                    ui.label(RichText::new("No tabs yet.").size(12.0).color(t::dim_2()));
+                }
+                let member = self.channel_tabs.as_ref().map(|(_, tabs)| tabs);
+                for tab in &self.feed_tabs {
+                    let mut inside = member.is_some_and(|tabs| tabs.contains(&tab.tab_id));
+                    if t::checkbox(ui, &mut inside, &tab.name).changed() {
+                        toggle = Some((tab.tab_id.clone(), inside));
+                    }
+                }
+                ui.add_space(4.0);
+                ui.separator();
+                match &mut self.channel_tab_name {
+                    Some(field) => {
+                        ui.horizontal(|ui| {
+                            let (enter, _) = tab_name_input(ui, field, "New tab name", 150.0);
+                            create = enter || t::accent_button(ui, "Add").clicked();
+                        });
+                        if let Some(error) = &field.error {
+                            ui.label(RichText::new(error).size(12.0).color(t::DANGER));
+                        }
+                    }
+                    None => {
+                        open_field = t::quiet_button(ui, "New tab…").clicked();
+                    }
+                }
+            })
+            .is_some();
+        if !shown {
+            self.channel_tab_name = None;
+        } else if open_field {
+            self.channel_tab_name = Some(TabNameField::focused(""));
+        }
+
+        if let Some((tab_id, inside)) = toggle {
+            self.put_channel_in_tab(&tab_id, channel_id, name, avatar, inside);
+        }
+        if create {
+            let text = self.channel_tab_name.as_ref().map(|field| field.text.clone()).unwrap_or_default();
+            match self.with_db(|conn| db::create_feed_tab(conn, &text)) {
+                Some(Ok(tab)) => {
+                    self.channel_tab_name = None;
+                    self.reload_feed_tabs();
+                    self.put_channel_in_tab(&tab.tab_id, channel_id, name, avatar, true);
+                }
+                Some(Err(why)) => {
+                    if let Some(field) = self.channel_tab_name.as_mut() {
+                        field.error = Some(why);
+                        field.focus = true;
+                    }
+                }
+                None => self.toast("Couldn’t save the tab"),
+            }
+        }
+    }
+
+    /// Puts a channel in a tab or takes it out, from the channel's page.
+    fn put_channel_in_tab(&mut self, tab_id: &str, channel_id: &str, name: &str, avatar: &str, inside: bool) {
+        let saved = self.with_db(|conn| db::set_feed_tab_channel(conn, tab_id, channel_id, name, avatar, inside));
+        if !matches!(saved, Some(Ok(()))) {
+            if let Some(Err(err)) = saved {
+                eprintln!("[feed] could not change the tab: {err}");
+            }
+            self.toast("Couldn’t save that change to the tab");
+            return;
+        }
+        if let Some((_, tabs)) = self.channel_tabs.as_mut() {
+            if inside {
+                tabs.insert(tab_id.to_string());
+            } else {
+                tabs.remove(tab_id);
+            }
+        }
+        let tab_name = self.feed_tabs.iter().find(|tab| tab.tab_id == tab_id).map(|tab| tab.name.clone());
+        let tab_name = tab_name.unwrap_or_else(|| "the tab".into());
+        self.toast(if inside { format!("Added to {tab_name}") } else { format!("Removed from {tab_name}") });
+        // The page reads it afresh when it is next shown.
+        self.feed = Load::Idle;
+        if inside {
+            self.refresh_feed(FeedRefresh::Missing);
+        }
     }
 
     fn view_channel(&mut self, ui: &mut Ui, id: String) {
@@ -4600,7 +8005,7 @@ impl App {
             if let Some(err) = failure {
                 self.error_block(ui, &err, Which::Channel);
             } else {
-                ui.spinner();
+                t::spinner(ui);
             }
             return;
         };
@@ -4621,12 +8026,12 @@ impl App {
             ) {
                 Some(texture) => {
                     egui::Image::from_texture(egui::load::SizedTexture::from_handle(&texture))
-                        .corner_radius(CornerRadius::same(t::RADIUS))
+                        .corner_radius(CornerRadius::same(t::RADIUS_CARD))
                         .paint_at(ui, banner);
                 }
                 None => {
                     ui.painter()
-                        .rect_filled(banner, CornerRadius::same(t::RADIUS), t::panel_2());
+                        .rect_filled(banner, CornerRadius::same(t::RADIUS_CARD), t::panel_2());
                 }
             }
             ui.add_space(10.0);
@@ -4655,53 +8060,87 @@ impl App {
                 if button.clicked() {
                     self.toggle_subscription(&id, &channel.name, &channel.avatar);
                 }
+                self.add_to_tab_button(ui, &id, &channel.name, &channel.avatar);
+                if subscribed {
+                    let hidden = self.feed_hidden.contains(&id);
+                    let (label, hint) = if hidden {
+                        ("Show in feed", "Show this channel’s videos in the All tab of Subscriptions again")
+                    } else {
+                        ("Hide from feed", "Stay subscribed, but leave this channel’s videos out of the All tab of Subscriptions")
+                    };
+                    if t::quiet_button(ui, label).on_hover_text(hint).clicked() {
+                        self.set_channel_hidden(&id, !hidden);
+                    }
+                }
             });
         });
 
         if !channel.description.is_empty() {
             ui.add_space(8.0);
-            ui.label(RichText::new(&channel.description).size(12.5).color(t::dim()));
+            ui.label(RichText::new(&channel.description).size(13.0).color(t::dim()));
         }
 
+        // YouTube gives a channel a Podcasts tab only when it has podcasts,
+        // and so does this page.
+        let tab = if channel.has_podcasts { self.channel_tab } else { ChannelTab::Videos };
+        if channel.has_podcasts {
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for option in ChannelTab::ALL {
+                    if settings_tab_chip(ui, tab == option, option.label()).clicked() {
+                        self.channel_tab = option;
+                    }
+                }
+            });
+        }
         ui.add_space(18.0);
+        if tab == ChannelTab::Podcasts {
+            self.channel_podcasts_tab(ui, &id);
+            return;
+        }
         let videos = if self.channel_videos.is_empty() {
             channel.videos.clone()
         } else {
             self.channel_videos.clone()
         };
         let has_videos = !videos.is_empty();
-        self.video_grid(ui, videos);
+        self.video_grid(ui, &videos, Grid::Other);
 
         if has_videos {
             if self.channel_more_loading {
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(RichText::new("Loading more…").size(11.5).color(t::dim_2()));
+                    t::spinner(ui);
+                    ui.label(RichText::new("Loading more…").size(12.0).color(t::dim_2()));
                 });
-            } else if wants_more_page(
-                ui.clip_rect().bottom(),
-                ui.min_rect().bottom(),
-                self.channel_more_loading,
-                self.channel_exhausted,
-                self.channel_page,
+            } else if let (true, Some(token)) = (
+                wants_more_page(
+                    ui.clip_rect().bottom(),
+                    ui.min_rect().bottom(),
+                    self.channel_more_loading,
+                    self.channel_next.is_some(),
+                ),
+                self.channel_next.clone(),
             ) {
-                let next = self.channel_page + 1;
-                self.channel_page = next;
                 self.channel_more_loading = true;
-                let api = self.api.clone();
-                let channel_id = id.clone();
-                let tx = self.tx.clone();
-                let ctx = self.ctx.clone();
-                self.rt.spawn(async move {
-                    // An empty page ends the feed; a failed request behaves the
-                    // same way rather than hammering the instance every frame.
-                    let more = api
-                        .channel_videos(&channel_id, next)
+                let youtube = self.youtube.clone();
+                // A channel's own page leaves its name and avatar off each
+                // video, so the next page is told whose uploads these are.
+                let owner = ChannelCard {
+                    id: id.clone(),
+                    name: channel.name.clone(),
+                    avatar: channel.avatar.clone(),
+                    ..Default::default()
+                };
+                self.spawn(async move {
+                    // A failed request ends the list the way the last page
+                    // does, rather than asking again every frame.
+                    let more = youtube
+                        .channel_more(&owner, &token)
                         .await
-                        .unwrap_or_default();
-                    let _ = tx.send(Msg::ChannelMore(channel_id.clone(), more));
-                    ctx.request_repaint();
+                        .unwrap_or(Page { items: Vec::new(), next: None });
+                    Msg::ChannelMore(owner.id, more)
                 });
             }
         }
@@ -4755,8 +8194,9 @@ impl App {
             return None;
         }
         // A floating transport panel keeps controls legible without shading the whole picture.
-        ui.painter().rect_filled(rect, CornerRadius::same(18), Color32::from_black_alpha((207.0 * alpha) as u8));
-        ui.painter().rect_stroke(rect, CornerRadius::same(18), egui::Stroke::new(1.0_f32, Color32::from_white_alpha((46.0 * alpha) as u8)), egui::StrokeKind::Inside);
+        let radius = CornerRadius::same(t::RADIUS_FLOAT);
+        ui.painter().rect_filled(rect, radius, t::scrim((207.0 * alpha) as u8));
+        ui.painter().rect_stroke(rect, radius, Stroke::new(1.0_f32, t::media_line().gamma_multiply(alpha)), egui::StrokeKind::Inside);
 
         let mut hud = ui.new_child(
             egui::UiBuilder::new()
@@ -4767,7 +8207,12 @@ impl App {
         hud.set_opacity(alpha);
         hud.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
 
-        let duration = if snapshot.duration > 0.0 {
+        // A live stream has no length. With none, the bar below stays empty
+        // and seeks nowhere, and the clock says LIVE instead of a time.
+        let live = self.is_live(&card.id);
+        let duration = if live {
+            0.0
+        } else if snapshot.duration > 0.0 {
             snapshot.duration
         } else {
             card.duration as f64
@@ -4779,7 +8224,7 @@ impl App {
         };
 
         let (seek_response, seek_line, target) =
-            t::progress(&mut hud, rect.width() - 28.0, fraction, 4.0, Color32::WHITE);
+            t::progress(&mut hud, rect.width() - 28.0, fraction, 4.0, t::accent());
         self.scrubbing = seek_response.dragged();
         if let Some(target) = target {
             if duration > 0.0 {
@@ -4793,7 +8238,7 @@ impl App {
                 let label = t::format_clock(target * duration);
                 let galley = hud.painter().layout_no_wrap(
                     label,
-                    t::semibold(11.5),
+                    t::semibold(12.0),
                     t::text(),
                 );
                 let padding = Vec2::new(7.0, 3.0);
@@ -4804,11 +8249,7 @@ impl App {
                     egui::pos2(x, seek_line.top() - size.y - 6.0),
                     size,
                 );
-                hud.painter().rect_filled(
-                    tooltip,
-                    CornerRadius::same(6),
-                    Color32::from_black_alpha(230),
-                );
+                hud.painter().rect_filled(tooltip, CornerRadius::same(t::RADIUS), t::scrim(230));
                 hud.painter()
                     .galley(tooltip.min + padding, galley, t::text());
             }
@@ -4828,11 +8269,7 @@ impl App {
                 }
                 let x = seek_line.left()
                     + seek_line.width() * (seconds as f32 / duration as f32).clamp(0.0, 1.0);
-                hud.painter().circle_filled(
-                    egui::pos2(x, seek_line.center().y),
-                    2.6,
-                    t::accent(),
-                );
+                hud.painter().circle_filled(egui::pos2(x, seek_line.center().y), 2.6, t::ON_MEDIA);
             }
         }
 
@@ -4870,22 +8307,32 @@ impl App {
             }
 
             ui.add_space(14.0);
+            // The row's width, measured: play and the skips at the left, the
+            // round buttons (one fewer in fullscreen) and the volume rail at
+            // the right. A narrow player gives up the rail first, then the
+            // length of the video, so the time itself is always whole.
+            let volume_rail = hud_width >= HUD_VOLUME_WIDTH;
+            let buttons = if self.fullscreen { 4.0 } else { 5.0 };
+            let right_width = buttons * 34.0 + (buttons - 1.0) * 2.0 + if volume_rail { 74.0 } else { 0.0 };
+            let left_width = 38.0 + 14.0 + if hud_width >= 380.0 { 72.0 } else { 0.0 };
+            let room = (hud_width - left_width - right_width - t::SPACE_1).max(24.0);
+            let whole_clock = room >= HUD_CLOCK_WIDTH;
             let mut time = egui::text::LayoutJob::default();
             time.append(
-                &t::format_clock(snapshot.position),
+                &if live { "LIVE".to_string() } else { t::format_clock(snapshot.position) },
                 0.0,
                 egui::TextFormat {
-                    font_id: t::semibold(12.5),
+                    font_id: t::semibold(13.0),
                     color: t::text(),
                     ..Default::default()
                 },
             );
-            if duration > 0.0 {
+            if duration > 0.0 && whole_clock {
                 time.append(
                     " / ",
                     0.0,
                     egui::TextFormat {
-                        font_id: t::medium(10.5),
+                        font_id: t::medium(11.0),
                         color: t::dim_2(),
                         ..Default::default()
                     },
@@ -4901,7 +8348,7 @@ impl App {
                 );
             }
             ui.allocate_ui_with_layout(
-                Vec2::new((hud_width - if hud_width >= 380.0 { 272.0 } else { 200.0 }).clamp(24.0, 112.0), 38.0),
+                Vec2::new(room.min(112.0), 38.0),
                 Layout::left_to_right(Align::Center),
                 |ui| { ui.add(egui::Label::new(time).truncate().selectable(false)); },
             );
@@ -4920,34 +8367,35 @@ impl App {
                 {
                     self.toggle_fullscreen(ui.ctx());
                 }
+                if !full
+                    && t::player_icon_button(ui, t::Icon::PopOut, 34.0)
+                        .on_hover_text("Pop out")
+                        .clicked()
+                {
+                    self.pop_out();
+                }
                 let settings = t::player_icon_button(ui, t::Icon::Settings, 34.0)
                     .on_hover_text("Playback settings");
                 let mut popup = egui::Popup::menu(&settings)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .align(egui::RectAlign::TOP_END)
                     .gap(34.0)
-                    .frame(
-                        egui::Frame::NONE
-                            .fill(Color32::from_rgb(0x17, 0x1a, 0x1f))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(20)))
-                            .corner_radius(CornerRadius::same(12))
-                            .inner_margin(egui::Margin::same(14))
-                            .shadow(egui::epaint::Shadow {
-                                offset: [0, 8],
-                                blur: 24,
-                                spread: 0,
-                                color: Color32::from_black_alpha(120),
-                            }),
-                    );
+                    .frame(t::float_frame(t::RADIUS_FLOAT).inner_margin(Margin::same(16)));
+                // `RUSTTUBE_SHOT_MENU=bookmark` opens the bookmark's menu instead,
+                // and `card:<video id>` a card's.
                 if self.shot_path.is_some()
-                    && std::env::var_os("RUSTTUBE_SHOT_MENU").is_some()
+                    && std::env::var("RUSTTUBE_SHOT_MENU")
+                        .is_ok_and(|menu| {
+                            !matches!(menu.trim(), "bookmark" | "bookmark-title" | "queue" | "description")
+                                && !menu.starts_with("card:")
+                        })
                 {
                     popup = popup.open(true);
                 }
                 let menu = popup.show(|ui| {
                     ui.set_width(250.0);
-                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
-                    ui.spacing_mut().button_padding = Vec2::new(6.0, 4.0);
+                    ui.spacing_mut().item_spacing = Vec2::new(t::SPACE_1, t::SPACE_1);
+                    ui.spacing_mut().button_padding = Vec2::new(t::SPACE_2, t::SPACE_1);
                     ui.label(
                         RichText::new("Playback settings")
                             .font(t::semibold(14.0))
@@ -4956,11 +8404,7 @@ impl App {
                     ui.add_space(2.0);
 
                     let volume = self.player.volume();
-                    ui.label(
-                        RichText::new("VOLUME")
-                            .font(t::semibold(10.0))
-                            .color(t::dim_2()),
-                    );
+                    t::caption(ui, "Volume");
                     ui.horizontal(|ui| {
                         let rail = (ui.available_width() - 42.0).max(80.0);
                         ui.allocate_ui_with_layout(
@@ -4968,99 +8412,57 @@ impl App {
                             Layout::left_to_right(Align::Center),
                             |ui| {
                                 let (_, _, target) =
-                                    t::progress(ui, rail, volume as f32 / 130.0, 3.0, Color32::WHITE);
+                                    t::progress(ui, rail, volume as f32 / 130.0, 3.0, t::text());
                                 if let Some(target) = target {
                                     self.set_volume((target * 130.0).round() as i32);
                                 }
                             },
                         );
-                        ui.label(
-                            RichText::new(format!("{volume}%"))
-                                .font(t::medium(11.5))
-                                .color(t::dim()),
-                        );
+                        t::steady_text(ui, &format!("{volume}%"), t::medium(12.0), t::dim());
                     });
 
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new("QUALITY")
-                            .font(t::semibold(10.0))
-                            .color(t::dim_2()),
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                        for option in Quality::ALL {
-                            if t::choice_chip(
-                                ui,
-                                self.player.quality == option,
-                                option.label(),
-                            )
-                            .clicked()
-                            {
-                                self.set_quality(option);
-                                ui.close();
-                            }
+                    ui.add_space(t::SPACE_2);
+                    t::caption(ui, "Quality");
+                    let qualities = Quality::ALL.map(Quality::label);
+                    t::choice_chip_rows(ui, &qualities, |ui, index, label| {
+                        let option = Quality::ALL[index];
+                        if t::choice_chip(ui, self.player.quality == option, label).clicked() {
+                            self.set_quality(option);
+                            ui.close();
                         }
                     });
 
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new("SPEED")
-                            .font(t::semibold(10.0))
-                            .color(t::dim_2()),
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                        for (preset, label) in [
-                            (0.5, "0.5×"),
-                            (0.75, "0.75×"),
-                            (1.0, "1×"),
-                            (1.25, "1.25×"),
-                            (1.5, "1.5×"),
-                            (2.0, "2×"),
-                        ] {
-                            if t::choice_chip(
-                                ui,
-                                (self.player.speed - preset).abs() < 0.001,
-                                label,
-                            )
-                            .clicked()
-                            {
-                                self.set_speed(preset);
-                            }
+                    ui.add_space(t::SPACE_2);
+                    t::caption(ui, "Speed");
+                    const SPEEDS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+                    let speeds = ["0.5×", "0.75×", "1×", "1.25×", "1.5×", "2×"];
+                    t::choice_chip_rows(ui, &speeds, |ui, index, label| {
+                        let preset = SPEEDS[index];
+                        if t::choice_chip(ui, (self.player.speed - preset).abs() < 0.001, label).clicked() {
+                            self.set_speed(preset);
                         }
                     });
 
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new("SLEEP TIMER")
-                            .font(t::semibold(10.0))
-                            .color(t::dim_2()),
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                        let active = self.sleep_end || self.sleep_minutes.is_some();
-                        for (choice, label) in
-                            [(0, "Off"), (15, "15m"), (30, "30m"), (60, "60m"), (999, "End")]
-                        {
-                            let selected = match choice {
-                                0 => !active,
-                                999 => self.sleep_end,
-                                minutes => self.sleep_minutes == Some(minutes),
-                            };
-                            if t::choice_chip(ui, selected, label).clicked() {
-                                self.set_sleep(choice);
-                            }
+                    ui.add_space(t::SPACE_2);
+                    t::caption(ui, "Sleep timer");
+                    const SLEEP: [u32; 5] = [0, 15, 30, 60, 999];
+                    let sleeps = ["Off", "15m", "30m", "60m", "End"];
+                    let active = self.sleep_end || self.sleep_minutes.is_some();
+                    t::choice_chip_rows(ui, &sleeps, |ui, index, label| {
+                        let choice = SLEEP[index];
+                        let selected = match choice {
+                            0 => !active,
+                            999 => self.sleep_end,
+                            minutes => self.sleep_minutes == Some(minutes),
+                        };
+                        if t::choice_chip(ui, selected, label).clicked() {
+                            self.set_sleep(choice);
                         }
                     });
 
                     if self.settings.sponsor_enabled {
-                        ui.add_space(2.0);
-                        ui.label(
-                            RichText::new("SPONSORBLOCK")
-                                .font(t::semibold(10.0))
-                                .color(t::dim_2()),
-                        );
+                        ui.add_space(t::SPACE_2);
+                        t::caption(ui, "SponsorBlock");
                         let segments = self
                             .sponsor
                             .get(&card.id)
@@ -5070,7 +8472,7 @@ impl App {
                         if segments.is_empty() {
                             ui.label(
                                 RichText::new("No skip segments for this video.")
-                                    .font(t::medium(10.5))
+                                    .font(t::medium(11.0))
                                     .color(t::dim_2()),
                             );
                         } else {
@@ -5082,7 +8484,7 @@ impl App {
                                         t::format_clock(segment.start),
                                         t::format_clock(segment.end)
                                     ))
-                                    .font(t::medium(10.5))
+                                    .font(t::medium(11.0))
                                     .color(t::dim()),
                                 );
                             }
@@ -5091,7 +8493,7 @@ impl App {
                 });
                 self.playback_menu_open = menu.is_some();
 
-                self.watch_bookmark(ui, card, true);
+                self.watch_bookmark(ui, card, Some(rect));
                 let muted = self.player.muted;
                 let (mute_icon, mute_hint) = if muted {
                     (t::Icon::VolumeMuted, "Unmute (M)")
@@ -5104,49 +8506,209 @@ impl App {
                 {
                     self.set_muted(!muted);
                 }
+                // The volume itself, beside its mute button. Without it the
+                // only slider is inside the playback menu, where nobody looks.
+                // Dragging it while muted unmutes, as `set_volume` does.
+                let volume = self.player.volume();
+                let shown = if muted { 0.0 } else { volume as f32 / 130.0 };
+                if volume_rail {
+                    let (slider, _, target) = t::progress(ui, 72.0, shown, 3.0, t::ON_MEDIA);
+                    slider.on_hover_text(format!("Volume {volume}% (Up / Down)"));
+                    if let Some(target) = target {
+                        self.set_volume((target * 130.0).round() as i32);
+                    }
+                }
             });
         });
 
         Some(rect)
     }
 
-    fn watch_bookmark(&mut self, ui: &mut Ui, card: &VideoCard, in_player: bool) {
-        let saved = self.with_db(|conn| db::is_saved(conn, &card.id)).unwrap_or(false);
+    /// The bookmark on the watch page: in the player's control bar `bar`
+    /// while the video plays there, otherwise under the title.
+    fn watch_bookmark(&mut self, ui: &mut Ui, card: &VideoCard, bar: Option<Rect>) {
+        let saved = self.saved_ids.contains(&card.id);
         let icon = if saved { t::Icon::BookmarkCheck } else { t::Icon::Bookmark };
         let response = t::player_icon_button(ui, icon, 34.0)
             .on_hover_text(if saved { "Saved · playlist actions" } else { "Save or add to playlist" });
-        self.bookmark_menu_open = egui::Popup::menu(&response)
-            .align(if in_player { egui::RectAlign::TOP_END } else { egui::RectAlign::BOTTOM_START })
-            .gap(if in_player { 34.0 } else { 6.0 })
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| {
-                if t::quiet_button(ui, if saved { "Remove from Saved" } else { "Save" }).clicked() {
-                    let saved = self.with_db(|conn| db::set_saved(
-                        conn, &card.id, &card.title, &card.channel_id, &card.channel_name,
-                        card.duration, !saved,
-                    ));
-                    match saved {
-                        Some(Ok(saved)) => {
-                            self.saved = Load::Idle;
-                            self.toast(if saved { "Saved" } else { "Removed from Saved" });
-                            ui.close();
-                        }
-                        _ => self.toast("Couldn’t update Saved"),
-                    }
-                }
-                if t::quiet_button(ui, if self.playlist_picker { "Hide playlists" } else { "Add to playlist" }).clicked() {
-                    self.playlist_picker = !self.playlist_picker;
-                }
-                if self.playlist_picker {
-                    ui.set_width(300.0);
-                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                        self.playlist_picker_panel(ui, card);
-                    });
-                }
-            }).is_some();
-        if !self.bookmark_menu_open {
-            self.playlist_picker = false;
+        // From the control bar the menu opens clear of the whole bar, not
+        // just of the button, so it never covers the controls.
+        let anchor = bar.unwrap_or(response.rect);
+        let place = bookmark_menu_place(self.menu_area(ui.ctx()), anchor, response.rect);
+        let mut popup = egui::Popup::menu(&response)
+            .align(place.align)
+            .align_alternatives(&[])
+            .gap(place.gap)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        // Debug aid for captures, which cannot click the bookmark:
+        // `RUSTTUBE_SHOT_MENU=bookmark` opens the one in the control bar,
+        // `bookmark-title` the one under the title.
+        let aid = if bar.is_some() { "bookmark" } else { "bookmark-title" };
+        if self.shot_menu(aid) {
+            popup = popup.open(true);
         }
+        self.bookmark_menu_open = popup.show(|ui| self.bookmark_menu(ui, card, place.room)).is_some();
+    }
+
+    /// Where a menu may go: the page, below the top bar, inside the page's
+    /// margins. In fullscreen there is no top bar and the page is the screen.
+    fn menu_area(&self, ctx: &egui::Context) -> Rect {
+        let screen = ctx.screen_rect();
+        let page = self.page_rect.unwrap_or(screen);
+        if self.fullscreen {
+            return page;
+        }
+        Rect::from_min_max(egui::pos2(page.left(), page.top().max(screen.top() + t::TOP_BAR_HEIGHT)), page.max)
+    }
+
+    /// Saves or unsaves a video, with the toast that says which. The one way
+    /// every save control changes Saved, so the saved ids stay in step.
+    fn set_saved(&mut self, card: &VideoCard, save: bool) -> bool {
+        let mut ids = std::mem::take(&mut self.saved_ids);
+        let result = self.with_db(|conn| store_saved(conn, &mut ids, card, save));
+        self.saved_ids = ids;
+        match result {
+            Some(Ok(saved)) => {
+                self.saved = Load::Idle;
+                self.toast(if saved { "Saved" } else { "Removed from Saved" });
+                true
+            }
+            Some(Err(err)) => {
+                eprintln!("[saved] {err}");
+                self.toast("Couldn’t update Saved");
+                false
+            }
+            None => {
+                self.toast("Couldn’t update Saved");
+                false
+            }
+        }
+    }
+
+    /// Re-reads the saved ids after the library changed underneath: a sync,
+    /// an import, or a merge.
+    fn reload_saved_ids(&mut self) {
+        match self.with_db(db::saved_ids) {
+            Some(Ok(ids)) => self.saved_ids = ids.into_iter().collect(),
+            Some(Err(err)) => eprintln!("[saved] could not read the saved videos: {err}"),
+            None => {}
+        }
+    }
+
+    /// The bookmark's menu, on the watch page and on every card: Save or
+    /// Remove, download, and the local playlists. It is a panel of its own
+    /// width with room around every row, not a strip of small buttons.
+    /// `room` is the most height it may take; the list of playlists scrolls
+    /// within what the rest leaves of it.
+    fn bookmark_menu(&mut self, ui: &mut Ui, card: &VideoCard, room: f32) {
+        const MARGIN: i8 = 10;
+        egui::Frame::NONE.inner_margin(egui::Margin::same(MARGIN)).show(ui, |ui| {
+            let top = ui.cursor().top();
+            // Short of room, as under a short player in a small window, the
+            // video's title and the Playlists heading go and the gaps close
+            // up: the heading, the rows, a playlist and the field are what
+            // the menu is for.
+            let compact = room + POPUP_FRAME_ALLOWANCE < BOOKMARK_MENU_MIN_HEIGHT;
+            let gap = if compact { t::SPACE_1 } else { t::SPACE_2 };
+            ui.set_width(BOOKMARK_MENU_WIDTH);
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, gap);
+            ui.spacing_mut().button_padding = Vec2::new(14.0, 9.0);
+            t::sunken_fields(ui);
+            ui.label(RichText::new("Save video").font(t::semibold(15.0)));
+            if !compact {
+                ui.add(egui::Label::new(RichText::new(&card.title).size(12.0).color(t::dim())).truncate());
+                ui.add_space(4.0);
+            }
+            let saved = self.saved_ids.contains(&card.id);
+            let upcoming = self.detail_upcoming && self.detail_id == card.id;
+            // Rows as wide as the menu, so each is an easy target.
+            ui.spacing_mut().item_spacing.y = t::SPACE_1;
+            if t::menu_item(ui, if saved { "Remove from Saved" } else { "Save for later" }).clicked()
+                && self.set_saved(card, !saved)
+            {
+                ui.close();
+            }
+            self.download_entry(ui, card, upcoming);
+            ui.spacing_mut().item_spacing.y = gap;
+            if !compact {
+                ui.add_space(4.0);
+            }
+            ui.separator();
+            if !compact {
+                ui.add_space(2.0);
+            }
+            self.playlist_picker_panel(ui, card, top + room - 2.0 * f32::from(MARGIN), compact);
+        });
+    }
+
+    /// The save button on a card's picture or at a row's end: a click saves
+    /// or unsaves at once, a right-click opens the bookmark's menu. It shows
+    /// while the card is hovered or it has focus, and always once the video
+    /// is saved. Returns the button's rect, which the card leaves to it: no
+    /// hover preview and no opening the video from there.
+    ///
+    /// `card` builds the video's card; it is called only on a click or while
+    /// the menu is open, so a list that stores plain rows pays nothing for
+    /// it on an ordinary frame.
+    fn card_save_button(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        video_id: &str,
+        card_hovered: bool,
+        card: impl Fn() -> VideoCard,
+    ) -> Rect {
+        let id = ui.id().with(("card-save", video_id));
+        let response = ui
+            .interact(rect, id, Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let saved = self.saved_ids.contains(video_id);
+        let menu_open = self.card_picker.as_deref() == Some(video_id);
+        let visible = saved || card_hovered || response.hovered() || response.has_focus() || menu_open;
+        if visible {
+            let hot = response.hovered() || response.has_focus();
+            let held = response.is_pointer_button_down_on();
+            let strength = if held { 250 } else if hot { 235 } else { 190 };
+            ui.painter().rect_filled(rect, CornerRadius::same(t::RADIUS), t::scrim(strength));
+            let icon = if saved { t::Icon::BookmarkCheck } else { t::Icon::Bookmark };
+            let color = if saved { t::accent_soft() } else { t::ON_MEDIA };
+            let glyph = rect.width() * if held { 0.56 } else { 0.62 };
+            t::paint_icon(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(glyph)), &icon, color);
+        }
+        let response = response.on_hover_text(if saved {
+            "Saved · click to remove, right-click for playlists"
+        } else {
+            "Save for later · right-click for playlists"
+        });
+        if response.clicked() {
+            self.set_saved(&card(), !saved);
+        }
+        let mut popup =
+            egui::Popup::context_menu(&response).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        // Debug aid for captures, which cannot right-click:
+        // `RUSTTUBE_SHOT_MENU=card:<video id>` opens that card's menu where a
+        // right-click on its save button would.
+        if self.shot_path.is_some()
+            && std::env::var("RUSTTUBE_SHOT_MENU").is_ok_and(|menu| menu.strip_prefix("card:") == Some(video_id))
+        {
+            popup = popup.open(true).at_position(rect.center());
+        }
+        // Where a right-click opened it, as egui keeps it; then the side of
+        // that point with room, inside the page.
+        let area = self.menu_area(ui.ctx());
+        let at = egui::Popup::position_of_id(ui.ctx(), popup.get_id()).unwrap_or(rect.center());
+        let point = Rect::from_center_size(area.clamp(at), Vec2::ZERO);
+        let place = bookmark_menu_place(area, point, point);
+        let popup = popup.at_position(point.center()).align(place.align).align_alternatives(&[]).gap(place.gap);
+        let open = popup.show(|ui| self.bookmark_menu(ui, &card(), place.room)).is_some();
+        if open {
+            if !menu_open {
+                self.card_picker = Some(video_id.to_string());
+            }
+        } else if menu_open {
+            self.card_picker = None;
+        }
+        rect
     }
 
     fn watch_queue(&mut self, ui: &mut Ui) {
@@ -5158,17 +8720,22 @@ impl App {
         let response = t::quiet_button(ui, &label)
             .on_hover_text("Videos lined up after this one");
         let mut play: Option<usize> = None;
+        let mut hovered: Option<(String, bool)> = None;
         let mut remove: Option<usize> = None;
         let mut clear = false;
-        egui::Popup::menu(&response)
+        let mut popup = egui::Popup::menu(&response)
             .align(egui::RectAlign::BOTTOM_START)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        if self.shot_menu("queue") {
+            popup = popup.open(true);
+        }
+        popup
             .show(|ui| {
                 ui.set_width(330.0);
-                ui.label(RichText::new("Play queue").size(12.5).strong());
+                ui.label(RichText::new("Play queue").font(t::semibold(13.0)));
                 ui.label(
                     RichText::new("Play all or Queue on a playlist fills this list.")
-                        .size(10.8)
+                        .size(11.0)
                         .color(t::dim_2()),
                 );
                 ui.add_space(6.0);
@@ -5184,7 +8751,7 @@ impl App {
                             ui.horizontal(|ui| {
                                 let title = ui.add(
                                     egui::Label::new(
-                                        RichText::new(&queued.title).size(11.5),
+                                        RichText::new(&queued.title).size(12.0),
                                     )
                                     .truncate()
                                     .sense(Sense::click()),
@@ -5192,8 +8759,11 @@ impl App {
                                 if title.clicked() {
                                     play = Some(index);
                                 }
+                                if title.hovered() {
+                                    hovered = Some((queued.id.clone(), queued.live));
+                                }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.small_button("×").clicked() {
+                                    if t::remove_button(ui, "Take it out of the queue").clicked() {
                                         remove = Some(index);
                                     }
                                 });
@@ -5205,8 +8775,7 @@ impl App {
                 }
                 ui.add_space(6.0);
                 let mut autoplay = self.autoplay_next;
-                if ui
-                    .checkbox(&mut autoplay, "Autoplay queued videos")
+                if t::checkbox(ui, &mut autoplay, "Autoplay queued videos")
                     .changed()
                 {
                     self.autoplay_next = autoplay;
@@ -5214,6 +8783,9 @@ impl App {
                     let _ = self.with_db(|conn| db::set_setting(conn, "autoplay_next", value));
                 }
             });
+        if let Some((id, live)) = hovered {
+            self.prefetch_hover(&id, live);
+        }
         if clear {
             self.queue.clear();
         }
@@ -5262,10 +8834,10 @@ impl App {
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 ui.set_width(350.0);
-                ui.label(RichText::new("Timestamped notes").size(12.5).strong());
+                ui.label(RichText::new("Timestamped notes").font(t::semibold(13.0)));
                 ui.label(
                     RichText::new("Local to this machine. Click a time to jump there.")
-                        .size(10.8)
+                        .size(11.0)
                         .color(t::dim_2()),
                 );
                 ui.add_space(6.0);
@@ -5300,7 +8872,7 @@ impl App {
                                 }
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(&note.note).size(11.5),
+                                        RichText::new(&note.note).size(12.0),
                                     )
                                     .truncate(),
                                 );
@@ -5317,7 +8889,14 @@ impl App {
         if add {
             let text = self.note_draft.trim().to_string();
             if !text.is_empty() {
-                let _ = self.with_db(|conn| db::add_note(conn, &card.id, at, &text));
+                let _ = self.with_db(|conn| {
+                    // The Notes page shows the title even when the video is in
+                    // neither history nor Saved.
+                    if let Err(err) = db::remember_note_video(conn, &note_video(card)) {
+                        eprintln!("[notes] could not keep the video's title: {err}");
+                    }
+                    db::add_note(conn, &card.id, at, &text)
+                });
                 self.note_draft.clear();
                 self.load_notes(&card.id);
                 self.toast(format!("Note added at {}", t::format_clock(at)));
@@ -5337,6 +8916,586 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------------ notes
+
+    /// Makes `video`'s note the one in the editor. The note open before it is
+    /// written first, so switching videos never loses words.
+    fn open_note(&mut self, video: db::NoteVideo) {
+        if let Some(note) = self.note.as_mut() {
+            if note.video.video_id == video.video_id {
+                // The watch page learns the title after the note was opened.
+                if note.video.title.is_empty() && !video.title.is_empty() {
+                    note.video = video;
+                }
+                return;
+            }
+        }
+        self.flush_note();
+        let note = match self.with_db(|conn| db::load_note_page(conn, &video.video_id)) {
+            Some(Ok(page)) => NoteEditor::new(video, page),
+            Some(Err(err)) => NoteEditor::unreadable(video, format!("Couldn’t read this note: {err}")),
+            None => NoteEditor::unreadable(video, "Couldn’t open the notes database".to_string()),
+        };
+        self.note = Some(note);
+    }
+
+    /// The same check as `open_note` without building a `NoteVideo` every
+    /// frame: only when the editor holds another video, or lacks the title.
+    fn open_note_for_card(&mut self, card: &VideoCard) {
+        let current = self
+            .note
+            .as_ref()
+            .is_some_and(|note| note.video.video_id == card.id && !(note.video.title.is_empty() && !card.title.is_empty()));
+        if !current {
+            self.open_note(note_video(card));
+        }
+    }
+
+    /// Writes the note in the editor if it has edits not yet saved.
+    fn flush_note(&mut self) {
+        if self.note.as_ref().is_some_and(|note| note.dirty) {
+            self.write_note();
+        }
+    }
+
+    fn write_note(&mut self) {
+        let Some(note) = self.note.as_mut() else {
+            return;
+        };
+        let result = match self.db.lock() {
+            Ok(conn) => db::save_note_page(&conn, &note.video, &note.body, &note.tags).map_err(|err| err.to_string()),
+            Err(_) => Err("database lock poisoned".to_string()),
+        };
+        let mut warn = false;
+        match &result {
+            Ok(_) => {
+                note.dirty = false;
+                note.save = NoteSave::Saved;
+            }
+            Err(err) => {
+                // Only the database's reason, never the note: a log line or a
+                // message must not carry what the user wrote.
+                eprintln!("[notes] could not save a note: {err}");
+                // A note no longer on screen has no status line to show this.
+                warn = !note.shown && !matches!(note.save, NoteSave::Failed(_));
+                note.save = NoteSave::Failed(format!("Couldn’t save: {err}"));
+                // Tried again after another pause, not on every frame.
+                note.edited = Instant::now();
+            }
+        }
+        if warn {
+            self.toast("Couldn’t save your note. RustTube keeps trying.");
+        }
+        if result.is_ok() && self.route == Route::Notes {
+            self.reload_notes_page();
+        }
+    }
+
+    /// Once a frame, after the page was drawn: saves the note after a pause in
+    /// the typing, or at once when it was not drawn this frame because another
+    /// page or video took its place. A note left with nothing unsaved is let go.
+    fn tick_note(&mut self, ctx: &egui::Context) {
+        let Some(note) = self.note.as_mut() else {
+            return;
+        };
+        let leaving = !note.shown;
+        note.shown = false;
+        let failed = matches!(note.save, NoteSave::Failed(_));
+        let idle = note.edited.elapsed();
+        // A failed write is retried after the pause even when leaving, so a
+        // broken database is not hammered every frame.
+        let due = notes::should_save(note.dirty, idle, leaving && !failed);
+        if note.dirty && !due {
+            ctx.request_repaint_after(notes::AUTOSAVE_DELAY.saturating_sub(idle));
+        }
+        if due {
+            self.write_note();
+        }
+        if leaving && self.note.as_ref().is_some_and(|note| !note.dirty) {
+            self.note = None;
+        }
+    }
+
+    /// A link clicked in a note: a YouTube video opens here, a web page in the
+    /// browser, and anything else not at all.
+    fn follow_note_link(&mut self, url: &str) {
+        match notes::classify_link(url) {
+            LinkAction::Browser => self.ctx.open_url(egui::OpenUrl::new_tab(url)),
+            LinkAction::InApp { video_id, seconds } => {
+                let card = self
+                    .find_card(&video_id)
+                    .unwrap_or_else(|| Self::stored_card(&video_id, "", "", "", 0));
+                self.open_video_at(&card, seconds);
+            }
+            LinkAction::Refused => self.toast("Only web links open from a note"),
+        }
+    }
+
+    /// Opens a video from the notes, at `at` seconds or its resume point. The
+    /// video already playing just seeks.
+    fn open_video_at(&mut self, card: &VideoCard, at: Option<f64>) {
+        let playing = self.player.now().is_some_and(|now| now.video_id == card.id);
+        if playing && self.route == Route::Watch(card.id.clone()) {
+            if let Some(seconds) = at {
+                self.player.seek_to(seconds);
+            }
+            return;
+        }
+        self.flush_note();
+        if playing {
+            if let Some(seconds) = at {
+                self.player.seek_to(seconds);
+            }
+        } else {
+            self.start_playback_at(card, at);
+        }
+        self.navigate(Route::Watch(card.id.clone()));
+    }
+
+    /// The Notes page, with `video_id`'s notes open when it has any.
+    fn show_all_notes(&mut self, video_id: Option<&str>) {
+        self.flush_note();
+        self.notes_page.selected = video_id.map(str::to_string);
+        self.notes_page.delete_armed = false;
+        if self.route == Route::Notes {
+            self.reload_notes_page();
+        } else {
+            self.navigate(Route::Notes);
+        }
+    }
+
+    /// The watch page's note: a "Write a note" button while the video has no
+    /// note, and the editor once it has one or the button was pressed, with
+    /// the video's moment notes under it.
+    fn watch_note_panel(&mut self, ui: &mut Ui, card: &VideoCard, playing_this: bool) {
+        self.open_note_for_card(card);
+        let Some(mut note) = self.note.take() else {
+            return;
+        };
+        note.shown = true;
+        let moments = if self.notes_for == card.id {
+            self.notes.ready().map(Vec::as_slice).unwrap_or_default()
+        } else {
+            &[]
+        };
+        let mut all_notes = false;
+        let mut link = None;
+        let mut seek = None;
+        let mut delete = None;
+        if !note.open && note.is_empty() && !note.dirty {
+            ui.horizontal(|ui| {
+                let write = t::quiet_button(ui, "Write a note")
+                    .on_hover_text("A Markdown note for this video, kept on this machine");
+                if write.clicked() {
+                    note.open = true;
+                    note.view = NoteView::Edit;
+                    note.focus = true;
+                }
+                if ui.link(RichText::new("All notes").size(13.0).color(ui.visuals().hyperlink_color)).clicked() {
+                    all_notes = true;
+                }
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Notes").font(t::semibold(17.0)));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.link(RichText::new("All notes").size(13.0).color(ui.visuals().hyperlink_color)).clicked() {
+                        all_notes = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            t::panel_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                link = draw_note(ui, &mut note);
+                if !moments.is_empty() {
+                    ui.add_space(14.0);
+                    (seek, delete) = moment_rows(ui, moments);
+                }
+            });
+        }
+        self.note = Some(note);
+        if let Some(id) = delete {
+            let _ = self.with_db(|conn| db::delete_note(conn, &id));
+            self.load_notes(&card.id);
+        }
+        if let Some(seconds) = seek {
+            if playing_this {
+                self.player.seek_to(seconds);
+            } else {
+                self.start_playback_at(card, Some(seconds));
+            }
+        }
+        if let Some(url) = link {
+            self.follow_note_link(&url);
+        } else if all_notes {
+            self.show_all_notes(Some(&card.id));
+        }
+    }
+
+    /// Reads the Notes page's list again, keeping the search, the tag filters
+    /// and the open note.
+    fn reload_notes_page(&mut self) {
+        let read = self.with_db(db::list_noted_videos);
+        let editing = self.note.as_ref().map(|note| note.video.video_id.as_str());
+        let page = &mut self.notes_page;
+        match read {
+            Some(Ok(list)) => page.set_rows(list),
+            Some(Err(err)) => page.rows = Load::Failed(format!("Couldn’t read your notes: {err}")),
+            None => page.rows = Load::Failed("Couldn’t open the notes database".to_string()),
+        }
+        let found = page
+            .selected
+            .as_deref()
+            .and_then(|id| page.row(id))
+            .map(|row| row.item.video.clone());
+        match found {
+            Some(video) => page.selected_video = Some(video),
+            // A note emptied while it is open drops out of the list; it stays
+            // open so the next words have somewhere to go.
+            None if page.selected_video.is_some() && page.selected.as_deref() == editing => {}
+            None => {
+                page.selected = None;
+                page.selected_video = None;
+            }
+        }
+        self.load_note_moments();
+    }
+
+    fn load_note_moments(&mut self) {
+        let moments = match self.notes_page.selected.as_deref() {
+            Some(id) => self.with_db(|conn| db::list_notes(conn, id)).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        self.notes_page.moments = moments;
+    }
+
+    fn select_note(&mut self, video_id: Option<&str>) {
+        if self.notes_page.selected.as_deref() == video_id {
+            return;
+        }
+        self.flush_note();
+        let page = &mut self.notes_page;
+        page.delete_armed = false;
+        page.selected = video_id.map(str::to_string);
+        page.selected_video = video_id.and_then(|id| page.row(id)).map(|row| row.item.video.clone());
+        self.load_note_moments();
+    }
+
+    fn view_notes(&mut self, ui: &mut Ui) {
+        t::h1(ui, "Notes");
+        t::sub(ui, "Markdown notes and moments for any video · kept on this machine");
+        ui.add_space(14.0);
+        match &self.notes_page.rows {
+            Load::Idle | Load::Loading => {
+                t::spinner(ui);
+                return;
+            }
+            Load::Failed(err) => {
+                ui.label(RichText::new(err).size(13.0).color(t::DANGER));
+                return;
+            }
+            Load::Ready(rows) if rows.is_empty() && self.notes_page.selected_video.is_none() => {
+                self.empty_block(
+                    ui,
+                    "No notes yet",
+                    "Open a video and press “Write a note” under it for a Markdown note, or use its Notes \
+                     button to pin a line to a moment. Every video you write about gathers here.",
+                );
+                return;
+            }
+            Load::Ready(_) => {}
+        }
+
+        let width = ui.available_width();
+        let wide = width >= NOTES_TWO_PANE_WIDTH;
+        // Taken out for the frame and put back, so the open video is not
+        // cloned on every frame.
+        let selected = self.notes_page.selected_video.take();
+        let action = match (&selected, wide) {
+            (Some(video), false) => {
+                let mut back = false;
+                if ui.link(RichText::new("← All notes").size(13.0).color(ui.visuals().hyperlink_color)).clicked() {
+                    back = true;
+                }
+                ui.add_space(10.0);
+                let action = self.note_detail(ui, video);
+                if back { Some(NoteDetailAction::Back) } else { action }
+            }
+            (_, false) => {
+                self.notes_list(ui);
+                None
+            }
+            (selected, true) => {
+                let list_width = (width * 0.42).clamp(340.0, 440.0);
+                let mut action = None;
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(Vec2::new(list_width, 0.0), Layout::top_down(Align::Min), |ui| {
+                        ui.set_width(list_width);
+                        self.notes_list(ui);
+                    });
+                    ui.add_space(20.0);
+                    let rest = ui.available_width();
+                    ui.allocate_ui_with_layout(Vec2::new(rest, 0.0), Layout::top_down(Align::Min), |ui| {
+                        ui.set_width(rest);
+                        match selected {
+                            Some(video) => action = self.note_detail(ui, video),
+                            None => {
+                                t::panel_frame().show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(RichText::new("Pick a video").font(t::semibold(15.0)));
+                                    ui.label(
+                                        RichText::new("Its Markdown note, tags and moments open here.")
+                                            .size(12.0)
+                                            .color(t::dim_2()),
+                                    );
+                                });
+                            }
+                        }
+                    });
+                });
+                action
+            }
+        };
+        // Selecting a row this frame chose another video; that one stays.
+        if self.notes_page.selected_video.is_none()
+            && self.notes_page.selected.as_deref() == selected.as_ref().map(|video| video.video_id.as_str())
+        {
+            self.notes_page.selected_video = selected;
+        }
+        if let Some(action) = action {
+            self.note_detail_action(action);
+        }
+    }
+
+    /// The search field, the tag filters and the rows.
+    fn notes_list(&mut self, ui: &mut Ui) {
+        let page = &mut self.notes_page;
+        let search = ui.add(
+            egui::TextEdit::singleline(&mut page.query)
+                .id_salt("notes-search")
+                .hint_text("Search notes, titles, channels and tags")
+                .desired_width(f32::INFINITY)
+                .margin(Vec2::new(10.0, 7.0)),
+        );
+        if search.changed() {
+            page.refilter();
+        }
+        if !page.all_tags.is_empty() {
+            ui.add_space(8.0);
+            let mut toggle = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                for tag in &page.all_tags {
+                    let on = page.tags_on.iter().any(|wanted| wanted.eq_ignore_ascii_case(tag));
+                    if t::choice_chip(ui, on, tag).clicked() {
+                        toggle = Some(tag.clone());
+                    }
+                }
+            });
+            if let Some(tag) = toggle {
+                page.toggle_tag(tag);
+            }
+        }
+        ui.add_space(10.0);
+
+        let Load::Ready(rows) = &self.notes_page.rows else {
+            return;
+        };
+        let shown = &self.notes_page.shown;
+        if shown.is_empty() {
+            ui.label(RichText::new("No notes match.").size(13.0).color(t::dim()));
+            return;
+        }
+        ui.label(
+            RichText::new(if shown.len() == 1 { "1 video".to_string() } else { format!("{} videos", shown.len()) })
+                .size(12.0)
+                .color(t::dim_2()),
+        );
+        ui.add_space(4.0);
+        let selected = self.notes_page.selected.as_deref();
+        let mut clicked = None;
+        for &index in shown {
+            let Some(row) = rows.get(index) else {
+                continue;
+            };
+            let is_selected = selected == Some(row.item.video.video_id.as_str());
+            if self.note_row(ui, row, is_selected).clicked() {
+                clicked = Some(index);
+            }
+        }
+        if let Some(index) = clicked {
+            let id = self.notes_page.row_at(index).map(|row| row.item.video.video_id.clone());
+            self.select_note(id.as_deref());
+        }
+    }
+
+    /// One video on the Notes page: thumbnail, title, channel, how many moment
+    /// notes and when last edited, the note's first line and its tags.
+    fn note_row(&self, ui: &mut Ui, row: &NotesRow, selected: bool) -> egui::Response {
+        let width = ui.available_width();
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, NOTE_ROW_HEIGHT), Sense::click());
+        if selected || response.hovered() {
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(t::RADIUS),
+                if selected { t::panel_3() } else { t::panel_2() },
+            );
+        }
+        let thumb = Rect::from_min_size(
+            egui::pos2(rect.left() + 8.0, rect.center().y - 33.0),
+            Vec2::new(118.0, 66.0),
+        );
+        self.paint_thumb(ui, thumb, &row.item.video.video_id, "mq");
+        // The lines are centred on the thumbnail, so a row with only a title
+        // and a meta line does not hang from the top. Heights are the line
+        // heights of the sizes below, with their spacing.
+        let mut lines = 17.0 + 3.0 + 15.0;
+        if !row.excerpt.is_empty() {
+            lines += 3.0 + 16.0;
+        }
+        if !row.item.tags.is_empty() {
+            lines += 3.0 + 20.0;
+        }
+        let top = (rect.center().y - lines / 2.0).max(rect.top() + 4.0);
+        let text = Rect::from_min_max(
+            egui::pos2(thumb.right() + 12.0, top),
+            egui::pos2(rect.right() - 10.0, rect.bottom() - 4.0),
+        );
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(text).layout(Layout::top_down(Align::Min)));
+        child.spacing_mut().item_spacing.y = 3.0;
+        let title = if row.item.video.title.is_empty() { &row.item.video.video_id } else { &row.item.video.title };
+        child.add(egui::Label::new(RichText::new(title).size(14.0).color(t::text())).truncate().selectable(false));
+        child.add(egui::Label::new(RichText::new(&row.meta).size(11.3).color(t::dim_2())).truncate().selectable(false));
+        if !row.excerpt.is_empty() {
+            child.add(egui::Label::new(RichText::new(&row.excerpt).size(12.0).color(t::dim())).truncate().selectable(false));
+        }
+        if !row.item.tags.is_empty() {
+            child.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for tag in &row.item.tags {
+                    tag_label(ui, tag);
+                }
+            });
+        }
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    }
+
+    /// The open video's notes: its title, Open video and Delete notes, the
+    /// Markdown note with its tags, and the moment notes.
+    fn note_detail(&mut self, ui: &mut Ui, video: &db::NoteVideo) -> Option<NoteDetailAction> {
+        if self.note.as_ref().map(|note| note.video.video_id.as_str()) != Some(video.video_id.as_str()) {
+            self.open_note(video.clone());
+        }
+        let Some(mut note) = self.note.take() else {
+            return None;
+        };
+        note.shown = true;
+        // Every page's text fields sit on a panel here, so they take the
+        // darker fill, as on the Settings page.
+        let mut action = None;
+        let armed = self.notes_page.delete_armed;
+        let moments = &self.notes_page.moments;
+        t::panel_frame().inner_margin(Margin::same(18)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let title = if video.title.is_empty() { video.video_id.as_str() } else { video.title.as_str() };
+            ui.add(egui::Label::new(RichText::new(title).font(t::semibold(18.0))).wrap());
+            if !video.channel_name.is_empty() {
+                ui.label(RichText::new(&video.channel_name).size(13.0).color(t::dim()));
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if t::accent_button(ui, "Open video").clicked() {
+                    action = Some(NoteDetailAction::Open(None));
+                }
+                if armed {
+                    if t::danger_button(ui, "Delete all notes for this video").clicked() {
+                        action = Some(NoteDetailAction::DeleteAll);
+                    }
+                    if t::quiet_button(ui, "Cancel").clicked() {
+                        action = Some(NoteDetailAction::Disarm);
+                    }
+                } else if t::danger_button(ui, "Delete notes").clicked() {
+                    action = Some(NoteDetailAction::Arm);
+                }
+            });
+            ui.add_space(16.0);
+            if let Some(url) = draw_note(ui, &mut note) {
+                action = Some(NoteDetailAction::Link(url));
+            }
+            ui.add_space(18.0);
+            if moments.is_empty() {
+                ui.label(RichText::new("Moments").font(t::semibold(14.0)));
+                ui.label(
+                    RichText::new("None yet. On the video's page, the Notes button pins a line to the current moment.")
+                        .size(12.0)
+                        .color(t::dim_2()),
+                );
+            } else {
+                let (seek, delete) = moment_rows(ui, moments);
+                if let Some(seconds) = seek {
+                    action = Some(NoteDetailAction::Open(Some(seconds)));
+                }
+                if let Some(id) = delete {
+                    action = Some(NoteDetailAction::DeleteMoment(id));
+                }
+            }
+        });
+        self.note = Some(note);
+        action
+    }
+
+    fn note_detail_action(&mut self, action: NoteDetailAction) {
+        let Some(video) = self.notes_page.selected_video.clone() else {
+            return;
+        };
+        match action {
+            NoteDetailAction::Back => self.select_note(None),
+            NoteDetailAction::Arm => self.notes_page.delete_armed = true,
+            NoteDetailAction::Disarm => self.notes_page.delete_armed = false,
+            NoteDetailAction::Link(url) => self.follow_note_link(&url),
+            NoteDetailAction::Open(at) => {
+                let card = self.find_card(&video.video_id).unwrap_or_else(|| {
+                    Self::stored_card(&video.video_id, &video.title, &video.channel_id, &video.channel_name, 0)
+                });
+                self.open_video_at(&card, at);
+            }
+            NoteDetailAction::DeleteMoment(id) => {
+                if let Some(Err(err)) = self.with_db(|conn| db::delete_note(conn, &id)) {
+                    eprintln!("[notes] could not delete a moment note: {err}");
+                    self.toast("Couldn’t delete that note");
+                }
+                if self.notes_for == video.video_id {
+                    self.notes_for.clear();
+                }
+                self.reload_notes_page();
+            }
+            NoteDetailAction::DeleteAll => {
+                match self.with_db(|conn| db::delete_video_notes(conn, &video.video_id)) {
+                    Some(Ok(())) => {
+                        // Dropped without writing: what it holds was just deleted.
+                        if self.note.as_ref().is_some_and(|note| note.video.video_id == video.video_id) {
+                            self.note = None;
+                        }
+                        if self.notes_for == video.video_id {
+                            self.notes_for.clear();
+                        }
+                        self.notes_page.selected = None;
+                        self.notes_page.selected_video = None;
+                        self.notes_page.delete_armed = false;
+                        self.reload_notes_page();
+                        self.toast("Notes deleted");
+                    }
+                    Some(Err(err)) => {
+                        eprintln!("[notes] could not delete a video's notes: {err}");
+                        self.toast("Couldn’t delete these notes");
+                    }
+                    None => self.toast("Couldn’t open the notes database"),
+                }
+            }
+        }
+    }
+
     fn watch_chapters(&mut self, ui: &mut Ui, card: &VideoCard) {
         let chapters = self.chapters.clone();
         t::section(ui, "Chapters");
@@ -5348,10 +9507,14 @@ impl App {
                 egui::ScrollArea::vertical().max_height(190.0).show(ui, |ui| {
                     for chapter in &chapters {
                         ui.horizontal(|ui| {
-                            if ui
-                                .link(t::format_clock(chapter.seconds as f64))
-                                .clicked()
-                            {
+                            // One column for the times, so the titles share
+                            // a left edge however long the video.
+                            let time = ui.allocate_ui_with_layout(
+                                Vec2::new(CHAPTER_TIME_WIDTH, 18.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| ui.link(t::format_clock(chapter.seconds as f64)).clicked(),
+                            );
+                            if time.inner {
                                 seek = Some(chapter.seconds);
                             }
                             ui.add(
@@ -5406,7 +9569,7 @@ impl App {
                 self.open_summary(card, ready.is_some());
             }
             if loading {
-                ui.spinner();
+                t::spinner(ui);
                 ui.label(
                     RichText::new("Reading the captions…")
                         .size(11.0)
@@ -5425,7 +9588,7 @@ impl App {
             if !self.settings.ai_enabled {
                 ui.label(
                     RichText::new("Off · enable in Settings → AI summaries")
-                        .size(10.8)
+                        .size(11.0)
                         .color(t::dim_2()),
                 );
             }
@@ -5433,9 +9596,9 @@ impl App {
 
         if let Some(err) = failed {
             ui.add_space(6.0);
-            ui.label(RichText::new(err).size(11.5).color(t::DANGER));
+            ui.label(RichText::new(err).size(12.0).color(t::DANGER));
             if t::quiet_button(ui, "Open AI settings").clicked() {
-                self.navigate(Route::Settings);
+                self.open_settings(SettingsLink::AiSummaries);
             }
         }
 
@@ -5458,27 +9621,76 @@ impl App {
         }
     }
 
+    /// The comments under the video, from the moment its watch page has said
+    /// whether there are any to load.
+    fn watch_comments(&mut self, ui: &mut Ui, id: &str) {
+        if self.comments_for != id {
+            return;
+        }
+        t::section(ui, "Comments");
+        let Some(comments) = &self.comments else {
+            let note = if self.comments_changed { rusttube_youtube::parse::CHANGED } else { "Comments are turned off" };
+            ui.label(RichText::new(note).size(13.0).color(t::dim()));
+            return;
+        };
+        if comments.items.is_empty() && comments.next.is_none() {
+            ui.label(RichText::new("No comments yet").size(13.0).color(t::dim()));
+        }
+        // What the user asked for in this frame: the replies of a comment,
+        // and the list that should load its next page.
+        let mut opened = None;
+        let mut more = None;
+        for comment in &comments.items {
+            comment_row(ui, comment);
+            let replies = self.replies.get(&comment.id);
+            if replies.is_some() || comment.replies.is_some() {
+                ui.indent(("replies", &comment.id), |ui| match (replies, &comment.replies) {
+                    (Some(replies), _) => {
+                        for reply in &replies.items {
+                            comment_row(ui, reply);
+                        }
+                        if comments_footer(ui, replies, "Loading replies…", "Show more replies") {
+                            more = Some(Some(comment.id.clone()));
+                        }
+                    }
+                    (None, Some(token)) => {
+                        let label = if comment.reply_count.is_empty() {
+                            "Show replies".to_string()
+                        } else {
+                            format!("Show replies ({})", comment.reply_count)
+                        };
+                        if ui.link(RichText::new(label).size(12.0)).clicked() {
+                            opened = Some((comment.id.clone(), token.clone()));
+                        }
+                    }
+                    (None, None) => {}
+                });
+            }
+            ui.add_space(8.0);
+        }
+        if comments_footer(ui, comments, "Loading comments…", "Load more") {
+            more = Some(None);
+        }
+        if let Some((comment, token)) = opened {
+            self.replies.insert(comment.clone(), CommentList::starting(token));
+            more = Some(Some(comment));
+        }
+        if let Some(parent) = more {
+            self.load_comments(parent);
+        }
+    }
+
     fn open_summary(&mut self, card: &VideoCard, force: bool) {
         if !self.settings.ai_enabled {
             self.toast("AI summaries are off. Turn them on in Settings.");
-            self.navigate(Route::Settings);
+            self.open_settings(SettingsLink::AiSummaries);
             return;
         }
-        let key = {
-            let draft = self.settings.ai_key.trim().to_string();
-            if draft.is_empty() {
-                self.with_db(|conn| db::get_setting(conn, "ai_key"))
-                    .flatten()
-                    .unwrap_or_default()
-            } else {
-                draft
-            }
-        };
-        if key.trim().is_empty() {
+        let Some(config) = self.ai_config() else {
             self.toast("Add an API key in Settings → AI summaries.");
-            self.navigate(Route::Settings);
+            self.open_settings(SettingsLink::AiSummaries);
             return;
-        }
+        };
         if !force {
             if let Some(cached) = self
                 .with_db(|conn| db::load_summary(conn, &card.id))
@@ -5490,21 +9702,16 @@ impl App {
                 return;
             }
         }
-        let config = crate::summary::SummaryConfig {
-            endpoint: self.settings.ai_endpoint.trim().to_string(),
-            model: self.settings.ai_model.trim().to_string(),
-            key,
-        };
         self.summary_for = card.id.clone();
         self.summary = Load::Loading;
         self.summary_open = true;
-        let api = self.api.clone();
+        let youtube = self.youtube.clone();
         let db_handle = self.db.clone();
         let id = card.id.clone();
         let title = card.title.clone();
         let channel = card.channel_name.clone();
         self.spawn(async move {
-            let result = crate::summary::summarize(&api, &config, &id, &title, &channel).await;
+            let result = crate::summary::summarize(&youtube, &config, &id, &title, &channel).await;
             if let Ok(text) = &result {
                 if let Ok(conn) = db_handle.lock() {
                     let _ = db::save_summary(&conn, &id, text, &config.model);
@@ -5516,15 +9723,17 @@ impl App {
 
     fn watch_description(&mut self, ui: &mut Ui, id: &str, meta: &str) {
         let mut retry = false;
-        t::panel_frame().inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+        t::panel_frame().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             if !meta.is_empty() {
-                ui.label(RichText::new(meta).font(t::medium(11.5)).color(t::dim()));
+                ui.label(RichText::new(meta).font(t::medium(12.0)).color(t::dim()));
             }
             match &self.description {
                 Load::Ready(text) if !text.is_empty() => {
                     let expand = ui.id().with(("description-expanded", id));
-                    let expanded = ui.data(|data| data.get_temp::<bool>(expand)).unwrap_or(false);
+                    // `RUSTTUBE_SHOT_MENU=description` shows it open, for a capture.
+                    let expanded = ui.data(|data| data.get_temp::<bool>(expand)).unwrap_or(false)
+                        || self.shot_menu("description");
                     let mut job = egui::text::LayoutJob::simple(
                         text.clone(), t::regular(13.0), t::text(), ui.available_width(),
                     );
@@ -5558,7 +9767,7 @@ impl App {
             .map(|d| d.card.clone())
             .or_else(|| self.find_card(&id));
 
-        let Some(card) = card else {
+        let Some(mut card) = card else {
             // No poster on screen yet, so there is no rect for an expand (or a
             // return) to start from.
             self.last_poster = None;
@@ -5569,7 +9778,7 @@ impl App {
             if let Some(err) = failure {
                 self.error_block(ui, &err, Which::Detail);
             } else {
-                ui.spinner();
+                t::spinner(ui);
             }
             return;
         };
@@ -5580,27 +9789,61 @@ impl App {
             .map(|now| now.video_id == id)
             .unwrap_or(false);
         let snapshot = self.player.snapshot();
+        // Once it is playing, what was resolved says whether it is live; the
+        // card may be older than that, or come from the library.
+        if playing_this {
+            card.live = self.is_live(&id);
+        }
+        let upcoming = self.detail_upcoming && self.detail_id == id;
+        // A video opened without a card has no length until the player finds it.
+        if playing_this && !card.live {
+            card.duration = watched_duration(card.duration, snapshot.duration);
+        }
 
-        self.load_sponsor(&id);
-        if self.chapters_for != id {
+        if card.live {
+            // A live stream has no SponsorBlock segments and no chapters,
+            // whatever timestamps its description lists.
             self.chapters.clear();
-            if let Some(text) = self.description.ready() {
-                self.chapters = crate::api::parse_chapters(text);
+            self.chapters_for.clear();
+        } else {
+            self.load_sponsor(&id);
+        }
+        if !card.live && self.chapters_for != id {
+            self.chapters.clear();
+            if detail.is_some() && !self.detail_chapters.is_empty() {
+                self.chapters = self.detail_chapters.clone();
+                self.chapters_for = id.clone();
+            } else if let Some(text) = self.description.ready() {
+                // No chapter list from YouTube: read the timestamps people
+                // write in descriptions.
+                self.chapters = rusttube_youtube::text::parse_chapters(text);
                 self.chapters_for = id.clone();
             }
         }
         let next_episode = detail.as_ref().and_then(|detail| {
-            crate::api::next_episode(
+            rusttube_youtube::text::next_episode(
                 &detail.card.title,
                 &detail.related,
                 &detail.card.channel_id,
             )
         });
 
+        let show_up_next = self.views.shows(ViewSwitch::UpNext);
+        let show_description = self.views.shows(ViewSwitch::Description);
+        let show_comments = self.views.shows(ViewSwitch::Comments);
+        // Comments turned on while this video is open load now.
+        if self.comments_for == id && first_comments_due(show_comments, self.comments.as_ref()) {
+            self.load_comments(None);
+        }
+
         let available = ui.available_width();
         let wide = self.wide_player && !self.player.is_external();
+        // Without Up next there is no rail, so the player takes the width the
+        // wide layout gives it. The related list is still fetched with the
+        // page: the Next button reads it.
+        let rail = !wide && show_up_next;
         // Keep the related rail usable without ever producing clamp(min > max).
-        let left_width = player_width(available, wide);
+        let left_width = player_width(available, !rail);
 
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
@@ -5619,14 +9862,17 @@ impl App {
                     // Once mpv has produced a frame, the video surface replaces
                     // the poster; the paint callback composites it in this rect.
                     let external = self.player.is_external();
-                    let video_ready = !external && playing_this && snapshot.started;
+                    let popped = !external
+                        && playing_this
+                        && self.away.detached == crate::pip::Detached::PopOut;
+                    let video_ready = !external && !popped && playing_this && snapshot.started;
                     if external {
                         self.paint_poster(ui, poster, &id);
                         if playing_this {
                             ui.painter().rect_filled(
                                 poster,
-                                CornerRadius::same(t::RADIUS),
-                                Color32::from_black_alpha(155),
+                                CornerRadius::same(t::RADIUS_CARD),
+                                t::scrim(155),
                             );
                             let center = poster.center();
                             ui.painter().text(
@@ -5640,20 +9886,20 @@ impl App {
                                 egui::pos2(center.x, center.y + 24.0),
                                 Align2::CENTER_CENTER,
                                 "Use the mpv window for playback controls",
-                                t::regular(11.5),
+                                t::regular(12.0),
                                 t::dim(),
                             );
                         } else {
                             ui.painter().rect_filled(
                                 poster,
-                                CornerRadius::same(t::RADIUS),
-                                Color32::from_black_alpha(70),
+                                CornerRadius::same(t::RADIUS_CARD),
+                                t::scrim(70),
                             );
                             let center = poster.center();
                             ui.painter().circle_filled(
                                 center,
                                 30.0,
-                                Color32::from_black_alpha(190),
+                                t::scrim(190),
                             );
                             t::paint_icon(
                                 ui.painter(),
@@ -5669,6 +9915,8 @@ impl App {
                                 t::text(),
                             );
                         }
+                    } else if popped {
+                        self.popped_out_poster(ui, poster, &id);
                     } else if video_ready {
                         // Underlay the video with the still: if the GL callback
                         // is skipped for a frame (or WGL delays it), the poster
@@ -5682,7 +9930,7 @@ impl App {
                             ui.painter().circle_filled(
                                 center,
                                 26.0,
-                                Color32::from_black_alpha(170),
+                                t::scrim(170),
                             );
                             t::paint_icon(
                                 ui.painter(),
@@ -5698,28 +9946,53 @@ impl App {
                         self.paint_poster(ui, poster, &id);
                         ui.painter().rect_filled(
                             poster,
-                            CornerRadius::same(t::RADIUS),
-                            Color32::from_black_alpha(96),
+                            CornerRadius::same(t::RADIUS_CARD),
+                            t::scrim(96),
                         );
                         let center = poster.center();
                         let pill = Rect::from_center_size(center, Vec2::new(104.0, 30.0));
                         ui.painter().rect_filled(
                             pill,
                             CornerRadius::same(15),
-                            Color32::from_black_alpha(190),
+                            t::scrim(190),
                         );
                         ui.painter().text(
                             center,
                             Align2::CENTER_CENTER,
                             "Starting…",
-                            t::medium(11.5),
+                            t::medium(12.0),
                             t::text(),
+                        );
+                    } else if upcoming {
+                        // Nothing to play yet and nothing wrong: say so, and
+                        // when it starts, as the watch page words it
+                        // ("Scheduled for Nov 30, 2026").
+                        self.paint_poster(ui, poster, &id);
+                        ui.painter().rect_filled(
+                            poster,
+                            CornerRadius::same(t::RADIUS_CARD),
+                            t::scrim(155),
+                        );
+                        let center = poster.center();
+                        ui.painter().text(
+                            center,
+                            Align2::CENTER_CENTER,
+                            "This has not started yet",
+                            t::semibold(16.0),
+                            t::text(),
+                        );
+                        ui.painter().text(
+                            egui::pos2(center.x, center.y + 24.0),
+                            Align2::CENTER_CENTER,
+                            &card.published,
+                            t::regular(12.0),
+                            t::dim(),
                         );
                     } else {
                         self.paint_poster(ui, poster, &id);
                         let center = poster.center();
                         ui.painter()
-                            .circle_filled(center, 30.0, Color32::from_black_alpha(190));
+                            .circle_filled(center, 30.0, t::scrim(190));
                         t::paint_icon(
                             ui.painter(),
                             Rect::from_center_size(center, Vec2::splat(34.0)),
@@ -5728,7 +10001,7 @@ impl App {
                         );
                     }
 
-                    let hud_rect = if playing_this && !external {
+                    let hud_rect = if playing_this && !external && !popped {
                         self.video_hud(ui, &card, poster, snapshot)
                     } else {
                         self.scrubbing = false;
@@ -5739,7 +10012,7 @@ impl App {
                             .pointer_hover_pos()
                             .is_some_and(|pos| rect.contains(pos))
                     });
-                    if response.clicked() && !over_hud {
+                    if response.clicked() && !over_hud && !popped {
                         if !playing_this {
                             self.start_playback(&card);
                         } else if !external {
@@ -5749,7 +10022,7 @@ impl App {
 
                     ui.add_space(14.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(&card.title).font(t::bold(20.0)));
+                        ui.label(RichText::new(&card.title).font(t::semibold(20.0)));
                         if let Some(next) = &next_episode {
                             let short: String = next.title.chars().take(42).collect();
                             let label = if next.title.chars().count() > 42 {
@@ -5757,10 +10030,11 @@ impl App {
                             } else {
                                 format!("Next: {short}")
                             };
-                            if t::quiet_button(ui, &label)
-                                .on_hover_text(&next.title)
-                                .clicked()
-                            {
+                            let button = t::quiet_button(ui, &label).on_hover_text(&next.title);
+                            if button.hovered() {
+                                self.prefetch_hover(&next.id, next.live);
+                            }
+                            if button.clicked() {
                                 self.navigate(Route::Watch(next.id.clone()));
                                 if self.attempted.as_deref() != Some(next.id.as_str()) {
                                     self.start_playback(next);
@@ -5770,25 +10044,30 @@ impl App {
                     });
                     ui.add_space(8.0);
 
-                    let bookmark_in_player = playing_this && !external && snapshot.started
+                    let bookmark_in_player = playing_this && !external && !popped && snapshot.started
                         && Self::has_player_hud(poster);
                     ui.horizontal_wrapped(|ui| {
                         self.paint_avatar(ui, &card.channel_name, &card.channel_avatar, 34.0);
-                        let name = RichText::new(&card.channel_name).font(t::semibold(13.5));
+                        let name = RichText::new(&card.channel_name).font(t::semibold(14.0));
                         if !card.channel_id.is_empty() {
                             if ui.link(name).on_hover_text("Open channel").clicked() {
                                 self.navigate(Route::Channel(card.channel_id.clone()));
                             }
                             let subscribed = self.with_db(|conn| db::is_subscribed(conn, &card.channel_id))
                                 .unwrap_or(false);
-                            if t::quiet_button(ui, if subscribed { "Subscribed" } else { "Subscribe" }).clicked() {
+                            let follow = if subscribed {
+                                t::quiet_button(ui, "Subscribed")
+                            } else {
+                                t::accent_button(ui, "Subscribe")
+                            };
+                            if follow.clicked() {
                                 self.toggle_subscription(&card.channel_id, &card.channel_name, &card.channel_avatar);
                             }
                         } else if !card.channel_name.is_empty() {
                             ui.label(name);
                         }
                         if !bookmark_in_player {
-                            self.watch_bookmark(ui, &card, false);
+                            self.watch_bookmark(ui, &card, None);
                         }
                         self.watch_notes(ui, &card, playing_this);
                         self.watch_queue(ui);
@@ -5812,18 +10091,32 @@ impl App {
                     if !card.published.is_empty() {
                         meta.push(card.published.clone());
                     }
-                    self.watch_description(ui, &id, &meta.join(" · "));
-                    if !self.chapters.is_empty() {
+                    let meta = meta.join(" · ");
+                    if show_description {
+                        self.watch_description(ui, &id, &meta);
                         ui.add_space(10.0);
-                        self.watch_chapters(ui, &card);
+                    } else if !meta.is_empty() {
+                        // The views, likes and date lived in the description
+                        // box; they stay as a line of their own.
+                        ui.label(RichText::new(meta).font(t::medium(12.0)).color(t::dim()));
+                        ui.add_space(10.0);
                     }
+                    if !self.chapters.is_empty() {
+                        self.watch_chapters(ui, &card);
+                        ui.add_space(10.0);
+                    }
+                    self.watch_note_panel(ui, &card, playing_this);
                     ui.add_space(10.0);
                     self.watch_summary(ui, &card);
+                    if show_comments {
+                        ui.add_space(10.0);
+                        self.watch_comments(ui, &id);
+                    }
 
                 },
             );
 
-            if !wide {
+            if rail {
                 ui.add_space(18.0);
                 ui.vertical(|ui| {
                     t::section(ui, "Up next");
@@ -5844,7 +10137,7 @@ impl App {
                         .show(ui, |ui| {
                             for video in related.iter().take(20) {
                                 if let Some(thumb) = self.related_row(ui, video) {
-                                    self.begin_open(video.id.clone(), thumb);
+                                    self.begin_open(video.clone(), thumb);
                                 }
                             }
                         });
@@ -5856,6 +10149,8 @@ impl App {
     fn related_row(&mut self, ui: &mut Ui, video: &VideoCard) -> Option<Rect> {
         let width = ui.available_width();
         let mut open_title = false;
+        // The title takes clicks of its own, so the row under it is not hovered.
+        let mut title_hovered = false;
         let mut thumb_hovered = false;
         let mut thumb_rect = Rect::NOTHING;
         let response = ui
@@ -5881,13 +10176,14 @@ impl App {
                         ui.set_width((width - 142.0).max(80.0));
                         let title = ui
                             .add(
-                                egui::Label::new(RichText::new(&video.title).size(12.5))
+                                egui::Label::new(RichText::new(&video.title).size(13.0))
                                     .truncate()
                                     .sense(Sense::click()),
                             )
                             .on_hover_text(&video.title)
                             .on_hover_cursor(egui::CursorIcon::PointingHand);
                         open_title |= title.clicked();
+                        title_hovered = title.hovered();
                         ui.label(
                             RichText::new(&video.channel_name).size(11.0).color(t::dim_2()),
                         );
@@ -5897,25 +10193,30 @@ impl App {
                                 t::format_compact(video.views),
                                 video.published
                             ))
-                            .size(10.5)
+                            .size(11.0)
                             .color(t::dim_2()),
                         );
                     });
                 },
             )
             .response;
-        if response.hovered() {
-            self.prefetch_hover(&video.id);
+        if response.hovered() || title_hovered {
+            self.prefetch_hover(&video.id, video.live);
         }
-        if thumb_hovered {
+        let save_rect = save_corner(thumb_rect, 24.0);
+        let over_save = ui.rect_contains_pointer(save_rect);
+        if thumb_hovered && !over_save {
             self.hover_now = Some((
                 video.id.clone(),
                 video.live,
-                Self::preview_start(video.duration),
+                Some(Self::preview_start(video.duration)),
             ));
         }
         let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-        if response.interact(Sense::click()).clicked() || open_title {
+        let row_clicked = response.interact(Sense::click()).clicked();
+        // After the row's own click, so the button is on top of it.
+        self.card_save_button(ui, save_rect, &video.id, response.contains_pointer(), || video.clone());
+        if (row_clicked && !over_save) || open_title {
             Some(thumb_rect)
         } else {
             None
@@ -5953,7 +10254,7 @@ impl App {
 
         match &self.history {
             Load::Loading | Load::Idle => {
-                ui.spinner();
+                t::spinner(ui);
             }
             Load::Failed(err) => {
                 let message = err.clone();
@@ -5972,6 +10273,7 @@ impl App {
                 let mut remove: Option<String> = None;
                 for item in &items {
                     let mut open_title = false;
+                    let mut title_hovered = false;
                     let mut thumb_hovered = false;
                     let mut thumb_rect = Rect::NOTHING;
                     let width = ui.available_width();
@@ -6012,20 +10314,21 @@ impl App {
                                                 } else {
                                                     &item.title
                                                 })
-                                                .size(13.5),
+                                                .size(14.0),
                                             )
                                             .truncate()
                                             .sense(Sense::click()),
                                         )
                                         .on_hover_cursor(egui::CursorIcon::PointingHand);
                                     open_title |= title.clicked();
+                                    title_hovered = title.hovered();
                                     ui.label(
                                         RichText::new(format!(
                                             "{} · watched {}",
                                             item.channel_name,
                                             t::format_relative(item.watched_at)
                                         ))
-                                        .size(11.5)
+                                        .size(12.0)
                                         .color(t::dim_2()),
                                     );
                                     if item.position > 30 {
@@ -6035,12 +10338,12 @@ impl App {
                                                 t::format_clock(item.position as f64)
                                             ))
                                             .size(11.0)
-                                            .color(t::ACCENT_SOFT),
+                                            .color(t::accent_soft()),
                                         );
                                     }
                                 });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if t::danger_button(ui, "Remove").clicked() {
+                                    if t::quiet_button(ui, "Remove").clicked() {
                                         remove = Some(item.video_id.clone());
                                     }
                                 });
@@ -6049,20 +10352,25 @@ impl App {
                         .response;
                     let response =
                         response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if response.hovered() {
-                        self.prefetch_hover(&item.video_id);
+                    if response.hovered() || title_hovered {
+                        // The history does not know which of its videos are live.
+                        self.prefetch_hover(&item.video_id, false);
                     }
-                    if thumb_hovered {
+                    let save_rect = save_corner(thumb_rect, 24.0);
+                    let over_save = ui.rect_contains_pointer(save_rect);
+                    if thumb_hovered && !over_save {
                         self.hover_now = Some((
                             item.video_id.clone(),
                             false,
-                            Self::preview_start(item.duration),
+                            Some(Self::preview_start(item.duration)),
                         ));
                     }
-                    if (response.interact(Sense::click()).clicked() || open_title)
-                        && remove.is_none()
-                    {
-                        self.begin_open(item.video_id.clone(), thumb_rect);
+                    let row_clicked = response.interact(Sense::click()).clicked();
+                    self.card_save_button(ui, save_rect, &item.video_id, response.contains_pointer(), || {
+                        Self::history_card(item)
+                    });
+                    if ((row_clicked && !over_save) || open_title) && remove.is_none() {
+                        self.begin_open(Self::history_card(item), thumb_rect);
                     }
                     ui.separator();
                 }
@@ -6079,12 +10387,154 @@ impl App {
         }
     }
 
+    fn view_downloads(&mut self, ui: &mut Ui) {
+        let ffmpeg = self.ffmpeg().is_some();
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                t::h1(ui, "Downloads");
+                t::sub(ui, &format!("Saved to {}", self.download_folder.display()));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let change = ui
+                    .add_enabled_ui(!self.folder_picking, |ui| t::quiet_button(ui, "Change folder…"))
+                    .inner;
+                if change.clicked() {
+                    self.pick_download_folder();
+                }
+            });
+        });
+        ui.add_space(14.0);
+
+        if !ffmpeg {
+            t::card_frame().show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(downloads::FFMPEG_NOTICE).size(13.0).color(t::DANGER));
+                    if t::quiet_button(ui, "Check again").clicked() {
+                        self.ffmpeg = None;
+                    }
+                });
+            });
+            ui.add_space(14.0);
+        }
+
+        if self.downloads.is_empty() {
+            self.empty_block(
+                ui,
+                "No downloads yet",
+                "Right-click a video, or open the bookmark menu on its watch page, and choose Download.",
+            );
+            return;
+        }
+
+        let needs_ffmpeg = (!ffmpeg).then_some(downloads::FFMPEG_NOTICE);
+        let rows = self.downloads.clone();
+        for row in &rows {
+            let running = self.running.get(&row.id);
+            let cancelling = running.is_some_and(|running| running.cancelling);
+            let progress = running.and_then(|running| running.progress.clone());
+            let width = ui.available_width();
+            ui.allocate_ui_with_layout(
+                Vec2::new(width, 64.0),
+                Layout::left_to_right(Align::Min),
+                |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width((width - 450.0).max(160.0));
+                        let title = if row.title.is_empty() { "Untitled" } else { &row.title };
+                        ui.add(egui::Label::new(RichText::new(title).size(14.0)).truncate());
+                        let (status, color) = download_status(row, cancelling);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("{} · {status}", row.channel_name))
+                                    .size(12.0)
+                                    .color(color),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(status);
+                        if row.state == DownloadState::Running && !cancelling {
+                            let fraction = progress
+                                .as_ref()
+                                .map_or(0.0, |progress| progress.percent / 100.0)
+                                .clamp(0.0, 1.0);
+                            ui.add_space(4.0);
+                            let (bar, _) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width().min(320.0), 4.0),
+                                Sense::hover(),
+                            );
+                            let radius = CornerRadius::same(2);
+                            ui.painter().rect_filled(bar, radius, t::panel_3());
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(bar.min, Vec2::new(bar.width() * fraction, bar.height())),
+                                radius,
+                                t::accent(),
+                            );
+                            ui.label(
+                                RichText::new(progress_line(progress.as_ref()))
+                                    .size(11.0)
+                                    .color(t::dim_2()),
+                            );
+                        }
+                    });
+                    // Laid out from the right: the first button is the last one read.
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| match row.state {
+                        DownloadState::Queued | DownloadState::Running => {
+                            if !cancelling && t::quiet_button(ui, "Cancel").clicked() {
+                                self.cancel_download(row.id);
+                            }
+                        }
+                        DownloadState::Failed | DownloadState::Interrupted | DownloadState::Cancelled => {
+                            if t::quiet_button(ui, "Remove from list").clicked() {
+                                self.remove_download(row.id);
+                            }
+                            if row.state != DownloadState::Cancelled
+                                && gated_button(ui, "Retry", needs_ffmpeg)
+                            {
+                                self.queue_download(&row.video_id, &row.title, &row.channel_name);
+                            }
+                        }
+                        DownloadState::Done => {
+                            let file = Path::new(&row.file_path);
+                            if t::quiet_button(ui, "Remove from list")
+                                .on_hover_text("The file stays where it is.")
+                                .clicked()
+                            {
+                                self.remove_download(row.id);
+                            }
+                            if gated_button(ui, "Download again", needs_ffmpeg) {
+                                self.queue_download(&row.video_id, &row.title, &row.channel_name);
+                            }
+                            if t::quiet_button(ui, "Show in folder").clicked() {
+                                match file.parent().filter(|folder| folder.is_dir()) {
+                                    Some(folder) => downloads::open(folder),
+                                    None => self.toast("That folder is no longer there"),
+                                }
+                            }
+                            if self.openable.contains(&row.id) && t::quiet_button(ui, "Open").clicked() {
+                                // Checked again: the list may be minutes old.
+                                if downloads::can_open(file, &self.download_folder) {
+                                    downloads::open(file);
+                                } else {
+                                    self.toast("That file is no longer there");
+                                    self.reload_downloads();
+                                }
+                            }
+                        }
+                    });
+                },
+            );
+            ui.separator();
+        }
+    }
+
     /// Re-read the preferences that sync across devices after a merge, so a
     /// change made on another machine takes effect without a restart.
     fn reload_synced_settings(&mut self) {
-        let Some((hover, wide, previews, zoom, anim, visible)) = self.with_db(|conn| {
+        let Some((hover, top_pinned, wide, previews, zoom, anim, visible)) = self.with_db(|conn| {
             (
                 db::get_setting(conn, "sidebar_hover")
+                    .map(|v| v == "1")
+                    .unwrap_or(false),
+                db::get_setting(conn, "top_bar_pinned")
                     .map(|v| v == "1")
                     .unwrap_or(false),
                 db::get_setting(conn, "wide_player")
@@ -6105,7 +10555,11 @@ impl App {
         }) else {
             return;
         };
+        if let Some(views) = self.with_db(ViewPrefs::read) {
+            self.views = views;
+        }
         self.sidebar_hover = hover;
+        self.set_top_bar_pinned(top_pinned);
         self.wide_player = wide;
         self.preview_enabled = previews;
         self.watch_zoom = zoom;
@@ -6123,109 +10577,131 @@ impl App {
         }
     }
 
-    /// Inline picker under the watch page's actions: tick an existing playlist
-    /// or create a new one and put the current video in it.
-    fn playlist_picker_panel(&mut self, ui: &mut Ui, card: &VideoCard) {
-        let playlists = self.with_db(db::list_playlists).unwrap_or_default();
-        let mut changed = false;
-        ui.add_space(4.0);
-        t::panel_frame().show(ui, |ui| {
-            ui.label(RichText::new("Save to playlist").size(12.5).strong());
-            ui.add_space(4.0);
-            if playlists.is_empty() {
-                ui.label(
-                    RichText::new("No playlists yet — create one below.")
-                        .size(11.5)
-                        .color(t::dim_2()),
-                );
+    /// The playlists of the bookmark's menu: each with Add or Remove for
+    /// this video, and a field that makes a new one with the video in it.
+    /// The list scrolls so that the field stays above `bottom`. A `compact`
+    /// menu, short of room, leaves out the Playlists heading.
+    fn playlist_picker_panel(&mut self, ui: &mut Ui, card: &VideoCard, bottom: f32, compact: bool) {
+        // Read when the menu opens for this video and after it changes a
+        // playlist, not on every frame: a list shown on the pass before is
+        // still the open menu's.
+        let pass = ui.ctx().cumulative_pass_nr();
+        let fresh = self
+            .menu_playlists
+            .as_ref()
+            .is_some_and(|menu| menu.video_id == card.id && menu.pass + 1 >= pass);
+        if !fresh {
+            let rows = self
+                .with_db(|conn| {
+                    db::list_playlists(conn)
+                        .into_iter()
+                        .map(|playlist| {
+                            let inside = db::is_in_playlist(conn, &playlist.playlist_id, &card.id);
+                            (playlist, inside)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.menu_playlists = Some(MenuPlaylists { video_id: card.id.clone(), pass, rows });
+        }
+        let mut toggle: Option<(String, bool)> = None;
+        if !compact {
+            ui.label(RichText::new("Playlists").font(t::semibold(13.0)));
+        }
+        let rows = match self.menu_playlists.as_mut() {
+            Some(menu) => {
+                menu.pass = pass;
+                menu.rows.as_slice()
             }
-            for playlist in &playlists {
-                let inside = self
-                    .with_db(|conn| db::is_in_playlist(conn, &playlist.playlist_id, &card.id))
-                    .unwrap_or(false);
+            None => &[],
+        };
+        if rows.is_empty() {
+            ui.label(RichText::new("No playlists yet. Create one below.").size(12.0).color(t::dim_2()));
+        }
+        let height = playlist_list_height(bottom - ui.cursor().top() - BOOKMARK_NEW_PLAYLIST_HEIGHT);
+        egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).show(ui, |ui| {
+            for (playlist, inside) in rows {
+                let inside = *inside;
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&playlist.name).size(12.5).color(t::dim()));
+                    // The button first, from the right, so a long name is
+                    // cut short of it rather than pushing it out of the menu.
+                    // One width for Add and Remove keeps them in a column.
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if t::quiet_button(ui, if inside { "Remove" } else { "Add" }).clicked() {
-                            let _ = self.with_db(|conn| {
-                                if inside {
-                                    db::remove_from_playlist(
-                                        conn,
-                                        &playlist.playlist_id,
-                                        &card.id,
-                                    )
-                                } else {
-                                    db::add_to_playlist(
-                                        conn,
-                                        &playlist.playlist_id,
-                                        &card.id,
-                                        &card.title,
-                                        &card.channel_id,
-                                        &card.channel_name,
-                                        card.duration,
-                                    )
-                                }
-                            });
-                            changed = true;
+                        if t::quiet_button_wide(ui, if inside { "Remove" } else { "Add" }, 84.0).clicked() {
+                            toggle = Some((playlist.playlist_id.clone(), inside));
                         }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(&playlist.name).size(14.0)).truncate());
+                        });
                     });
                 });
             }
-            ui.add_space(6.0);
-            let mut create = false;
-            ui.horizontal(|ui| {
-                ui.add(
+        });
+        ui.add_space(4.0);
+        let mut create = false;
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                create = t::quiet_button(ui, "Create & add").clicked();
+                let field = ui.add(
                     egui::TextEdit::singleline(&mut self.new_playlist_name)
-                        .hint_text("New playlist name")
-                        .desired_width(180.0)
-                        .margin(Vec2::new(8.0, 6.0)),
+                        .hint_text(RichText::new("New playlist name").color(t::dim_2()))
+                        .desired_width(f32::INFINITY)
+                        .margin(Vec2::new(10.0, 8.0)),
                 );
-                if t::quiet_button(ui, "Create & add").clicked() {
-                    create = true;
+                create |= field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            });
+        });
+
+        let mut changed = false;
+        if let Some((playlist_id, inside)) = toggle {
+            let saved = self.with_db(|conn| {
+                if inside {
+                    db::remove_from_playlist(conn, &playlist_id, &card.id)
+                } else {
+                    add_card_to_playlist(conn, &playlist_id, card)
                 }
             });
-            if create {
-                let name = self.new_playlist_name.trim().to_string();
-                if !name.is_empty() {
-                    if let Some(id) = self
-                        .with_db(|conn| db::create_playlist(conn, &name).ok())
-                        .flatten()
-                    {
-                        let _ = self.with_db(|conn| {
-                            db::add_to_playlist(
-                                conn,
-                                &id,
-                                &card.id,
-                                &card.title,
-                                &card.channel_id,
-                                &card.channel_name,
-                                card.duration,
-                            )
-                        });
-                        self.new_playlist_name.clear();
-                        changed = true;
-                    }
-                }
+            changed = matches!(saved, Some(Ok(_)));
+            if !changed {
+                self.toast("Couldn’t update the playlist");
             }
-        });
+        }
+        let name = self.new_playlist_name.trim().to_string();
+        if create && !name.is_empty() {
+            let made = self.with_db(|conn| {
+                let id = db::create_playlist(conn, &name)?;
+                add_card_to_playlist(conn, &id, card)
+            });
+            if matches!(made, Some(Ok(_))) {
+                self.new_playlist_name.clear();
+                changed = true;
+            } else {
+                self.toast("Couldn’t create the playlist");
+            }
+        }
         if changed {
             self.playlists = Load::Idle;
             self.playlist_items = Load::Idle;
+            self.menu_playlists = None;
         }
     }
 
     /// One compact thumbnail row shared by Saved and the playlist pages.
     /// Returns (open the video, the row's action button was pressed, rect).
+    /// `live` is what the list knows of the video; a stored row says false.
     fn media_row(
         &mut self,
         ui: &mut Ui,
         video_id: &str,
+        live: bool,
         title: &str,
         channel: &str,
         action_label: &str,
+        save: Option<&dyn Fn() -> VideoCard>,
     ) -> (bool, bool, Rect) {
         let width = ui.available_width();
         let mut open = false;
+        let mut title_hovered = false;
         let mut action = false;
         let mut thumb_rect = Rect::NOTHING;
         let response = ui
@@ -6241,21 +10717,22 @@ impl App {
                     ui.vertical(|ui| {
                         ui.set_width((width - 210.0).max(120.0));
                         let title = if title.is_empty() { "Untitled" } else { title };
-                        open |= ui
+                        let title = ui
                             .add(
-                                egui::Label::new(RichText::new(title).size(13.5))
+                                egui::Label::new(RichText::new(title).size(14.0))
                                     .truncate()
                                     .sense(Sense::click()),
                             )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked();
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        open |= title.clicked();
+                        title_hovered = title.hovered();
                         ui.label(
                             RichText::new(if channel.is_empty() {
                                 "Unknown channel"
                             } else {
                                 channel
                             })
-                            .size(11.5)
+                            .size(12.0)
                             .color(t::dim_2()),
                         );
                     });
@@ -6267,9 +10744,20 @@ impl App {
                 },
             )
             .response;
+        if response.hovered() || title_hovered {
+            self.prefetch_hover(video_id, live);
+        }
         // The thumbnail and blank space open the video too; the action button
         // keeps its own click even though the row underneath is clickable.
-        if !action && response.interact(Sense::click()).clicked() {
+        let row_clicked = !action && response.interact(Sense::click()).clicked();
+        let mut over_save = false;
+        if let Some(card) = save {
+            // After the row's own click, so the button is on top of it.
+            let rect = save_corner(thumb_rect, 22.0);
+            over_save = ui.rect_contains_pointer(rect);
+            self.card_save_button(ui, rect, video_id, response.contains_pointer(), card);
+        }
+        if row_clicked && !over_save {
             open = true;
         }
         (open, action, thumb_rect)
@@ -6281,10 +10769,10 @@ impl App {
         ui.add_space(14.0);
         match &self.saved {
             Load::Idle | Load::Loading => {
-                ui.spinner();
+                t::spinner(ui);
             }
             Load::Failed(err) => {
-                ui.label(RichText::new(err).size(12.5).color(t::dim()));
+                ui.label(RichText::new(err).size(13.0).color(t::dim()));
             }
             Load::Ready(items) => {
                 let items = items.clone();
@@ -6296,18 +10784,28 @@ impl App {
                     );
                     return;
                 }
-                let mut open: Option<(String, Rect)> = None;
+                let mut open: Option<(VideoCard, Rect)> = None;
                 let mut remove: Option<String> = None;
                 for item in &items {
                     let (clicked, action, rect) = self.media_row(
                         ui,
                         &item.video_id,
+                        false,
                         &item.title,
                         &item.channel_name,
                         "Remove",
+                        // Saved's own Remove is its save control.
+                        None,
                     );
                     if clicked {
-                        open = Some((item.video_id.clone(), rect));
+                        let card = Self::stored_card(
+                            &item.video_id,
+                            &item.title,
+                            &item.channel_id,
+                            &item.channel_name,
+                            item.duration,
+                        );
+                        open = Some((card, rect));
                     }
                     if action {
                         remove = Some(item.video_id.clone());
@@ -6315,13 +10813,18 @@ impl App {
                     ui.separator();
                 }
                 if let Some(id) = remove {
-                    let _ = self.with_db(|conn| {
-                        db::set_saved(conn, &id, "", "", "", 0, false)
-                    });
+                    let card = Self::stored_card(&id, "", "", "", 0);
+                    let mut ids = std::mem::take(&mut self.saved_ids);
+                    let result = self.with_db(|conn| store_saved(conn, &mut ids, &card, false));
+                    self.saved_ids = ids;
+                    if let Some(Err(err)) = result {
+                        eprintln!("[saved] {err}");
+                        self.toast("Couldn’t update Saved");
+                    }
                     self.saved = Load::Idle;
                     self.ensure_loaded();
-                } else if let Some((id, rect)) = open {
-                    self.begin_open(id, rect);
+                } else if let Some((card, rect)) = open {
+                    self.begin_open(card, rect);
                 }
             }
         }
@@ -6363,11 +10866,11 @@ impl App {
         ui.add_space(16.0);
         let playlists = match &self.playlists {
             Load::Idle | Load::Loading => {
-                ui.spinner();
+                t::spinner(ui);
                 return;
             }
             Load::Failed(err) => {
-                ui.label(RichText::new(err).size(12.5).color(t::dim()));
+                ui.label(RichText::new(err).size(13.0).color(t::dim()));
                 return;
             }
             Load::Ready(list) => list.clone(),
@@ -6430,7 +10933,7 @@ impl App {
                             if playlist.item_count == 1 { "" } else { "s" },
                             playlist.watched_count
                         ))
-                        .size(11.5)
+                        .size(12.0)
                         .color(t::dim_2()),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -6482,11 +10985,11 @@ impl App {
 
         let items = match &self.playlist_items {
             Load::Idle | Load::Loading => {
-                ui.spinner();
+                t::spinner(ui);
                 return;
             }
             Load::Failed(err) => {
-                ui.label(RichText::new(err).size(12.5).color(t::dim()));
+                ui.label(RichText::new(err).size(13.0).color(t::dim()));
                 return;
             }
             Load::Ready(items) => items.clone(),
@@ -6510,7 +11013,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(format!("{} of {} watched", done, items.len()))
-                    .size(11.5)
+                    .size(12.0)
                     .color(t::dim()),
             );
             let width = ui.available_width().min(280.0);
@@ -6529,18 +11032,36 @@ impl App {
         });
         ui.add_space(10.0);
 
-        let mut open: Option<(String, Rect)> = None;
+        let mut open: Option<(VideoCard, Rect)> = None;
         let mut remove: Option<String> = None;
         for item in &items {
+            let card = || {
+                Self::stored_card(
+                    &item.video_id,
+                    &item.title,
+                    &item.channel_id,
+                    &item.channel_name,
+                    item.duration,
+                )
+            };
             let (clicked, action, rect) = self.media_row(
                 ui,
                 &item.video_id,
+                false,
                 &item.title,
                 &item.channel_name,
                 "Remove",
+                Some(&card),
             );
             if clicked {
-                open = Some((item.video_id.clone(), rect));
+                let card = Self::stored_card(
+                    &item.video_id,
+                    &item.title,
+                    &item.channel_id,
+                    &item.channel_name,
+                    item.duration,
+                );
+                open = Some((card, rect));
             }
             if action {
                 remove = Some(item.video_id.clone());
@@ -6552,8 +11073,8 @@ impl App {
             self.playlist_items = Load::Idle;
             self.playlists = Load::Idle;
             self.ensure_loaded();
-        } else if let Some((video_id, rect)) = open {
-            self.begin_open(video_id, rect);
+        } else if let Some((card, rect)) = open {
+            self.begin_open(card, rect);
         }
     }
 
@@ -6572,74 +11093,99 @@ impl App {
                     .count()
             })
             .unwrap_or(0);
-        ui.horizontal(|ui| {
-            if t::quiet_button(ui, "Back").clicked() {
-                self.back();
-            }
-            ui.vertical(|ui| {
-                t::h1(
-                    ui,
-                    &loaded_playlist
-                        .as_ref()
-                        .map(|playlist| playlist.title.clone())
-                        .unwrap_or_else(|| "Playlist".to_string()),
-                );
-                if let Some(playlist) = &loaded_playlist {
-                    t::sub(
-                        ui,
-                        &format!(
-                            "{} · {} videos · {} watched · from YouTube",
-                            playlist.channel_name,
-                            playlist.videos.len(),
-                            watched_count
-                        ),
-                    );
-                } else {
-                    t::sub(ui, "Loading playlist…");
+        // A podcast is this page with its own heading: the cover, the
+        // channel, the description and Follow.
+        let podcast_route = matches!(self.route, Route::Podcast(_));
+        if let Some(playlist) = loaded_playlist.as_ref().filter(|playlist| playlist.podcast.is_some()) {
+            self.podcast_header(ui, playlist, watched_count);
+        } else {
+            ui.horizontal(|ui| {
+                if t::quiet_button(ui, "Back").clicked() {
+                    self.back();
                 }
+                ui.vertical(|ui| {
+                    t::h1(
+                        ui,
+                        &loaded_playlist
+                            .as_ref()
+                            .map(|playlist| playlist.title.clone())
+                            .unwrap_or_else(|| if podcast_route { "Podcast" } else { "Playlist" }.to_string()),
+                    );
+                    if let Some(playlist) = &loaded_playlist {
+                        t::sub(
+                            ui,
+                            &format!(
+                                "{} · {} videos · {} watched · from YouTube",
+                                playlist.channel_name,
+                                playlist.videos.len(),
+                                watched_count
+                            ),
+                        );
+                    } else {
+                        t::sub(ui, if podcast_route { "Loading podcast…" } else { "Loading playlist…" });
+                    }
+                });
             });
-        });
+        }
         ui.add_space(12.0);
 
         let playlist = match &self.remote_playlist {
             Load::Idle | Load::Loading => {
-                ui.spinner();
+                t::spinner(ui);
                 return;
             }
             Load::Failed(err) => {
                 let message = err.clone();
-                ui.label(RichText::new(message).size(12.5).color(t::dim()));
+                ui.label(RichText::new(message).size(13.0).color(t::dim()));
                 if t::quiet_button(ui, "Try again").clicked() {
                     self.remote_playlist = Load::Idle;
                     self.ensure_loaded();
                 }
                 return;
             }
-            Load::Ready(playlist) => playlist.clone(),
+            // The copy made at the top of the page, rather than a second one.
+            Load::Ready(_) => match loaded_playlist {
+                Some(playlist) => playlist,
+                None => return,
+            },
         };
+        let podcast = playlist.podcast.is_some();
 
         if playlist.videos.is_empty() {
-            self.empty_block(
-                ui,
-                "This playlist is empty",
-                "The instance returned no videos for it.",
-            );
+            if podcast {
+                self.empty_block(ui, "This podcast has no episodes yet", "YouTube lists none for it.");
+            } else {
+                self.empty_block(
+                    ui,
+                    "This playlist is empty",
+                    "YouTube lists no videos for it.",
+                );
+            }
             return;
         }
 
         let mut play_all = false;
         let mut queue_all = false;
+        // Both act on the whole list, so they wait for the pages after the
+        // first to arrive.
+        let rest_loading = self.remote_playlist_rest;
         ui.horizontal(|ui| {
-            if t::accent_button(ui, "Play all").clicked() {
-                play_all = true;
-            }
-            if t::quiet_button(ui, "Queue all").clicked() {
-                queue_all = true;
-            }
+            ui.add_enabled_ui(!rest_loading, |ui| {
+                if t::accent_button(ui, "Play all").clicked() {
+                    play_all = true;
+                }
+                if t::quiet_button(ui, "Queue all").clicked() {
+                    queue_all = true;
+                }
+            });
             ui.label(
-                RichText::new("Autoplays in order when queue autoplay is enabled.")
-                    .size(11.0)
-                    .color(t::dim_2()),
+                RichText::new(if rest_loading {
+                    "Loading the rest of the playlist…"
+                } else {
+                    "Autoplays in order when queue autoplay is enabled."
+                })
+                .size(11.0)
+                .color(t::dim_2()),
             );
         });
         ui.add_space(10.0);
@@ -6659,30 +11205,44 @@ impl App {
             return;
         }
 
-        let mut open: Option<(String, Rect)> = None;
+        let mut open: Option<(VideoCard, Rect)> = None;
         let mut queued: Option<VideoCard> = None;
         for video in &playlist.videos {
             let (clicked, action, rect) = self.media_row(
                 ui,
                 &video.id,
+                video.live,
                 &video.title,
                 &video.channel_name,
                 "Queue",
+                Some(&|| video.clone()),
             );
             if clicked {
-                open = Some((video.id.clone(), rect));
+                open = Some((video.clone(), rect));
             }
             if action {
                 queued = Some(video.clone());
             }
             ui.separator();
         }
+        // A podcast's further episodes, a page at a time.
+        if podcast && self.remote_playlist_next.is_some() {
+            ui.add_space(10.0);
+            if self.remote_playlist_more_loading {
+                ui.horizontal(|ui| {
+                    t::spinner(ui);
+                    ui.label(RichText::new("Loading more episodes…").size(12.0).color(t::dim_2()));
+                });
+            } else if t::quiet_button(ui, "Load more episodes").clicked() {
+                self.more_podcast_episodes();
+            }
+        }
         if let Some(video) = queued {
             self.queue.push(video);
             self.persist_queue();
             self.toast("Added to queue");
-        } else if let Some((video_id, rect)) = open {
-            self.begin_open(video_id, rect);
+        } else if let Some((card, rect)) = open {
+            self.begin_open(card, rect);
         }
     }
 
@@ -6722,7 +11282,7 @@ impl App {
                 return;
             }
             _ => {
-                ui.spinner();
+                t::spinner(ui);
                 return;
             }
         };
@@ -6734,8 +11294,8 @@ impl App {
             ("Day streak", stats.streak_days.to_string(), if stats.streak_days > 0 { "Keep it going".to_string() } else { "Watch something today".to_string() }),
         ];
 
-        ui.horizontal(|ui| {
-            let gap = 12.0;
+        ui.horizontal_top(|ui| {
+            let gap = t::SPACE_3;
             let width = (ui.available_width() - gap * 3.0) / 4.0;
             // The horizontal layout adds its own item spacing as well; use the
             // explicit gap so four cards fit without the last one clipping.
@@ -6747,9 +11307,10 @@ impl App {
                     Layout::top_down(Align::Min),
                     |ui| {
                         t::card_frame().show(ui, |ui| {
-                            ui.set_width(width - 32.0);
-                            ui.label(RichText::new(label.to_uppercase()).size(10.5).color(t::dim_2()).strong());
-                            ui.label(RichText::new(value).size(24.0).strong());
+                            // The margin is 16 a side and the hairline 1.
+                            ui.set_width(width - 34.0);
+                            t::caption(ui, label);
+                            ui.label(RichText::new(value).font(t::semibold(24.0)).extra_letter_spacing(-0.3));
                             ui.label(RichText::new(hint).size(11.0).color(t::dim_2()));
                         });
                     },
@@ -6789,25 +11350,21 @@ impl App {
                     ),
                     Vec2::new((step - 4.0).max(2.0), bar_height.max(3.0)),
                 );
-                let color = if day.seconds > 0 {
-                    t::accent()
-                } else {
-                    t::panel_3()
-                };
-                painter.rect_filled(bar, CornerRadius::same(t::RADIUS), color);
+                let color = if day.seconds > 0 { t::dim() } else { t::panel_3() };
+                painter.rect_filled(bar, CornerRadius::same(t::RADIUS_SMALL), color);
             }
             painter.text(
                 egui::pos2(rect.left(), rect.bottom()),
                 Align2::LEFT_BOTTOM,
                 stats.daily.first().map(|d| d.day.clone()).unwrap_or_default(),
-                FontId::proportional(10.0),
+                t::regular(11.0),
                 t::dim_2(),
             );
             painter.text(
                 egui::pos2(rect.right(), rect.bottom()),
                 Align2::RIGHT_BOTTOM,
                 stats.daily.last().map(|d| d.day.clone()).unwrap_or_default(),
-                FontId::proportional(10.0),
+                t::regular(11.0),
                 t::dim_2(),
             );
 
@@ -6836,24 +11393,16 @@ impl App {
                     let gap = 8.0;
                     let value_width = 64.0;
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.add_sized(
-                        [170.0, 16.0],
-                        egui::Label::new(
-                            RichText::new(if channel.channel_name.is_empty() {
-                                &channel.channel_id
-                            } else {
-                                &channel.channel_name
-                            })
-                            .size(12.5),
-                        )
-                        .truncate(),
-                    );
+                    ui.allocate_ui_with_layout(Vec2::new(170.0, 16.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.set_width(170.0);
+                        let name = if channel.channel_name.is_empty() { &channel.channel_id } else { &channel.channel_name };
+                        ui.add(egui::Label::new(RichText::new(name).size(13.0)).truncate());
+                    });
                     ui.add_space(gap);
                     let width = (ui.available_width() - value_width - gap * 2.0)
                         .max(40.0);
                     let (bar, _) = ui.allocate_exact_size(Vec2::new(width, 8.0), Sense::hover());
-                    ui.painter()
-                        .rect_filled(bar, CornerRadius::same(t::RADIUS), t::panel_3());
+                    ui.painter().rect_filled(bar, CornerRadius::same(t::RADIUS_SMALL), t::panel_3());
                     let fill = Rect::from_min_size(
                         bar.min,
                         Vec2::new(
@@ -6861,8 +11410,7 @@ impl App {
                             8.0,
                         ),
                     );
-                    ui.painter()
-                        .rect_filled(fill, CornerRadius::same(t::RADIUS), t::accent());
+                    ui.painter().rect_filled(fill, CornerRadius::same(t::RADIUS_SMALL), t::dim());
                     ui.add_space(gap);
                     ui.allocate_ui_with_layout(
                         Vec2::new(value_width, 16.0),
@@ -6870,7 +11418,7 @@ impl App {
                         |ui| {
                             ui.label(
                                 RichText::new(t::format_long(channel.seconds))
-                                    .size(11.5)
+                                    .size(12.0)
                                     .color(t::dim()),
                             );
                         },
@@ -6882,885 +11430,1016 @@ impl App {
 
     fn view_settings(&mut self, ui: &mut Ui) {
         t::h1(ui, "Settings");
-        t::sub(ui, "Playback, video source, AI summaries, cloud sync and local data");
+        t::sub(ui, "Playback, watch history, AI summaries, cloud sync and local data");
         ui.add_space(14.0);
 
-        ui.allocate_ui_with_layout(
-            Vec2::new(ui.available_width().min(820.0), 0.0),
-            Layout::top_down(Align::Min),
-            |ui| {
-                // Playback
-                t::card_frame().show(ui, |ui| {
-                    ui.label(RichText::new("Playback").size(14.5).strong());
-                    ui.label(
-                        RichText::new(
-                            "Choose whether video is drawn inside RustTube or opened in a separate mpv window.",
-                        )
-                        .size(11.8)
-                        .color(t::dim_2()),
-                    );
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(
-                            &mut self.settings.playback,
-                            "embedded".to_string(),
-                            "Inside RustTube",
-                        );
-                        ui.selectable_value(
-                            &mut self.settings.playback,
-                            "mpv".to_string(),
-                            "Separate MPV window",
-                        );
-                    });
-                    if self.settings.playback == "embedded" {
-                        ui.add_space(8.0);
-                        ui.checkbox(
-                            &mut self.settings.wide_player,
-                            "Full-width player (hide Up next)",
-                        );
-                        ui.label(
-                            RichText::new(
-                                "Stretch the built-in player across the page and hide the Up next rail.",
-                            )
-                            .size(11.0)
-                            .color(t::dim_2()),
-                        );
-                    }
-                    ui.add_space(10.0);
-                    ui.label(RichText::new("Default playback speed").size(12.0).color(t::dim()));
-                    let mut speed = self.settings.playback_speed;
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut speed, 0.25..=4.0)
-                                .suffix("×")
-                                .fixed_decimals(2),
-                        )
-                        .changed()
-                    {
-                        self.settings.playback_speed = speed;
-                    }
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Default quality").size(12.0).color(t::dim()),
-                        );
-                        let mut quality =
-                            Quality::from_setting(&self.settings.quality);
-                        egui::ComboBox::from_id_salt("settings-quality")
-                            .selected_text(quality.label())
-                            .width(130.0)
-                            .show_ui(ui, |ui| {
-                                for option in Quality::ALL {
-                                    ui.selectable_value(
-                                        &mut quality,
-                                        option,
-                                        option.label(),
-                                    );
-                                }
-                            });
-                        self.settings.quality = quality.setting().to_string();
-                    });
-                    ui.add_space(8.0);
-                    ui.checkbox(
-                        &mut self.settings.previews,
-                        "Enable thumbnail previews",
-                    );
-                    ui.label(
-                        RichText::new(
-                            "Hover a thumbnail to play a short muted preview after a moment.",
-                        )
-                        .size(11.0)
-                        .color(t::dim_2()),
-                    );
-                    if self.settings.playback == "mpv" {
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("mpv executable").size(12.0).color(t::dim()));
-                        let width = ui.available_width();
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.settings.mpv_path)
-                                .hint_text("Automatic (recommended)")
-                                .desired_width(width),
-                        );
-                        ui.label(
-                            RichText::new(
-                                "Requires mpv. Leave blank to use a bundled mpv, a Homebrew install, or mpv on PATH. History and resume time still update while MPV plays.",
-                            )
-                            .size(11.0)
-                            .color(t::dim_2()),
-                        );
-                    }
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("Changes apply when you save settings.")
-                            .size(11.0)
-                            .color(t::dim_2()),
-                    );
-                });
+        let width = ui.available_width().min(SETTINGS_WIDTH);
+        ui.allocate_ui_with_layout(Vec2::new(width, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(width);
+            // Checkbox boxes, combo boxes, the slider's rail and text fields
+            // rest in the card's own colour, so on a card they vanished. On
+            // this page only, they take the line colour and fields the
+            // darker panel.
+            let visuals = ui.visuals_mut();
+            visuals.widgets.inactive.bg_fill = t::line();
+            visuals.widgets.inactive.weak_bg_fill = t::line();
+            visuals.extreme_bg_color = t::panel();
+            self.settings_tab_row(ui);
+            ui.add_space(16.0);
+            match self.settings_tab {
+                SettingsTab::Playback => {
+                    self.playback_card(ui);
+                    ui.add_space(SETTINGS_GAP);
+                    self.sponsorblock_card(ui);
+                }
+                SettingsTab::Interface => self.interface_card(ui),
+                SettingsTab::Views => self.views_cards(ui),
+                // Like the Library card it acts at once, outside "Save
+                // settings", and nothing of it is a setting.
+                SettingsTab::Account => settings_card(ui, |ui| self.account_card(ui)),
+                SettingsTab::Library => {
+                    self.watch_history_card(ui);
+                    ui.add_space(SETTINGS_GAP);
+                    self.library_card(ui);
+                    ui.add_space(SETTINGS_GAP);
+                    self.sync_card(ui);
+                    ui.add_space(SETTINGS_GAP);
+                    self.local_data_card(ui);
+                }
+                SettingsTab::Ai => self.ai_card(ui),
+            }
+        });
+    }
 
-                ui.add_space(14.0);
-
-                // Interface
-                t::card_frame().show(ui, |ui| {
-                    ui.label(RichText::new("Interface").size(14.5).strong());
-                    ui.label(
-                        RichText::new("Small behaviours that change how the app feels.")
-                            .size(11.8)
-                            .color(t::dim_2()),
-                    );
-                    ui.add_space(10.0);
-                    ui.checkbox(
-                        &mut self.settings.gamepad_enabled,
-                        "Enable gamepad controls",
-                    );
-                    ui.label(
-                        RichText::new(
-                            "A, B, X and the D-pad drive playback while a video is open. Applied when you save.",
-                        )
-                        .size(11.0)
-                        .color(t::dim_2()),
-                    );
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("Color theme").size(12.0).color(t::dim()));
-                    let mut appearance = self.settings.appearance;
-                    egui::ComboBox::from_id_salt("appearance").selected_text(appearance.label()).show_ui(ui, |ui| {
-                        for choice in [t::Appearance::RustTube, t::Appearance::Oled, t::Appearance::YouTube] {
-                            ui.selectable_value(&mut appearance, choice, choice.label());
-                        }
-                    });
-                    if appearance != self.settings.appearance {
-                        if self.with_db(|conn| db::set_setting(conn, "appearance", appearance.key()).is_ok()) == Some(true) {
-                            self.settings.appearance = appearance;
-                            appearance.apply(ui.ctx());
-                        } else {
-                            self.toast("Could not save the color theme");
-                        }
+    /// The Views tab: a card per page, a switch per part of it. They act at
+    /// once, like the top-bar pin, and sync with the other preferences.
+    fn views_cards(&mut self, ui: &mut Ui) {
+        for (index, card) in VIEW_CARDS.iter().enumerate() {
+            if index > 0 {
+                ui.add_space(SETTINGS_GAP);
+            }
+            settings_card(ui, |ui| {
+                ui.label(RichText::new(card.title).font(t::semibold(15.0)));
+                ui.label(RichText::new(card.help).size(12.0).color(t::dim_2()));
+                ui.add_space(10.0);
+                for &switch in card.switches {
+                    let mut on = self.views.shows(switch);
+                    if t::checkbox(ui, &mut on, switch.label()).changed() {
+                        self.set_view(switch, on);
                     }
-                    ui.add_space(10.0);
-                    ui.label(RichText::new("Icon skin").size(12.0).color(t::dim()));
-                    let current_skin = if self.settings.icon_skin.is_empty() {
-                        "RustTube (built-in)".to_string()
-                    } else if self.settings.icon_skin == t::SF_SYMBOLS_ID {
-                        t::SF_SYMBOLS_NAME.to_string()
+                }
+            });
+        }
+    }
+
+    fn set_view(&mut self, switch: ViewSwitch, on: bool) {
+        self.views.set(switch, on);
+        let stored = self.with_db(|conn| db::set_setting(conn, switch.key(), if on { "1" } else { "0" }));
+        if let Some(Err(err)) = stored {
+            eprintln!("[views] could not store {}: {err}", switch.key());
+            self.toast("Couldn’t save that change");
+        }
+    }
+
+    /// The tabs, and on a tab with settings that wait for it, the Save action
+    /// and the line saying so, at the right end. When the row is too narrow
+    /// for that line it goes under the row, still at the right.
+    fn settings_tab_row(&mut self, ui: &mut Ui) {
+        const NOTE: &str = "Changes apply when you save settings.";
+        let note = || RichText::new(NOTE).size(11.0).color(t::dim_2());
+        let note_width =
+            ui.fonts(|fonts| fonts.layout_no_wrap(NOTE.to_string(), t::regular(11.0), t::dim_2()).size().x);
+        let mut note_below = false;
+        let mut save_below = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for tab in SettingsTab::ALL {
+                let chip = settings_tab_chip(ui, self.settings_tab == tab, tab.label());
+                if tab == SettingsTab::Interface && focus_aid("settings-tab") {
+                    chip.request_focus();
+                }
+                if chip.clicked() {
+                    self.settings_tab = tab;
+                }
+            }
+            // In a narrow window the tabs leave no room for Save at the
+            // row's end; it moves under the row, still at the right.
+            if self.settings_tab.shows_save() && ui.available_width() >= SAVE_BUTTON_ROOM {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = t::SPACE_3;
+                    if t::accent_button(ui, "Save settings").clicked() {
+                        self.save_settings();
+                    }
+                    if ui.available_width() >= note_width + t::SPACE_3 {
+                        ui.label(note());
                     } else {
-                        self.skins
-                            .iter()
-                            .find(|skin| skin.id == self.settings.icon_skin)
-                            .map(|skin| skin.name.clone())
-                            .unwrap_or_else(|| {
-                                format!("{} (missing)", self.settings.icon_skin)
-                            })
-                    };
-                    let mut chosen = self.settings.icon_skin.clone();
-                    egui::ComboBox::from_id_salt("icon_skin")
-                        .width(190.0)
-                        .selected_text(current_skin)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut chosen,
-                                String::new(),
-                                "RustTube (built-in)",
-                            );
-                            #[cfg(target_os = "macos")]
-                            ui.selectable_value(
-                                &mut chosen,
-                                t::SF_SYMBOLS_ID.to_string(),
-                                t::SF_SYMBOLS_NAME,
-                            );
-                            for skin in &self.skins {
-                                ui.selectable_value(
-                                    &mut chosen,
-                                    skin.id.clone(),
-                                    skin.name.as_str(),
-                                );
-                            }
-                        });
-                    if chosen != self.settings.icon_skin {
-                        self.settings.icon_skin = chosen;
-                        let skin_id = self.settings.icon_skin.clone();
-                        let _ = self.with_db(|conn| {
-                            db::set_setting(conn, "icon_skin", &skin_id)
-                        });
-                        self.apply_icon_skin(ui.ctx(), true);
+                        note_below = true;
                     }
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if t::quiet_button(ui, "Rescan skins").clicked() {
-                            self.skins = t::scan_skins(&skins_dir());
-                            self.apply_icon_skin(ui.ctx(), true);
-                        }
-                        let path = skins_dir().display().to_string();
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!("Folder: {path}"))
-                                    .size(10.5)
-                                    .color(t::dim_2()),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(path);
-                    });
-                    ui.label(
-                        RichText::new(
-                            "Optional. A folder skin, or the system SF Symbols on macOS; nothing leaves this machine.",
-                        )
-                        .size(11.0)
-                        .color(t::dim_2()),
-                    );
-                    ui.add_space(12.0);
-                    let mut hover = self.settings.sidebar_hover;
-                    if ui.checkbox(&mut hover, "Reveal the sidebar on hover").changed() {
-                        self.settings.sidebar_hover = hover;
-                        self.sidebar_hover = hover;
-                        if !hover {
-                            self.sidebar_reveal = if self.sidebar_visible { 1.0 } else { 0.0 };
-                        }
-                        let _ = self.with_db(|conn| {
-                            db::set_setting(conn, "sidebar_hover", if hover { "1" } else { "0" })
-                        });
+                });
+            } else if self.settings_tab.shows_save() {
+                save_below = true;
+            }
+        });
+        if save_below {
+            ui.add_space(t::SPACE_1);
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), t::CONTROL_HEIGHT),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = t::SPACE_3;
+                    if t::accent_button(ui, "Save settings").clicked() {
+                        self.save_settings();
                     }
-                    ui.label(
-                        RichText::new(
-                            "Slides in when the pointer touches the left edge. The top-bar button then pins it open.",
-                        )
-                        .size(11.0)
-                        .color(t::dim_2()),
-                    );
-                    ui.add_space(8.0);
-                    let mut zoom = self.settings.watch_zoom;
-                    if ui
-                        .checkbox(&mut zoom, "Expand the thumbnail into the player")
-                        .changed()
-                    {
-                        self.settings.watch_zoom = zoom;
-                        self.watch_zoom = zoom;
-                        if !zoom {
-                            self.opening = None;
-                            self.closing = None;
-                        }
-                        let _ = self.with_db(|conn| {
-                            db::set_setting(conn, "watch_zoom", if zoom { "1" } else { "0" })
-                        });
+                    ui.label(note());
+                },
+            );
+        } else if note_below {
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| ui.label(note()));
+        }
+    }
+
+    /// The Playback card.
+    fn playback_card(&mut self, ui: &mut Ui) {
+        settings_card(ui, |ui| {
+            ui.label(RichText::new("Playback").font(t::semibold(15.0)));
+            ui.label(
+                RichText::new(
+                    "Choose whether video is drawn inside RustTube or opened in a separate mpv window.",
+                )
+                .size(12.0)
+                .color(t::dim_2()),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = t::SPACE_1;
+                for (value, label) in [("embedded", "Inside RustTube"), ("mpv", "Separate MPV window")] {
+                    if settings_tab_chip(ui, self.settings.playback == value, label).clicked() {
+                        self.settings.playback = value.to_string();
                     }
-                    ui.label(
-                        RichText::new(
-                            "Opening a video grows the thumbnail you clicked into the player instead of cutting.",
-                        )
-                        .size(11.0)
-                        .color(t::dim_2()),
-                    );
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("Animation speed").size(12.0).color(t::dim()));
-                    ui.horizontal(|ui| {
-                        for (preset, label) in
-                            [("slow", "Slow"), ("normal", "Normal"), ("fast", "Fast")]
-                        {
-                            let selected = self.settings.anim_speed == preset;
-                            if ui.selectable_label(selected, label).clicked() && !selected {
-                                self.set_anim_speed(preset);
-                            }
-                        }
-                        if self.settings.anim_speed != "normal"
-                            && t::quiet_button(ui, "Reset").clicked()
-                        {
-                            self.set_anim_speed("normal");
-                        }
-                    });
-                    ui.label(
-                        RichText::new(
-                            "Controls the sidebar slide and the video open/close transitions. Normal is the default.",
-                        )
-                        .size(11.0)
-                        .color(t::dim_2()),
-                    );
-                });
-
-                ui.add_space(14.0);
-
-                // Video source
-                t::card_frame().show(ui, |ui| {
-                    ui.label(RichText::new("Video source").size(14.5).strong());
-                    ui.label(
-                        RichText::new(
-                            "Metadata comes from Invidious or Piped instances. Playback goes through mpv and yt-dlp.",
-                        )
-                        .size(11.8)
-                        .color(t::dim_2()),
-                    );
-                    ui.add_space(10.0);
-                    ui.label(RichText::new("Instance URL").size(12.0).color(t::dim()));
-                    let width = ui.available_width();
+                }
+            });
+            if self.settings.playback == "embedded" {
+                ui.add_space(8.0);
+                t::checkbox(ui, 
+                    &mut self.settings.wide_player,
+                    "Full-width player (hide Up next)",
+                );
+                ui.label(
+                    RichText::new(
+                        "Stretch the built-in player across the page and hide the Up next rail.",
+                    )
+                    .size(11.0)
+                    .color(t::dim_2()),
+                );
+            }
+            ui.add_space(10.0);
+            ui.label(RichText::new("Default playback speed").size(12.0).color(t::dim()));
+            let mut speed = self.settings.playback_speed;
+            // The rail rests in the line colour (see view_settings); the part
+            // up to the handle is filled with the accent.
+            let changed = ui
+                .scope(|ui| {
+                    t::slider_style(ui);
+                    ui.spacing_mut().slider_width = 260.0;
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.settings.api_base)
-                            .hint_text("Automatic (recommended)")
-                            .desired_width(width),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "Currently answering: {}",
-                            if self.settings.api_current.is_empty() {
-                                "not contacted yet"
-                            } else {
-                                &self.settings.api_current
-                            }
-                        ))
-                        .size(11.0)
-                        .color(t::dim_2()),
-                    );
-
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new("Trending region").size(12.0).color(t::dim()));
-                            egui::ComboBox::from_id_salt("region")
-                                .selected_text(self.settings.region.clone())
-                                .show_ui(ui, |ui| {
-                                    for region in REGIONS {
-                                        ui.selectable_value(
-                                            &mut self.settings.region,
-                                            region.to_string(),
-                                            region,
-                                        );
-                                    }
-                                });
-                        });
-                        ui.add_space(18.0);
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new("Watch history").size(12.0).color(t::dim()));
-                            ui.checkbox(
-                                &mut self.settings.history_enabled,
-                                "Record history and watch time",
-                            );
-                        });
-                    });
-                });
-
-                ui.add_space(14.0);
-
-                // SponsorBlock
-                t::card_frame().show(ui, |ui| {
-                    ui.label(RichText::new("SponsorBlock").size(14.5).strong());
-                    ui.label(
-                        RichText::new(
-                            "Optional and off by default. When enabled, RustTube asks sponsor.ink which parts of the current video are sponsor segments and jumps over them. Only the video ID and the chosen categories are sent — no account, history or watch position.",
-                        )
-                        .size(11.8)
-                        .color(t::dim_2()),
-                    );
-                    ui.add_space(10.0);
-                    ui.checkbox(
-                        &mut self.settings.sponsor_enabled,
-                        "Skip sponsor segments automatically",
-                    );
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new("Categories to skip")
-                            .size(12.0)
-                            .color(t::dim()),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.settings.sponsor_categories)
-                            .hint_text("sponsor,selfpromo,intro,outro")
-                            .desired_width(ui.available_width()),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "Comma separated. Common values: sponsor, selfpromo, intro, outro, interaction, filler. Only “skip” segments are used; mute and highlight segments are left alone.",
-                        )
-                        .size(11.0)
-                        .color(t::dim_2()),
-                    );
-                });
-
-                ui.add_space(14.0);
-
-                // AI summaries
-                t::card_frame().show(ui, |ui| {
-                    ui.label(RichText::new("AI summaries").size(14.5).strong());
-                    ui.label(
-                        RichText::new(
-                            "Off by default. When you press Summarize, RustTube sends the video's caption text, title and channel name to the endpoint below. Nothing is sent automatically, and summaries are cached locally.",
-                        )
-                        .size(11.8)
-                        .color(t::dim_2()),
-                    );
-                    ui.add_space(10.0);
-                    ui.checkbox(&mut self.settings.ai_enabled, "Enable AI summaries");
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("Endpoint").size(12.0).color(t::dim()));
-                    let width = ui.available_width();
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.settings.ai_endpoint)
-                            .hint_text("https://api.openai.com/v1")
-                            .desired_width(width),
-                    );
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new("Model").size(12.0).color(t::dim()));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.settings.ai_model)
-                                    .hint_text("gpt-4o-mini")
-                                    .desired_width(220.0),
-                            );
-                        });
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new("API key").size(12.0).color(t::dim()));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.settings.ai_key)
-                                    .password(true)
-                                    .hint_text(if self.settings.has_ai_key {
-                                        "Stored — leave blank to keep"
-                                    } else {
-                                        "sk-…"
-                                    })
-                                    .desired_width(280.0),
-                            );
-                        });
-                    });
-                    ui.label(
-                        RichText::new(
-                            "Stored locally in RustTube's database, never in the synced file. Any OpenAI-compatible API works, including a local server.",
-                        )
-                        .size(11.0)
-                        .color(t::dim_2()),
-                    );
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if t::quiet_button(ui, "Test connection").clicked() {
-                            self.test_ai_connection();
-                        }
-                        match &self.ai_test {
-                            Load::Idle => {
-                                ui.label(
-                                    RichText::new("Sends one short prompt using the key you entered or saved.")
-                                        .size(11.0)
-                                        .color(t::dim_2()),
-                                );
-                            }
-                            Load::Loading => {
-                                ui.spinner();
-                                ui.label(
-                                    RichText::new("Contacting the endpoint…")
-                                        .size(11.0)
-                                        .color(t::dim_2()),
-                                );
-                            }
-                            Load::Ready(reply) => {
-                                ui.label(
-                                    RichText::new(format!("Connected — replied “{reply}”"))
-                                        .size(11.0)
-                                        .color(t::dim()),
-                                );
-                            }
-                            Load::Failed(err) => {
-                                ui.label(
-                                    RichText::new(err).size(11.0).color(t::DANGER),
-                                );
-                            }
-                        }
-                    });
-                });
-
-                ui.add_space(14.0);
-
-                // Sync
-                t::card_frame().show(ui, |ui| {
-                    ui.label(RichText::new("Cross-device sync").size(14.5).strong());
-                    ui.label(
-                        RichText::new(
-                            "Subscriptions, history, watch time, saved videos, playlists and settings are written as one JSON snapshot into storage you control. No account, no server in the middle.",
-                        )
-                        .size(11.8)
-                        .color(t::dim_2()),
-                    );
-                    ui.add_space(12.0);
-
-                    ui.horizontal(|ui| {
-                        for (value, label) in [
-                            ("off", "Off"),
-                            ("cloud", "Cloud account"),
-                            ("folder", "Folder"),
-                            ("rclone", "rclone"),
-                            ("webdav", "WebDAV"),
-                        ] {
+                        egui::Slider::new(&mut speed, 0.25..=4.0)
+                            .suffix("×")
+                            .fixed_decimals(2)
+                            .trailing_fill(true),
+                    )
+                    .changed()
+                })
+                .inner;
+            if changed {
+                self.settings.playback_speed = speed;
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Default quality").size(12.0).color(t::dim()),
+                );
+                let mut quality =
+                    Quality::from_setting(&self.settings.quality);
+                egui::ComboBox::from_id_salt("settings-quality")
+                    .selected_text(quality.label())
+                    .width(130.0)
+                    .show_ui(ui, |ui| {
+                        t::neutral_choices(ui);
+                        for option in Quality::ALL {
                             ui.selectable_value(
-                                &mut self.settings.sync_mode,
-                                value.to_string(),
-                                label,
+                                &mut quality,
+                                option,
+                                option.label(),
                             );
                         }
                     });
-                    ui.add_space(10.0);
+                self.settings.quality = quality.setting().to_string();
+            });
+            ui.add_space(8.0);
+            t::checkbox(ui, 
+                &mut self.settings.previews,
+                "Enable thumbnail previews",
+            );
+            ui.label(
+                RichText::new(
+                    "Hover a thumbnail to play a short muted preview after a moment.",
+                )
+                .size(11.0)
+                .color(t::dim_2()),
+            );
+            ui.add_space(8.0);
+            self.streamlink_setting(ui);
+            ui.add_space(8.0);
+            self.hardware_decoding_setting(ui);
+            ui.add_space(8.0);
+            self.away_picture_setting(ui);
+            if self.settings.playback == "mpv" {
+                ui.add_space(8.0);
+                ui.label(RichText::new("mpv executable").size(12.0).color(t::dim()));
+                let width = ui.available_width();
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.mpv_path).margin(t::FIELD_MARGIN)
+                        .hint_text("Automatic (recommended)")
+                        .desired_width(width),
+                );
+                ui.label(
+                    RichText::new(
+                        "Requires mpv. Leave blank to use a bundled mpv, a Homebrew install, or mpv on PATH. History and resume time still update while MPV plays.",
+                    )
+                    .size(11.0)
+                    .color(t::dim_2()),
+                );
+            }
+        });
+    }
 
-                    if self.settings.sync_mode == "cloud" {
-                        // List every client RustTube knows. The ones whose
-                        // desktop app is not signed in on this machine stay
-                        // visibly disabled, so they read as "not installed"
-                        // rather than as a build that lacks them.
-                        let clouds = sync::detect_clouds();
-                        ui.label(
-                            RichText::new(
-                                "RustTube writes into the folder a signed-in desktop client already syncs, so only installed clients can be picked here. Folder and WebDAV below work with anything else.",
-                            )
-                            .size(11.8)
+    /// The Interface card.
+    fn interface_card(&mut self, ui: &mut Ui) {
+        settings_card(ui, |ui| {
+            ui.label(RichText::new("Interface").font(t::semibold(15.0)));
+            ui.label(
+                RichText::new("Small behaviours that change how the app feels.")
+                    .size(12.0)
+                    .color(t::dim_2()),
+            );
+            ui.add_space(10.0);
+            t::checkbox(ui, 
+                &mut self.settings.gamepad_enabled,
+                "Enable gamepad controls",
+            );
+            ui.label(
+                RichText::new(
+                    "A, B, X and the D-pad drive playback while a video is open. Applied when you save.",
+                )
+                .size(11.0)
+                .color(t::dim_2()),
+            );
+            ui.add_space(12.0);
+            ui.label(RichText::new("Color theme").size(12.0).color(t::dim()));
+            let mut appearance = self.settings.appearance;
+            // Debug aid for captures: `RUSTTUBE_SHOT_MENU=appearance` shows
+            // the list open, with its chosen entry.
+            if self.shot_menu("appearance") {
+                // The id egui gives the box's list: its salt is an `Id`.
+                let combo = ui.make_persistent_id(egui::Id::new("appearance"));
+                egui::Popup::open_id(ui.ctx(), combo.with("popup"));
+            }
+            egui::ComboBox::from_id_salt("appearance").selected_text(appearance.label()).show_ui(ui, |ui| {
+                t::neutral_choices(ui);
+                for choice in t::Appearance::ALL {
+                    ui.selectable_value(&mut appearance, choice, choice.label());
+                }
+            });
+            if appearance != self.settings.appearance {
+                if self.with_db(|conn| db::set_setting(conn, "appearance", appearance.key()).is_ok()) == Some(true) {
+                    self.settings.appearance = appearance;
+                    appearance.apply(ui.ctx());
+                } else {
+                    self.toast("Could not save the color theme");
+                }
+            }
+            ui.add_space(10.0);
+            ui.label(RichText::new("Icon skin").size(12.0).color(t::dim()));
+            let current_skin = if self.settings.icon_skin.is_empty() {
+                "RustTube (built-in)".to_string()
+            } else if self.settings.icon_skin == t::SF_SYMBOLS_ID {
+                t::SF_SYMBOLS_NAME.to_string()
+            } else {
+                self.skins
+                    .iter()
+                    .find(|skin| skin.id == self.settings.icon_skin)
+                    .map(|skin| skin.name.clone())
+                    .unwrap_or_else(|| {
+                        format!("{} (missing)", self.settings.icon_skin)
+                    })
+            };
+            let mut chosen = self.settings.icon_skin.clone();
+            egui::ComboBox::from_id_salt("icon_skin")
+                .width(190.0)
+                .selected_text(current_skin)
+                .show_ui(ui, |ui| {
+                    t::neutral_choices(ui);
+                    ui.selectable_value(
+                        &mut chosen,
+                        String::new(),
+                        "RustTube (built-in)",
+                    );
+                    #[cfg(target_os = "macos")]
+                    ui.selectable_value(
+                        &mut chosen,
+                        t::SF_SYMBOLS_ID.to_string(),
+                        t::SF_SYMBOLS_NAME,
+                    );
+                    for skin in &self.skins {
+                        ui.selectable_value(
+                            &mut chosen,
+                            skin.id.clone(),
+                            skin.name.as_str(),
+                        );
+                    }
+                });
+            if chosen != self.settings.icon_skin {
+                self.settings.icon_skin = chosen;
+                let skin_id = self.settings.icon_skin.clone();
+                let _ = self.with_db(|conn| {
+                    db::set_setting(conn, "icon_skin", &skin_id)
+                });
+                self.apply_icon_skin(ui.ctx(), true);
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if t::quiet_button(ui, "Rescan skins").clicked() {
+                    self.skins = t::scan_skins(&skins_dir());
+                    self.apply_icon_skin(ui.ctx(), true);
+                }
+                let path = skins_dir().display().to_string();
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("Folder: {path}"))
+                            .size(11.0)
                             .color(t::dim_2()),
-                        );
-                        ui.add_space(8.0);
-                        let mut chosen: Option<String> = None;
-                        ui.horizontal_wrapped(|ui| {
-                            for (key, label) in sync::supported_clouds() {
-                                let mount = clouds.iter().find(|cloud| cloud.key == key);
-                                let active = self.settings.sync_cloud == key;
-                                let button = ui.add_enabled(
-                                    mount.is_some(),
-                                    egui::Button::new(
-                                        RichText::new(label).size(11.5).color(if active {
-                                            t::text()
-                                        } else if mount.is_some() {
-                                            t::dim()
-                                        } else {
-                                            t::dim_2()
-                                        }),
-                                    )
-                                    .fill(if active { t::panel_2() } else { Color32::TRANSPARENT })
-                                    .stroke(Stroke::new(
-                                        1.0_f32,
-                                        if active { t::accent() } else { t::line() },
-                                    ))
-                                    .corner_radius(CornerRadius::same(t::RADIUS)),
-                                );
-                                let hint = match mount {
-                                    Some(cloud) => cloud.path.display().to_string(),
-                                    None => format!(
-                                        "Install {label} and sign in to its desktop app, then reopen this page."
-                                    ),
-                                };
-                                if button
-                                    .on_hover_text(hint)
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    chosen = Some(key.to_string());
-                                }
-                            }
-                        });
-                        if let Some(key) = chosen {
-                            self.settings.sync_cloud = key;
-                            self.settings.sync_auto = true;
-                            self.save_settings();
-                            self.sync_now();
-                        }
-                        if let Some(path) = sync::cloud_folder(&self.settings.sync_cloud) {
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(path.display().to_string())
-                                    .size(11.0)
-                                    .color(t::dim_2()),
-                            );
-                        }
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(path);
+            });
+            ui.label(
+                RichText::new(
+                    "Optional. A folder skin, or the system SF Symbols on macOS; nothing leaves this machine.",
+                )
+                .size(11.0)
+                .color(t::dim_2()),
+            );
+            ui.add_space(12.0);
+            let mut hover = self.settings.sidebar_hover;
+            if t::checkbox(ui, &mut hover, "Reveal the sidebar on hover").changed() {
+                self.settings.sidebar_hover = hover;
+                self.sidebar_hover = hover;
+                if !hover {
+                    self.sidebar_reveal = if self.sidebar_visible { 1.0 } else { 0.0 };
+                }
+                let _ = self.with_db(|conn| {
+                    db::set_setting(conn, "sidebar_hover", if hover { "1" } else { "0" })
+                });
+            }
+            ui.label(
+                RichText::new(
+                    "Slides in when the pointer touches the left edge. The top-bar button then pins it open.",
+                )
+                .size(11.0)
+                .color(t::dim_2()),
+            );
+            ui.add_space(8.0);
+            let mut pinned = self.settings.top_bar_pinned;
+            if t::checkbox(ui, &mut pinned, "Keep the top bar and window buttons pinned")
+                .changed()
+            {
+                self.settings.top_bar_pinned = pinned;
+                self.set_top_bar_pinned(pinned);
+                let _ = self.with_db(|conn| {
+                    db::set_setting(conn, "top_bar_pinned", if pinned { "1" } else { "0" })
+                });
+            }
+            ui.label(
+                RichText::new(
+                    "Off, they hide until the pointer touches the top edge of the window.",
+                )
+                .size(11.0)
+                .color(t::dim_2()),
+            );
+            ui.add_space(8.0);
+            let mut zoom = self.settings.watch_zoom;
+            if t::checkbox(ui, &mut zoom, "Expand the thumbnail into the player")
+                .changed()
+            {
+                self.settings.watch_zoom = zoom;
+                self.watch_zoom = zoom;
+                if !zoom {
+                    self.opening = None;
+                    self.closing = None;
+                }
+                let _ = self.with_db(|conn| {
+                    db::set_setting(conn, "watch_zoom", if zoom { "1" } else { "0" })
+                });
+            }
+            ui.label(
+                RichText::new(
+                    "Opening a video grows the thumbnail you clicked into the player instead of cutting.",
+                )
+                .size(11.0)
+                .color(t::dim_2()),
+            );
+            ui.add_space(12.0);
+            ui.label(RichText::new("Animation speed").size(12.0).color(t::dim()));
+            ui.horizontal(|ui| {
+                for (preset, label) in
+                    [("slow", "Slow"), ("normal", "Normal"), ("fast", "Fast"), ("off", "Off")]
+                {
+                    let selected = self.settings.anim_speed == preset;
+                    if settings_tab_chip(ui, selected, label).clicked() && !selected {
+                        self.set_anim_speed(preset);
                     }
+                }
+                if self.settings.anim_speed != "normal"
+                    && t::quiet_button(ui, "Reset").clicked()
+                {
+                    self.set_anim_speed("normal");
+                }
+            });
+            ui.label(
+                RichText::new(
+                    "Controls the sidebar slide, the video open/close transitions and the mini player. Off moves everything at once. Normal is the default.",
+                )
+                .size(11.0)
+                .color(t::dim_2()),
+            );
+        });
+    }
 
-                    if self.settings.sync_mode == "folder" {
-                        ui.label(
-                            RichText::new("Folder kept in sync by iCloud Drive, OneDrive, Dropbox…")
-                                .size(12.0)
-                                .color(t::dim()),
-                        );
-                        let width = ui.available_width();
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.settings.sync_folder)
-                                .hint_text("~/Library/Mobile Documents/com~apple~CloudDocs/RustTube")
-                                .desired_width(width),
-                        );
-                        let presets = sync::presets();
-                        if !presets.is_empty() {
-                            ui.horizontal_wrapped(|ui| {
-                                for preset in presets {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(preset.label).size(11.5).color(t::dim()),
-                                            )
-                                            .fill(Color32::TRANSPARENT)
-                                            .stroke(Stroke::new(1.0_f32, t::line()))
-                                            .corner_radius(CornerRadius::same(t::RADIUS)),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .clicked()
-                                    {
-                                        self.settings.sync_folder = preset.path;
-                                    }
-                                }
-                            });
-                        }
+    /// The Watch history card.
+    fn watch_history_card(&mut self, ui: &mut Ui) {
+        settings_card(ui, |ui| {
+            ui.label(RichText::new("Watch history").font(t::semibold(15.0)));
+            ui.add_space(10.0);
+            t::checkbox(ui, 
+                &mut self.settings.history_enabled,
+                "Record history and watch time",
+            );
+        });
+    }
+
+    /// The SponsorBlock card.
+    fn sponsorblock_card(&mut self, ui: &mut Ui) {
+        settings_card(ui, |ui| {
+            ui.label(RichText::new("SponsorBlock").font(t::semibold(15.0)));
+            ui.label(
+                RichText::new(
+                    "On unless you turn it off. RustTube asks SponsorBlock (sponsor.ajay.app) which parts of the current video are sponsor segments and jumps over them. The request carries the chosen categories and four characters of a hash of the video ID, not the ID itself — no account, history or watch position.",
+                )
+                .size(12.0)
+                .color(t::dim_2()),
+            );
+            ui.add_space(10.0);
+            t::checkbox(ui, 
+                &mut self.settings.sponsor_enabled,
+                "Skip sponsor segments automatically",
+            );
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("Categories to skip")
+                    .size(12.0)
+                    .color(t::dim()),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.settings.sponsor_categories).margin(t::FIELD_MARGIN)
+                    .hint_text("sponsor,selfpromo,intro,outro")
+                    .desired_width(ui.available_width()),
+            );
+            ui.label(
+                RichText::new(
+                    "Comma separated. Common values: sponsor, selfpromo, intro, outro, interaction, filler. Only “skip” segments are used; mute and highlight segments are left alone.",
+                )
+                .size(11.0)
+                .color(t::dim_2()),
+            );
+        });
+    }
+
+    /// The AI summaries card.
+    fn ai_card(&mut self, ui: &mut Ui) {
+        settings_card(ui, |ui| {
+            ui.label(RichText::new("AI summaries").font(t::semibold(15.0)));
+            ui.label(
+                RichText::new(
+                    "Off by default. When you press Summarize, RustTube sends the video's caption text, title and channel name to the provider below. Nothing is sent automatically, and summaries are cached locally.",
+                )
+                .size(12.0)
+                .color(t::dim_2()),
+            );
+            ui.add_space(10.0);
+            t::checkbox(ui, &mut self.settings.ai_enabled, "Enable AI summaries");
+            ui.add_space(8.0);
+            let provider = self.settings.ai_provider;
+            ui.label(RichText::new("Provider").size(12.0).color(t::dim()));
+            let mut chosen = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                for option in crate::summary::Provider::ALL {
+                    if t::choice_chip(ui, option == provider, option.label()).clicked() && option != provider {
+                        chosen = Some(option);
                     }
-
-                    if self.settings.sync_mode == "webdav" {
-                        ui.label(RichText::new("WebDAV address").size(12.0).color(t::dim()));
-                        let width = ui.available_width();
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.settings.webdav_url)
-                                .hint_text("https://cloud.example.com/remote.php/dav/files/you/RustTube")
-                                .desired_width(width),
-                        );
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new("Username").size(12.0).color(t::dim()));
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.settings.webdav_user)
-                                        .desired_width(240.0),
-                                );
-                            });
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new("Password").size(12.0).color(t::dim()));
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.settings.webdav_pass)
-                                        .password(true)
-                                        .hint_text(if self.settings.has_password {
-                                            "Stored — leave blank to keep"
-                                        } else {
-                                            "App password"
-                                        })
-                                        .desired_width(240.0),
-                                );
-                            });
-                        });
+                }
+            });
+            if let Some(option) = chosen {
+                self.select_ai_provider(option);
+            }
+            let provider = self.settings.ai_provider;
+            ui.add_space(8.0);
+            ui.label(RichText::new("Endpoint").size(12.0).color(t::dim()));
+            match provider.endpoint() {
+                // A named provider's address is fixed, so it is shown, not typed.
+                Some(endpoint) => {
+                    ui.label(RichText::new(endpoint).size(13.0).color(t::dim_2()));
+                }
+                None => {
+                    let width = ui.available_width();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings.ai_endpoint).margin(t::FIELD_MARGIN)
+                            .hint_text("http://localhost:11434/v1")
+                            .desired_width(width),
+                    );
+                }
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Model").size(12.0).color(t::dim()));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings.ai_model).margin(t::FIELD_MARGIN)
+                            .hint_text(provider.default_model())
+                            .desired_width(220.0),
+                    );
+                });
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("API key").size(12.0).color(t::dim()));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings.ai_key).margin(t::FIELD_MARGIN)
+                            .password(true)
+                            .hint_text(if self.settings.has_ai_key {
+                                "Stored — leave blank to keep"
+                            } else {
+                                provider.key_hint()
+                            })
+                            .desired_width(280.0),
+                    );
+                });
+            });
+            ui.add_space(2.0);
+            ui.label(RichText::new(provider.key_note()).size(11.0).color(t::dim_2()));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if t::quiet_button(ui, "Test connection").clicked() {
+                    self.test_ai_connection();
+                }
+                match &self.ai_test {
+                    Load::Idle => {
                         ui.label(
-                            RichText::new("Stored locally in RustTube's database, never in the synced file.")
+                            RichText::new("Sends one short prompt using the key you entered or saved.")
                                 .size(11.0)
                                 .color(t::dim_2()),
                         );
                     }
-
-                    if self.settings.sync_mode == "rclone" {
-                        ui.label(RichText::new("rclone remote").size(12.0).color(t::dim()));
-                        if !self.settings.rclone_remotes.is_empty() {
-                            let remotes = self.settings.rclone_remotes.clone();
-                            let current = self.settings.sync_rclone.clone();
-                            let mut chosen: Option<String> = None;
-                            ui.horizontal_wrapped(|ui| {
-                                for name in remotes {
-                                    let path = format!("{name}:RustTube");
-                                    let active = current == path;
-                                    let button = ui.add(
-                                        egui::Button::new(
-                                            RichText::new(&name).size(11.5).color(if active {
-                                                t::text()
-                                            } else {
-                                                t::dim()
-                                            }),
-                                        )
-                                        .fill(if active { t::panel_2() } else { Color32::TRANSPARENT })
-                                        .stroke(Stroke::new(
-                                            1.0_f32,
-                                            if active { t::accent() } else { t::line() },
-                                        ))
-                                        .corner_radius(CornerRadius::same(t::RADIUS)),
-                                    );
-                                    if button
-                                        .on_hover_text(format!("Keep the snapshot in {path}"))
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .clicked()
-                                    {
-                                        chosen = Some(path);
-                                    }
-                                }
-                            });
-                            if let Some(path) = chosen {
-                                self.settings.sync_rclone = path;
-                                self.save_settings();
-                                self.sync_now();
-                            }
-                        }
-                        let width = ui.available_width();
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.settings.sync_rclone)
-                                .hint_text("mega:RustTube")
-                                .desired_width(width),
-                        );
+                    Load::Loading => {
+                        t::spinner(ui);
                         ui.label(
-                            RichText::new(
-                                "One-time setup per machine: run the wizard, choose a new remote, name it mega, pick MEGA, then enter your email, password and 2FA code. RustTube writes rusttube-sync.json into that remote.",
-                            )
+                            RichText::new("Contacting the endpoint…")
+                                .size(11.0)
+                                .color(t::dim_2()),
+                        );
+                    }
+                    Load::Ready(reply) => {
+                        ui.label(
+                            RichText::new(format!("Connected — replied “{reply}”"))
+                                .size(11.0)
+                                .color(t::dim()),
+                        );
+                    }
+                    Load::Failed(err) => {
+                        ui.label(
+                            RichText::new(err).size(11.0).color(t::DANGER),
+                        );
+                    }
+                }
+            });
+        });
+    }
+
+    /// The Cross-device sync card.
+    fn sync_card(&mut self, ui: &mut Ui) {
+        settings_card(ui, |ui| {
+            ui.label(RichText::new("Cross-device sync").font(t::semibold(15.0)));
+            ui.label(
+                RichText::new(
+                    "Subscriptions, history, watch time, saved videos, playlists and settings are written as one JSON snapshot into storage you control. No account, no server in the middle.",
+                )
+                .size(12.0)
+                .color(t::dim_2()),
+            );
+            ui.add_space(12.0);
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = t::SPACE_1;
+                for (value, label) in [
+                    ("off", "Off"),
+                    ("cloud", "Cloud account"),
+                    ("folder", "Folder"),
+                    ("rclone", "rclone"),
+                    ("webdav", "WebDAV"),
+                ] {
+                    if settings_tab_chip(ui, self.settings.sync_mode == value, label).clicked() {
+                        self.settings.sync_mode = value.to_string();
+                    }
+                }
+            });
+            ui.add_space(10.0);
+
+            if self.settings.sync_mode == "cloud" {
+                // List every client RustTube knows. The ones whose
+                // desktop app is not signed in on this machine stay
+                // visibly disabled, so they read as "not installed"
+                // rather than as a build that lacks them.
+                let clouds = sync::detect_clouds();
+                ui.label(
+                    RichText::new(
+                        "RustTube writes into the folder a signed-in desktop client already syncs, so only installed clients can be picked here. Folder and WebDAV below work with anything else.",
+                    )
+                    .size(12.0)
+                    .color(t::dim_2()),
+                );
+                ui.add_space(8.0);
+                let mut chosen: Option<String> = None;
+                ui.horizontal_wrapped(|ui| {
+                    for (key, label) in sync::supported_clouds() {
+                        let mount = clouds.iter().find(|cloud| cloud.key == key);
+                        let active = self.settings.sync_cloud == key;
+                        let button = ui
+                            .add_enabled_ui(mount.is_some(), |ui| t::chip(ui, active, label, 12.0, 28.0))
+                            .inner;
+                        let hint = match mount {
+                            Some(cloud) => cloud.path.display().to_string(),
+                            None => format!(
+                                "Install {label} and sign in to its desktop app, then reopen this page."
+                            ),
+                        };
+                        if button
+                            .on_hover_text(hint)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            chosen = Some(key.to_string());
+                        }
+                    }
+                });
+                if let Some(key) = chosen {
+                    self.settings.sync_cloud = key;
+                    self.settings.sync_auto = true;
+                    self.save_settings();
+                    self.sync_now();
+                }
+                if let Some(path) = sync::cloud_folder(&self.settings.sync_cloud) {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(path.display().to_string())
                             .size(11.0)
                             .color(t::dim_2()),
-                        );
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            if t::quiet_button(ui, "Set up in Terminal").clicked() {
-                                self.open_rclone_setup();
-                            }
-                            if t::quiet_button(ui, "Refresh").clicked() {
-                                self.settings.rclone_ok = sync::rclone_works();
-                                self.settings.rclone_remotes = sync::rclone_remotes();
-                                if self.settings.sync_rclone.trim().is_empty()
-                                    && self.settings.rclone_remotes.len() == 1
-                                {
-                                    if let Some(name) = self.settings.rclone_remotes.first().cloned() {
-                                        self.settings.sync_rclone = format!("{name}:RustTube");
-                                    }
-                                }
-                            }
-                            let binary = sync::rclone_binary();
-                            ui.label(
-                                RichText::new(if self.settings.rclone_ok {
-                                    format!("rclone found at {}", binary.display())
-                                } else {
-                                    format!("rclone not found at {}", binary.display())
-                                })
-                                .size(11.0)
-                                .color(if self.settings.rclone_ok { t::dim_2() } else { t::DANGER }),
-                            );
-                        });
-                    }
+                    );
+                }
+            }
 
-                    ui.add_space(8.0);
-                    ui.checkbox(&mut self.settings.sync_auto, "Sync automatically");
-
-                    ui.add_space(6.0);
-                    let (state, color, tick) = self.sync_state();
-                    let detail = if !self.sync_status.last_error.is_empty() {
-                        self.sync_status.last_error.clone()
-                    } else if self.sync_status.last_at > 0 {
-                        format!(
-                            "Last synced {} · {}",
-                            t::format_relative(self.sync_status.last_at),
-                            self.sync_status.target
-                        )
-                    } else if self.sync_status.enabled {
-                        format!("Through {}", self.sync_status.target)
-                    } else if self.sync_status.mode.is_empty() || self.sync_status.mode == "off" {
-                        "Everything stays on this device.".to_string()
-                    } else {
-                        self.sync_status.target.clone()
-                    };
+            if self.settings.sync_mode == "folder" {
+                ui.label(
+                    RichText::new("Folder kept in sync by iCloud Drive, OneDrive, Dropbox…")
+                        .size(12.0)
+                        .color(t::dim()),
+                );
+                let width = ui.available_width();
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.sync_folder).margin(t::FIELD_MARGIN)
+                        .hint_text("~/Library/Mobile Documents/com~apple~CloudDocs/RustTube")
+                        .desired_width(width),
+                );
+                let presets = sync::presets();
+                if !presets.is_empty() {
                     ui.horizontal_wrapped(|ui| {
-                        Self::sync_state_icon(ui, tick, color);
-                        ui.label(RichText::new(state).size(11.5).strong().color(color));
-                        ui.label(RichText::new(detail).size(11.5).color(t::dim_2()));
+                        for preset in presets {
+                            if t::button(ui, t::Kind::Quiet, &preset.label, 12.0, Vec2::new(0.0, 28.0)).clicked() {
+                                self.settings.sync_folder = preset.path;
+                            }
+                        }
                     });
+                }
+            }
 
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if t::accent_button(ui, "Save settings").clicked() {
-                            self.save_settings();
-                        }
-                        if t::quiet_button(ui, if self.sync_busy { "Syncing…" } else { "Sync now" })
-                            .clicked()
-                            && !self.sync_busy
-                        {
-                            self.sync_now();
-                        }
+            if self.settings.sync_mode == "webdav" {
+                ui.label(RichText::new("WebDAV address").size(12.0).color(t::dim()));
+                let width = ui.available_width();
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.webdav_url).margin(t::FIELD_MARGIN)
+                        .hint_text("https://cloud.example.com/remote.php/dav/files/you/RustTube")
+                        .desired_width(width),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Username").size(12.0).color(t::dim()));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.settings.webdav_user).margin(t::FIELD_MARGIN)
+                                .desired_width(240.0),
+                        );
+                    });
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Password").size(12.0).color(t::dim()));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.settings.webdav_pass).margin(t::FIELD_MARGIN)
+                                .password(true)
+                                .hint_text(if self.settings.has_password {
+                                    "Stored — leave blank to keep"
+                                } else {
+                                    "App password"
+                                })
+                                .desired_width(240.0),
+                        );
                     });
                 });
-
-                ui.add_space(14.0);
-
-                // Local data
-                t::card_frame().show(ui, |ui| {
-                    ui.label(RichText::new("Local data").size(14.5).strong());
-                    ui.add_space(6.0);
-                    for (label, value) in [
-                        ("Database", self.db_path.display().to_string()),
-                        ("Device ID", self.device.clone()),
-                        ("App version", update::current_version()),
-                    ] {
-                        ui.horizontal(|ui| {
-                            ui.add_sized(
-                                [110.0, 16.0],
-                                egui::Label::new(RichText::new(label).size(11.5).color(t::dim_2())),
-                            );
-                            ui.add(
-                                egui::Label::new(RichText::new(value).size(11.5).color(t::dim()))
-                                    .truncate(),
-                            );
-                        });
-                    }
-                    ui.add_space(10.0);
-                    let (status, color) = match &self.update {
-                        UpdateState::Idle => ("Updates are checked once a day.".to_string(), t::dim_2()),
-                        UpdateState::Checking => ("Checking for updates…".to_string(), t::dim()),
-                        UpdateState::Current => (
-                            format!("RustTube {} is the latest version.", update::current_version()),
-                            t::dim(),
-                        ),
-                        UpdateState::Available(release) => (
-                            format!("RustTube {} is available.", release.version),
-                            t::text(),
-                        ),
-                        UpdateState::Installing => ("Installing the update…".to_string(), t::dim()),
-                        UpdateState::Downloading => ("Downloading the update…".to_string(), t::dim()),
-                        UpdateState::Ready => ("Installed. Restarting…".to_string(), t::dim()),
-                        UpdateState::Downloaded(path) => (
-                            format!("Saved to {}", path.display()),
-                            t::dim(),
-                        ),
-                        UpdateState::Failed { err, .. } => (err.clone(), t::DANGER),
-                    };
-                    ui.label(RichText::new(status).size(11.5).color(color));
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        let busy = matches!(
-                            self.update,
-                            UpdateState::Checking | UpdateState::Installing | UpdateState::Downloading
-                        );
-                        let check = t::quiet_button(
-                            ui,
-                            if matches!(self.update, UpdateState::Checking) {
-                                "Checking…"
-                            } else {
-                                "Check for updates"
-                            },
-                        );
-                        if check.clicked() && !busy {
-                            self.check_updates();
-                        }
-                        if self.update.installable().is_some() {
-                            let label = if update::can_self_install() {
-                                "Update & restart"
-                            } else {
-                                "Download update"
-                            };
-                            if t::accent_button(ui, label).clicked() {
-                                self.install_update();
-                            }
-                        }
-                    });
-                    ui.add_space(6.0);
-                    ui.checkbox(
-                        &mut self.settings.auto_update,
-                        "Check for updates automatically",
-                    );
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(
-                            "Sync copies subscriptions, history, watch time, saved videos, playlists and UI/playback settings. Credentials and device-only state such as volume stay here.",
-                        )
+                ui.label(
+                    RichText::new("Stored locally in RustTube's database, never in the synced file.")
                         .size(11.0)
                         .color(t::dim_2()),
+                );
+            }
+
+            if self.settings.sync_mode == "rclone" {
+                ui.label(RichText::new("rclone remote").size(12.0).color(t::dim()));
+                if !self.settings.rclone_remotes.is_empty() {
+                    let remotes = self.settings.rclone_remotes.clone();
+                    let current = self.settings.sync_rclone.clone();
+                    let mut chosen: Option<String> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for name in remotes {
+                            let path = format!("{name}:RustTube");
+                            let active = current == path;
+                            let button = t::chip(ui, active, &name, 12.0, 28.0);
+                            if button
+                                .on_hover_text(format!("Keep the snapshot in {path}"))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                chosen = Some(path);
+                            }
+                        }
+                    });
+                    if let Some(path) = chosen {
+                        self.settings.sync_rclone = path;
+                        self.save_settings();
+                        self.sync_now();
+                    }
+                }
+                let width = ui.available_width();
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.sync_rclone).margin(t::FIELD_MARGIN)
+                        .hint_text("mega:RustTube")
+                        .desired_width(width),
+                );
+                ui.label(
+                    RichText::new(
+                        "One-time setup per machine: run the wizard, choose a new remote, name it mega, pick MEGA, then enter your email, password and 2FA code. RustTube writes rusttube-sync.json into that remote.",
+                    )
+                    .size(11.0)
+                    .color(t::dim_2()),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if t::quiet_button(ui, "Set up in Terminal").clicked() {
+                        self.open_rclone_setup();
+                    }
+                    if t::quiet_button(ui, "Refresh").clicked() {
+                        self.settings.rclone_ok = sync::rclone_works();
+                        self.settings.rclone_remotes = sync::rclone_remotes();
+                        if self.settings.sync_rclone.trim().is_empty()
+                            && self.settings.rclone_remotes.len() == 1
+                        {
+                            if let Some(name) = self.settings.rclone_remotes.first().cloned() {
+                                self.settings.sync_rclone = format!("{name}:RustTube");
+                            }
+                        }
+                    }
+                    let binary = sync::rclone_binary();
+                    ui.label(
+                        RichText::new(if self.settings.rclone_ok {
+                            format!("rclone found at {}", binary.display())
+                        } else {
+                            format!("rclone not found at {}", binary.display())
+                        })
+                        .size(11.0)
+                        .color(if self.settings.rclone_ok { t::dim_2() } else { t::DANGER }),
                     );
                 });
-            },
-        );
+            }
+
+            ui.add_space(8.0);
+            t::checkbox(ui, &mut self.settings.sync_auto, "Sync automatically");
+
+            ui.add_space(6.0);
+            let (state, color, tick) = self.sync_state();
+            let detail = if !self.sync_status.last_error.is_empty() {
+                self.sync_status.last_error.clone()
+            } else if self.sync_status.last_at > 0 {
+                format!(
+                    "Last synced {} · {}",
+                    t::format_relative(self.sync_status.last_at),
+                    self.sync_status.target
+                )
+            } else if self.sync_status.enabled {
+                format!("Through {}", self.sync_status.target)
+            } else if self.sync_status.mode.is_empty() || self.sync_status.mode == "off" {
+                "Everything stays on this device.".to_string()
+            } else {
+                self.sync_status.target.clone()
+            };
+            ui.horizontal_wrapped(|ui| {
+                Self::sync_state_icon(ui, tick, color);
+                ui.label(RichText::new(state).font(t::semibold(12.0)).color(color));
+                ui.label(RichText::new(detail).size(12.0).color(t::dim_2()));
+            });
+
+            ui.add_space(10.0);
+            // "Save settings" for the choices above is in the tab row.
+            ui.horizontal(|ui| {
+                if t::quiet_button(ui, if self.sync_busy { "Syncing…" } else { "Sync now" })
+                    .clicked()
+                    && !self.sync_busy
+                {
+                    self.sync_now();
+                }
+            });
+        });
+    }
+
+    /// The Library card. Its buttons act at once: nothing here waits for
+    /// "Save settings".
+    fn library_card(&mut self, ui: &mut Ui) {
+        settings_card(ui, |ui| {
+            ui.label(RichText::new("Library").font(t::semibold(15.0)));
+            ui.label(
+                RichText::new(
+                    "Bring your subscriptions over from YouTube: export “YouTube and YouTube Music” at takeout.google.com, then choose the zip or its subscriptions.csv. A library file holds your subscriptions, history, saved videos and playlists, to keep as a backup or move to another install.",
+                )
+                .size(12.0)
+                .color(t::dim_2()),
+            );
+            ui.add_space(10.0);
+            ui.add_enabled_ui(!self.library_busy, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (label, job) in [
+                        ("Import from Google Takeout…", LibraryJob::Takeout),
+                        ("Export library…", LibraryJob::Export),
+                        ("Import library…", LibraryJob::Import),
+                    ] {
+                        if t::quiet_button(ui, label).clicked() {
+                            self.start_library_job(job);
+                        }
+                    }
+                });
+            });
+            if let Some(note) = &self.library_note {
+                let (line, color) = match note {
+                    Ok(line) => (line, t::text()),
+                    Err(line) => (line, t::DANGER),
+                };
+                ui.add_space(6.0);
+                ui.label(RichText::new(line).size(12.0).color(color));
+            }
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(
+                    "Importing a library merges it with what is already here, and cannot bring back something deleted after the backup was made.",
+                )
+                .size(11.0)
+                .color(t::dim_2()),
+            );
+        });
+    }
+
+    /// The Local data card.
+    fn local_data_card(&mut self, ui: &mut Ui) {
+        settings_card(ui, |ui| {
+            ui.label(RichText::new("Local data").font(t::semibold(15.0)));
+            ui.add_space(6.0);
+            for (label, value) in [
+                ("Database", self.db_path.display().to_string()),
+                ("Device ID", self.device.clone()),
+                ("App version", update::current_version()),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [110.0, 16.0],
+                        egui::Label::new(RichText::new(label).size(12.0).color(t::dim_2())),
+                    );
+                    ui.add(
+                        egui::Label::new(RichText::new(value).size(12.0).color(t::dim()))
+                            .truncate(),
+                    );
+                });
+            }
+            ui.add_space(10.0);
+            let (status, color) = match &self.update {
+                UpdateState::Idle => ("Updates are checked once a day.".to_string(), t::dim_2()),
+                UpdateState::Checking => ("Checking for updates…".to_string(), t::dim()),
+                UpdateState::Current => (
+                    format!("RustTube {} is the latest version.", update::current_version()),
+                    t::dim(),
+                ),
+                UpdateState::Unpublished => (
+                    "GitHub shows no published release of RustTube, so this copy cannot tell whether it is the latest."
+                        .to_string(),
+                    t::dim(),
+                ),
+                UpdateState::Available(release) => (
+                    format!("RustTube {} is available.", release.version),
+                    t::text(),
+                ),
+                UpdateState::Installing => ("Installing the update…".to_string(), t::dim()),
+                UpdateState::Downloading => ("Downloading the update…".to_string(), t::dim()),
+                UpdateState::Ready => ("Installed. Restarting…".to_string(), t::dim()),
+                UpdateState::Downloaded(path) => (
+                    format!("Saved to {}", path.display()),
+                    t::dim(),
+                ),
+                UpdateState::Failed { err, .. } => (err.clone(), t::DANGER),
+            };
+            ui.label(RichText::new(status).size(12.0).color(color));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let busy = matches!(
+                    self.update,
+                    UpdateState::Checking | UpdateState::Installing | UpdateState::Downloading
+                );
+                let check = t::quiet_button(
+                    ui,
+                    if matches!(self.update, UpdateState::Checking) {
+                        "Checking…"
+                    } else {
+                        "Check for updates"
+                    },
+                );
+                if check.clicked() && !busy {
+                    self.check_updates();
+                }
+                if self.update.installable().is_some() {
+                    let label = if update::can_self_install() {
+                        "Update & restart"
+                    } else {
+                        "Download update"
+                    };
+                    if t::accent_button(ui, label).clicked() {
+                        self.install_update();
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            t::checkbox(ui, 
+                &mut self.settings.auto_update,
+                "Check for updates automatically",
+            );
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(
+                    "Sync copies subscriptions, history, watch time, saved videos, playlists and UI/playback settings. Credentials and device-only state such as volume stay here.",
+                )
+                .size(11.0)
+                .color(t::dim_2()),
+            );
+        });
     }
 
     // ------------------------------------------------------------------ shared
 
-    fn video_grid(&mut self, ui: &mut Ui, cards: Vec<VideoCard>) {
+    fn video_grid(&mut self, ui: &mut Ui, cards: &[VideoCard], grid: Grid) {
         if cards.is_empty() {
             return;
         }
+        let titled = self.views.grid_titles(grid);
         // Extraction takes 2.5-3s, which no hover can hide, so warm the first
         // tile as soon as its grid appears: it is the most likely click, and
         // resolving more than one at a time would just contend for CPU and
         // make that first tile slower.
-        if let Some(first) = cards.first() {
+        // A live card is skipped, as it is on hover.
+        if let Some(first) = cards.first().filter(|first| !first.live) {
             let height = self.player.quality.height();
             let key = format!("{}:{height}", first.id);
             if self.prefetch_top.as_deref() != Some(key.as_str()) {
                 self.prefetch_top = Some(key);
-                self.resolve(&first.id, height);
+                self.resolve(&first.id, height, stream::Intent::Prefetch);
             }
         }
         let available = ui.available_width();
@@ -7768,7 +12447,8 @@ impl App {
         let min_width = 232.0;
         let columns = (((available + gap) / (min_width + gap)).floor() as usize).max(1);
         let card_width = (available - gap * (columns.saturating_sub(1)) as f32) / columns as f32;
-        let row_height = card_width * 0.5625 + 58.0;
+        // The title line is 22 points of the 58 under the picture.
+        let row_height = card_width * 0.5625 + if titled { 58.0 } else { 36.0 };
 
         let mut index = 0;
         while index < cards.len() {
@@ -7784,8 +12464,8 @@ impl App {
                         Vec2::new(card_width, row_height),
                         Layout::top_down(Align::Min),
                         |ui| {
-                            if let Some(thumb) = self.card(ui, &card, card_width) {
-                                self.begin_open(card.id.clone(), thumb);
+                            if let Some(thumb) = self.card(ui, &card, card_width, titled) {
+                                self.begin_open(card.clone(), thumb);
                             }
                         },
                     );
@@ -7802,18 +12482,9 @@ impl App {
         {
             return;
         }
-        let (space, k, j, l, left, right, up, down, m, o, p, f, chapter, sleep) =
-            ctx.input(|input| {
+        self.transport_keys(ctx);
+        let (o, p, f, chapter, sleep) = ctx.input(|input| {
             (
-                input.key_pressed(egui::Key::Space),
-                input.key_pressed(egui::Key::K),
-                input.key_pressed(egui::Key::J),
-                input.key_pressed(egui::Key::L),
-                input.key_pressed(egui::Key::ArrowLeft),
-                input.key_pressed(egui::Key::ArrowRight),
-                input.key_pressed(egui::Key::ArrowUp),
-                input.key_pressed(egui::Key::ArrowDown),
-                input.key_pressed(egui::Key::M),
                 input.key_pressed(egui::Key::O),
                 input.key_pressed(egui::Key::P),
                 input.key_pressed(egui::Key::F),
@@ -7821,41 +12492,14 @@ impl App {
                 input.key_pressed(egui::Key::T),
             )
         });
-        if space || k {
-            self.player.toggle_pause();
-        }
-        let snapshot = self.player.snapshot();
-        let duration = snapshot.duration.max(0.0);
-        if j {
-            self.player.seek_to((snapshot.position - 10.0).max(0.0));
-        }
-        if l {
-            let limit = if duration > 0.0 { duration } else { f64::MAX };
-            self.player.seek_to((snapshot.position + 10.0).min(limit));
-        }
-        if left {
-            self.player.seek_to((snapshot.position - 5.0).max(0.0));
-        }
-        if right {
-            let limit = if duration > 0.0 { duration } else { f64::MAX };
-            self.player.seek_to((snapshot.position + 5.0).min(limit));
-        }
-        if up {
-            self.set_volume(self.player.volume() + 5);
-        }
-        if down {
-            self.set_volume(self.player.volume() - 5);
-        }
-        if m {
-            self.set_muted(!self.player.muted);
-        }
         if o {
             self.set_speed(self.player.speed - 0.25);
         }
         if p {
             self.set_speed(self.player.speed + 0.25);
         }
-        if f {
+        // Fullscreen is the big player's; a popped-out picture has its own.
+        if f && self.away.detached != crate::pip::Detached::PopOut {
             self.toggle_fullscreen(ctx);
         }
         if chapter {
@@ -7869,7 +12513,7 @@ impl App {
     fn preview_badge(&self, ui: &Ui, thumb: Rect) {
         let galley = ui.painter().layout(
             "Preview".to_string(),
-            t::semibold(9.5),
+            t::semibold(11.0),
             t::text(),
             120.0,
         );
@@ -7879,11 +12523,7 @@ impl App {
             egui::pos2(thumb.left() + 7.0, thumb.top() + 7.0),
             size,
         );
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(t::RADIUS_SMALL),
-            Color32::from_black_alpha(210),
-        );
+        ui.painter().rect_filled(rect, CornerRadius::same(t::RADIUS_SMALL), t::scrim(210));
         ui.painter()
             .galley(rect.min + padding, galley, t::text());
     }
@@ -7904,6 +12544,14 @@ impl App {
                 );
                 thumb_rect = thumb;
                 self.paint_thumb(ui, thumb, &entry.video_id, "mq");
+                let save = self.card_save_button(
+                    ui,
+                    save_corner(thumb, 26.0),
+                    &entry.video_id,
+                    response.contains_pointer(),
+                    || Self::history_card(entry),
+                );
+                let over_save = ui.rect_contains_pointer(save);
                 if entry.duration > 0 && entry.position > 0 {
                     let fraction =
                         (entry.position as f32 / entry.duration as f32).clamp(0.0, 1.0);
@@ -7911,11 +12559,7 @@ impl App {
                         egui::pos2(thumb.left(), thumb.bottom() - 4.0),
                         Vec2::new(thumb.width(), 3.0),
                     );
-                    ui.painter().rect_filled(
-                        track,
-                        CornerRadius::same(1),
-                        Color32::from_black_alpha(150),
-                    );
+                    ui.painter().rect_filled(track, CornerRadius::same(1), t::scrim(150));
                     ui.painter().rect_filled(
                         Rect::from_min_size(
                             track.min,
@@ -7927,12 +12571,16 @@ impl App {
                 }
                 let title = ui
                     .add(
-                        egui::Label::new(RichText::new(&entry.title).size(12.5))
+                        egui::Label::new(RichText::new(&entry.title).size(13.0))
                             .truncate()
                             .sense(Sense::click()),
                     )
                     .on_hover_text(&entry.title);
-                clicked |= title.clicked() || response.clicked();
+                clicked |= title.clicked() || (response.clicked() && !over_save);
+                // The history does not know which of its videos are live.
+                if response.hovered() || title.hovered() {
+                    self.prefetch_hover(&entry.video_id, false);
+                }
                 let trailing = if entry.duration > 0 {
                     format!(
                         "{} left",
@@ -7943,7 +12591,7 @@ impl App {
                 };
                 ui.label(
                     RichText::new(format!("{} · {}", entry.channel_name, trailing))
-                        .size(10.5)
+                        .size(11.0)
                         .color(t::dim_2()),
                 );
             },
@@ -7955,10 +12603,14 @@ impl App {
         }
     }
 
-    fn card(&mut self, ui: &mut Ui, card: &VideoCard, width: f32) -> Option<Rect> {
+    fn card(&mut self, ui: &mut Ui, card: &VideoCard, width: f32, titled: bool) -> Option<Rect> {
         let height = (width * 0.5625).round();
         let (thumb, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
-        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        let mut response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if !titled {
+            // The title is not under the picture, so the picture names it.
+            response = response.on_hover_text(&card.title);
+        }
         // The card being opened has already lifted off the page; leave an empty
         // cell so only the travelling image is visible.
         let lifted = self
@@ -7967,7 +12619,7 @@ impl App {
             .is_some_and(|open| open.card.id == card.id);
         if lifted {
             ui.painter()
-                .rect_filled(thumb, CornerRadius::same(t::RADIUS), t::panel_2());
+                .rect_filled(thumb, CornerRadius::same(t::RADIUS_CARD), t::panel_2());
         } else {
             self.paint_thumb(ui, thumb, &card.id, "mq");
         }
@@ -7975,12 +12627,26 @@ impl App {
         if previewing {
             self.preview.paint(ui, thumb);
         }
-        if response.hovered() && !lifted {
-            self.prefetch_hover(&card.id);
+        // Registered after the picture, so it sits on top and takes its own
+        // clicks; over it the card neither previews nor opens.
+        let over_save = if lifted {
+            false
+        } else {
+            let save = self.card_save_button(
+                ui,
+                save_corner(thumb, 28.0),
+                &card.id,
+                response.contains_pointer(),
+                || card.clone(),
+            );
+            ui.rect_contains_pointer(save)
+        };
+        if response.hovered() && !lifted && !over_save {
+            self.prefetch_hover(&card.id, card.live);
             self.hover_now = Some((
                 card.id.clone(),
                 card.live,
-                Self::preview_start(card.duration),
+                Some(Self::preview_start(card.duration)),
             ));
         }
         if self.preview_showing(&card.id) {
@@ -7997,27 +12663,32 @@ impl App {
         if !badge.is_empty() {
             let galley =
                 ui.painter()
-                    .layout(badge, t::semibold(10.5), t::text(), 120.0);
+                    .layout(badge, t::semibold(11.0), t::text(), 120.0);
             let padding = Vec2::new(6.0, 2.0);
             let size = galley.size() + padding * 2.0;
             let rect = Rect::from_min_size(
                 egui::pos2(thumb.right() - size.x - 7.0, thumb.bottom() - size.y - 7.0),
                 size,
             );
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(t::RADIUS_SMALL), Color32::from_black_alpha(215));
+            ui.painter().rect_filled(rect, CornerRadius::same(t::RADIUS_SMALL), t::scrim(215));
             ui.painter().galley(rect.min + padding, galley, t::text());
         }
         ui.add_space(8.0);
         ui.set_max_width(width);
-        let title = ui
-            .add(
-                egui::Label::new(RichText::new(&card.title).font(t::medium(13.5)))
+        let title = titled.then(|| {
+            ui.add(
+                egui::Label::new(RichText::new(&card.title).font(t::medium(14.0)))
                     .truncate()
                     .sense(Sense::click()),
             )
             .on_hover_text(&card.title)
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+        });
+        // The card's menu: a right-click on the picture or the title.
+        response.context_menu(|ui| self.download_entry(ui, card, false));
+        if let Some(title) = &title {
+            title.context_menu(|ui| self.download_entry(ui, card, false));
+        }
         // Live cards carry no meaningful publish date; they used to show
         // "0 seconds ago" instead of saying what they are.
         let meta = if card.live {
@@ -8038,9 +12709,10 @@ impl App {
             },
             meta
         );
-        ui.add(egui::Label::new(RichText::new(subtitle).font(t::regular(12.5)).color(t::dim())).truncate());
+        ui.add(egui::Label::new(RichText::new(subtitle).font(t::regular(13.0)).color(t::dim())).truncate());
 
-        if response.clicked() || title.clicked() {
+        let title_clicked = title.is_some_and(|title| title.clicked());
+        if (response.clicked() && !over_save) || title_clicked {
             Some(thumb)
         } else {
             None
@@ -8081,8 +12753,8 @@ impl App {
         }
         self.suggest_pending = None;
         self.suggest_for = query.clone();
-        let api = self.api.clone();
-        self.spawn(async move { Msg::Suggestions(query.clone(), api.suggest(&query).await) });
+        let youtube = self.youtube.clone();
+        self.spawn(async move { Msg::Suggestions(query.clone(), youtube.suggest(&query).await) });
     }
 
     fn suggestions_layer(&mut self, ctx: &egui::Context) {
@@ -8128,30 +12800,14 @@ impl App {
             .order(egui::Order::Foreground)
             .fixed_pos(egui::pos2(anchor.left(), anchor.bottom() + 6.0))
             .show(ctx, |ui| {
-                egui::Frame::NONE
-                    .fill(t::panel_3())
-                    .stroke(Stroke::new(1.0_f32, t::line()))
-                    .corner_radius(CornerRadius::same(t::RADIUS))
+                t::float_frame(t::RADIUS_CARD)
                     .inner_margin(Margin::same(6))
                     .show(ui, |ui| {
                         ui.set_width(row_width);
                         if showing_recent && !recommended.is_empty() {
-                            ui.label(
-                                RichText::new("Recommended for you")
-                                    .size(10.5)
-                                    .color(t::dim_2())
-                                    .strong(),
-                            );
+                            t::caption(ui, "Recommended for you");
                             for term in &recommended {
-                                let response = ui.add_sized(
-                                    Vec2::new(row_width, 30.0),
-                                    egui::Button::new(
-                                        RichText::new(term).size(12.5).color(t::text()),
-                                    )
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE)
-                                    .corner_radius(CornerRadius::same(t::RADIUS)),
-                                );
+                                let response = t::menu_item(ui, term);
                                 if response.clicked() {
                                     chosen_query = Some(term.clone());
                                 }
@@ -8162,14 +12818,9 @@ impl App {
                         }
                         if showing_recent && !recents.is_empty() {
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("Recent searches")
-                                        .size(10.5)
-                                        .color(t::dim_2())
-                                        .strong(),
-                                );
+                                t::caption(ui, "Recent searches");
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.small_button("Clear").clicked() {
+                                    if t::button(ui, t::Kind::Quiet, "Clear", 12.0, Vec2::new(0.0, 24.0)).clicked() {
                                         clear_recent = true;
                                     }
                                 });
@@ -8179,13 +12830,7 @@ impl App {
                                     .allocate_exact_size(Vec2::new(row_width, 34.0), Sense::click());
                                 let response =
                                     response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                                if response.hovered() {
-                                    ui.painter().rect_filled(
-                                        row,
-                                        CornerRadius::same(t::RADIUS),
-                                        t::panel_2(),
-                                    );
-                                }
+                                t::paint_row_fill(ui.painter(), row, &response, false);
                                 // A tiny clock: there is no icon slot for it and
                                 // it keeps recent rows distinct from results.
                                 let center = egui::pos2(row.left() + 17.0, row.center().y);
@@ -8202,7 +12847,7 @@ impl App {
                                     egui::pos2(row.left() + 34.0, row.center().y),
                                     Align2::LEFT_CENTER,
                                     &entry.query,
-                                    FontId::proportional(13.0),
+                                    t::regular(13.0),
                                     t::text(),
                                 );
                                 let close_rect = Rect::from_center_size(
@@ -8218,7 +12863,7 @@ impl App {
                                     close_rect.center(),
                                     Align2::CENTER_CENTER,
                                     "×",
-                                    FontId::proportional(14.0),
+                                    t::regular(14.0),
                                     if close.hovered() { t::text() } else { t::dim_2() },
                                 );
                                 if close.clicked() {
@@ -8233,13 +12878,7 @@ impl App {
                                 .allocate_exact_size(Vec2::new(row_width, 34.0), Sense::click());
                             let response =
                                 response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                            if response.hovered() {
-                                ui.painter().rect_filled(
-                                    row,
-                                    CornerRadius::same(t::RADIUS),
-                                    t::panel_2(),
-                                );
-                            }
+                            t::paint_row_fill(ui.painter(), row, &response, false);
                             let center = egui::pos2(row.left() + 17.0, row.center().y);
                             ui.painter().circle_stroke(
                                 center,
@@ -8257,7 +12896,7 @@ impl App {
                                 egui::pos2(row.left() + 34.0, row.center().y),
                                 Align2::LEFT_CENTER,
                                 term,
-                                FontId::proportional(13.0),
+                                t::regular(13.0),
                                 t::text(),
                             );
                             if response.clicked() {
@@ -8271,13 +12910,7 @@ impl App {
                             );
                             let response =
                                 response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                            if response.hovered() {
-                                ui.painter().rect_filled(
-                                    row,
-                                    CornerRadius::same(t::RADIUS),
-                                    t::panel_2(),
-                                );
-                            }
+                            t::paint_row_fill(ui.painter(), row, &response, false);
                             let icon = Rect::from_min_size(
                                 egui::pos2(row.left() + 8.0, row.center().y - 16.0),
                                 Vec2::splat(32.0),
@@ -8287,7 +12920,7 @@ impl App {
                                 egui::pos2(icon.right() + 10.0, row.center().y - 7.0),
                                 Align2::LEFT_CENTER,
                                 &channel.name,
-                                FontId::proportional(13.0),
+                                t::regular(13.0),
                                 t::text(),
                             );
                             if channel.subscribers > 0 {
@@ -8298,7 +12931,7 @@ impl App {
                                         "{} subscribers",
                                         t::format_compact(channel.subscribers)
                                     ),
-                                    FontId::proportional(10.5),
+                                    t::regular(11.0),
                                     t::dim_2(),
                                 );
                             }
@@ -8335,7 +12968,7 @@ impl App {
             self.search_input = term.clone();
             self.record_search(&term);
             self.suggest_dismissed = Some(term.clone());
-            self.navigate(Route::Search(term, 1));
+            self.navigate(Route::Search(term));
         } else if let Some(id) = chosen {
             self.suggest_visible = false;
             self.suggest_dismissed = Some(self.search_input.trim().to_string());
@@ -8377,7 +13010,7 @@ impl App {
                         Align2::CENTER_CENTER,
                         initials,
                         t::semibold(rect.width() * 0.36),
-                        t::ACCENT_SOFT,
+                        t::accent_soft(),
                     );
                 }
             }
@@ -8386,27 +13019,22 @@ impl App {
 
     fn empty_block(&mut self, ui: &mut Ui, title: &str, body: &str) {
         ui.add_space(40.0);
-        ui.label(RichText::new(title).size(17.0).strong());
-        ui.add_space(4.0);
-        ui.label(RichText::new(body).size(12.8).color(t::dim()));
+        ui.label(RichText::new(title).font(t::semibold(15.0)));
+        ui.add_space(t::SPACE_1);
+        ui.label(RichText::new(body).size(13.0).color(t::dim()));
     }
 
     fn error_block(&mut self, ui: &mut Ui, message: &str, which: Which) {
-        ui.add_space(20.0);
-        ui.label(RichText::new("Something went wrong").size(16.0).strong());
-        ui.add_space(4.0);
-        ui.label(RichText::new(message).size(12.5).color(t::dim()));
-        ui.add_space(10.0);
+        ui.add_space(40.0);
+        ui.label(RichText::new("Something went wrong").font(t::semibold(15.0)));
+        ui.add_space(t::SPACE_1);
+        ui.label(RichText::new(message).size(13.0).color(t::DANGER));
+        ui.add_space(t::SPACE_3);
         if t::quiet_button(ui, "Try again").clicked() {
             match which {
-                Which::Trending => self.load_trending(),
                 Which::Search => {
                     self.search = Load::Idle;
-                    self.load_search(self.search_query.clone(), self.search_page.max(1));
-                }
-                Which::Feed => {
-                    self.feed = Load::Idle;
-                    self.load_feed();
+                    self.load_search(self.search_query.clone());
                 }
                 Which::Channel => {
                     self.channel = Load::Idle;
@@ -8421,52 +13049,385 @@ impl App {
             }
             self.ensure_loaded();
         }
-        if t::quiet_button(ui, "Video source settings").clicked() {
-            self.navigate(Route::Settings);
-        }
     }
 
     fn toast_layer(&mut self, ctx: &egui::Context) {
         let Some((message, at)) = self.toast.clone() else {
             return;
         };
-        if at.elapsed() > Duration::from_secs(4) {
+        if at.elapsed().as_secs_f32() > TOAST_SECONDS {
             self.toast = None;
             return;
         }
+        let (shown, next) = toast_motion(at.elapsed().as_secs_f32(), t::PANEL_SECONDS * self.anim_scale());
+        // Above the mini player, which shares the middle layers with windows.
         egui::Area::new(egui::Id::new("toast"))
-            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -110.0))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -110.0 + 16.0 * (1.0 - shown)))
             .show(ctx, |ui| {
-                egui::Frame::NONE
-                    .fill(t::panel_3())
-                    .stroke(Stroke::new(1.0_f32, t::line()))
-                    .corner_radius(CornerRadius::same(t::RADIUS))
-                    .inner_margin(Margin::symmetric(18, 10))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(message).size(12.5));
-                    });
+                ui.set_opacity(shown);
+                t::float_frame(t::RADIUS_CARD).inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
+                    ui.label(RichText::new(message).font(t::medium(13.0)));
+                });
             });
-        ctx.request_repaint_after(Duration::from_millis(250));
+        // Every frame while it moves; asleep while it rests.
+        ctx.request_repaint_after(next);
     }
 }
 
 enum Which {
-    Trending,
     Search,
-    Feed,
     Channel,
     Detail,
     History,
     Stats,
 }
 
+/// Signing in, from the Account card to the sign-in page and back.
+impl App {
+    /// At launch: the session an earlier launch stored, read without asking
+    /// YouTube anything, and a view profile a crash left behind removed.
+    fn load_session(&mut self) {
+        self.session_folder = if cfg!(windows) {
+            signin::session_folder(std::env::var_os("LOCALAPPDATA").as_deref())
+        } else {
+            Err("Signing in to YouTube is not available on this platform yet.".to_string())
+        };
+        let Ok(folder) = &self.session_folder else { return };
+        if let Err(why) = signin::remove_view_profile(folder, &signin::view_profile(folder)) {
+            self.account_note = Some(Err(why));
+        }
+        stream::forget_session_copies(folder);
+        self.account = self.youtube.load_session(folder);
+        self.account_import_last = self
+            .with_db(|conn| db::get_setting(conn, account_import::LAST_RESULT_KEY))
+            .flatten()
+            .and_then(|stored| {
+                let (at, line) = stored.split_once('\t')?;
+                Some((at.parse().ok()?, line.to_string()))
+            });
+    }
+
+    /// Reads the YouTube account into the library in the background, unless
+    /// an import runs already or nobody is signed in.
+    fn start_account_import(&mut self) {
+        if self.account_import.is_some() || self.youtube.session_state() != SessionState::SignedIn {
+            return;
+        }
+        self.account_import = Some(account_import::Step::Subscriptions);
+        let youtube = self.youtube.clone();
+        let conn = Arc::clone(&self.db);
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        self.spawn(async move {
+            let on_step = |step| {
+                let _ = tx.send(Msg::AccountImportStep(step));
+                ctx.request_repaint();
+            };
+            Msg::AccountImported(account_import::run(youtube, &conn, on_step).await)
+        });
+    }
+
+    /// Once the first frame is drawn: imports when signed in and the last
+    /// import that finished was twelve hours ago or more.
+    /// `RUSTTUBE_ACCOUNT_IMPORT` imports at every launch, for testing.
+    fn import_on_launch(&mut self) {
+        let last = self
+            .with_db(|conn| db::get_setting(conn, account_import::LAST_SUCCESS_KEY))
+            .flatten()
+            .and_then(|at| at.parse().ok());
+        let signed_in = self.youtube.session_state() == SessionState::SignedIn;
+        let forced = signed_in && std::env::var_os("RUSTTUBE_ACCOUNT_IMPORT").is_some();
+        if forced || account_import::due(signed_in, last, db::now_ms()) {
+            self.start_account_import();
+        }
+    }
+
+    fn account_card(&mut self, ui: &mut Ui) {
+        let card = signin::account_card(self.account, cfg!(windows));
+        ui.label(RichText::new("Account").font(t::semibold(15.0)));
+        ui.label(RichText::new(card.mode).size(13.0).color(t::text()));
+        ui.add_space(6.0);
+        for line in &card.lines {
+            ui.label(RichText::new(*line).size(12.0).color(t::dim_2()));
+            ui.add_space(2.0);
+        }
+        if self.account == SessionState::SignedIn || self.account_import_last.is_some() {
+            let status = match (self.account_import, &self.account_import_last) {
+                (Some(step), _) => Some(format!("Importing from YouTube: {}…", step.label())),
+                (None, Some((at, line))) => Some(format!("Last import {}: {line}", t::format_relative(*at))),
+                (None, None) => None,
+            };
+            if let Some(status) = status {
+                ui.add_space(4.0);
+                ui.label(RichText::new(status).size(12.0).color(t::text()));
+            }
+        }
+        ui.add_space(8.0);
+        let (mut open, mut sign_out, mut import) = (false, false, false);
+        ui.horizontal_wrapped(|ui| {
+            if let Some(label) = card.sign_in {
+                ui.add_enabled_ui(!self.sign_in_profile_removing, |ui| open = t::accent_button(ui, label).clicked());
+            }
+            if self.account == SessionState::SignedIn {
+                ui.add_enabled_ui(self.account_import.is_none(), |ui| {
+                    import = t::accent_button(ui, "Import from YouTube now").clicked();
+                });
+            }
+            if card.sign_out {
+                sign_out = t::quiet_button(ui, "Sign out").clicked();
+            }
+        });
+        if self.account == SessionState::SignedIn {
+            ui.add_space(8.0);
+            self.account_playback_setting(ui);
+        }
+        if import {
+            self.start_account_import();
+        }
+        if let Some(note) = &self.account_note {
+            let (line, color) = match note {
+                Ok(line) => (line, t::text()),
+                Err(line) => (line, t::DANGER),
+            };
+            ui.add_space(6.0);
+            ui.label(RichText::new(line).size(12.0).color(color));
+        }
+        if open {
+            match &self.session_folder {
+                Ok(_) => {
+                    self.account_note = None;
+                    self.navigate(Route::SignIn);
+                }
+                Err(why) => self.account_note = Some(Err(why.clone())),
+            }
+        }
+        if sign_out {
+            self.account_note = Some(
+                self.youtube.sign_out().map(|()| "Signed out. The session was deleted from this computer.".to_string()),
+            );
+            self.account = self.youtube.session_state();
+        }
+    }
+
+    /// The sign-in page: a thin bar, and below it the place of the view.
+    fn view_sign_in(&mut self, ui: &mut Ui) {
+        let finishing = self.sign_in.as_ref().is_some_and(|flow| flow.finishing.is_some());
+        let mut cancel = false;
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Sign in to YouTube").font(t::semibold(15.0)));
+                let line = if finishing {
+                    "Finishing sign-in…"
+                } else {
+                    "RustTube reads the YouTube cookies from this view once you are signed in."
+                };
+                ui.label(RichText::new(line).size(12.0).color(t::dim_2()));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(20.0);
+                cancel = t::quiet_button(ui, "Cancel").clicked();
+            });
+        });
+        ui.add_space(10.0);
+        let mut area = ui.available_rect_before_wrap();
+        area.max.x -= 20.0;
+        ui.painter().rect_filled(area, 0.0, t::bg());
+        ui.painter().text(
+            area.center(),
+            Align2::CENTER_CENTER,
+            "Opening Google's sign-in page…",
+            t::regular(13.0),
+            t::dim_2(),
+        );
+        self.sign_in_rect = Some(area);
+        if cancel {
+            self.close_sign_in("cancelled");
+            self.leave_sign_in_page();
+        }
+    }
+
+    /// Every frame: opens the view when the sign-in page shows, keeps it over
+    /// its place, reads its cookies, and closes it when the page is left.
+    fn drive_sign_in(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if self.route != Route::SignIn {
+            if self.sign_in.is_some() {
+                self.close_sign_in("left the sign-in page");
+            }
+            return;
+        }
+        let folder = match &self.session_folder {
+            Ok(folder) => folder.clone(),
+            Err(why) => {
+                self.account_note = Some(Err(why.clone()));
+                self.leave_sign_in_page();
+                return;
+            }
+        };
+        // Repaint now and then, so the cookies are read without input.
+        ctx.request_repaint_after(Duration::from_millis(250));
+        let Some(area) = self.sign_in_rect else { return };
+        if self.sign_in_profile_removing {
+            return;
+        }
+        let scale = ctx.pixels_per_point();
+        let bounds = [
+            (area.left() * scale).round() as i32,
+            (area.top() * scale).round() as i32,
+            (area.width() * scale).round() as i32,
+            (area.height() * scale).round() as i32,
+        ];
+        let flow = self.sign_in.get_or_insert_with(|| SignInFlow {
+            view: None,
+            opened: Instant::now(),
+            last_read: Instant::now(),
+            found: None,
+            finishing: None,
+            first_page_logged: false,
+            bounds,
+        });
+        let Some(view) = &flow.view else {
+            match signin::View::open(frame, bounds, &signin::view_profile(&folder)) {
+                Ok(view) => {
+                    sign_in_timing("opened");
+                    flow.view = Some(view);
+                    flow.opened = Instant::now();
+                    flow.last_read = Instant::now();
+                    flow.bounds = bounds;
+                }
+                Err(why) => {
+                    self.account_note = Some(Err(format!(
+                        "The sign-in page could not open: {why}. It needs the Microsoft Edge WebView2 Runtime, \
+                         which comes with Windows 10 and 11 and with Edge."
+                    )));
+                    self.close_sign_in("the view did not start");
+                    self.leave_sign_in_page();
+                }
+            }
+            return;
+        };
+        if flow.bounds != bounds {
+            view.set_bounds(bounds);
+            flow.bounds = bounds;
+        }
+        if let Some(page) = view.take_loaded() {
+            if !flow.first_page_logged {
+                flow.first_page_logged = true;
+                sign_in_timing(&format!(
+                    "first page loaded after {:.2}s: {}",
+                    flow.opened.elapsed().as_secs_f64(),
+                    signin::page_label(&page)
+                ));
+            }
+        }
+        if flow.finishing.is_some() {
+            return;
+        }
+        if flow.found.is_none() && flow.opened.elapsed() >= signin::LIMIT {
+            let waited = flow.opened.elapsed().as_secs();
+            self.account_note =
+                Some(Err("No sign-in arrived within 10 minutes, so the sign-in page was closed.".to_string()));
+            self.close_sign_in(&format!("no login after {waited} s"));
+            self.leave_sign_in_page();
+            return;
+        }
+        // The cookies of a sign-in, once they have had time to settle.
+        let mut ready = None;
+        match &flow.found {
+            Some((seen, first)) if seen.elapsed() >= signin::SETTLE => {
+                let again = view.cookies().map(|cookies| signin::cookies_txt(&cookies));
+                ready = Some(match again {
+                    Ok(again) if rusttube_youtube::browser_sign_in::is_sign_in(&again) => again,
+                    _ => first.clone(),
+                });
+            }
+            Some(_) => {}
+            None if flow.last_read.elapsed() >= signin::POLL => {
+                flow.last_read = Instant::now();
+                if let Ok(cookies) = view.cookies() {
+                    let text = signin::cookies_txt(&cookies);
+                    if rusttube_youtube::browser_sign_in::is_sign_in(&text) {
+                        sign_in_timing("a sign-in is in the view; reading the cookies again in 3 s");
+                        flow.found = Some((Instant::now(), text));
+                    }
+                }
+            }
+            None => {}
+        }
+        if let Some(cookies) = ready {
+            flow.found = None;
+            self.sign_in_attempts += 1;
+            let attempt = self.sign_in_attempts;
+            flow.finishing = Some(attempt);
+            let youtube = self.youtube.clone();
+            self.spawn(async move { Msg::SignedIn(attempt, youtube.verify_sign_in(&cookies).await) });
+        }
+    }
+
+    /// Closes the view and deletes its profile folder off the UI thread.
+    fn close_sign_in(&mut self, stop: &str) {
+        let Some(flow) = self.sign_in.take() else { return };
+        sign_in_timing(stop);
+        if let Some(view) = flow.view {
+            view.release_focus();
+            drop(view);
+        }
+        self.sign_in_rect = None;
+        self.ctx.request_repaint();
+        let Ok(folder) = self.session_folder.clone() else { return };
+        self.sign_in_profile_removing = true;
+        self.spawn(async move {
+            let profile = signin::view_profile(&folder);
+            let removed =
+                tokio::task::spawn_blocking(move || signin::remove_view_profile_patiently(&folder, &profile)).await;
+            Msg::SignInProfileRemoved(
+                removed.unwrap_or_else(|_| Err("Could not delete the sign-in view's profile folder.".to_string())),
+            )
+        });
+    }
+
+    /// At exit there is no next frame to hear back from a task, so the
+    /// profile folder is deleted here, waiting for WebView2 to let go of it.
+    fn close_sign_in_now(&mut self) {
+        let Some(flow) = self.sign_in.take() else { return };
+        sign_in_timing("closed with the app");
+        drop(flow.view);
+        if let Ok(folder) = &self.session_folder {
+            match signin::remove_view_profile_patiently(folder, &signin::view_profile(folder)) {
+                Ok(()) => sign_in_timing("closed, profile removed"),
+                Err(_) => sign_in_timing("closed, profile NOT removed"),
+            }
+        }
+    }
+
+    /// Back to Settings without the sign-in page in the history.
+    fn leave_sign_in_page(&mut self) {
+        if self.route == Route::SignIn {
+            self.route = Route::Settings;
+            self.settings_tab = SettingsLink::Account.tab();
+            self.ensure_loaded();
+        }
+    }
+}
+
+/// A `RUSTTUBE_TIMING` line about the sign-in view. It never names a cookie,
+/// and a page only by host and path.
+fn sign_in_timing(line: &str) {
+    if stream::timing_enabled() {
+        eprintln!("[rusttube timing] sign-in view: {line}");
+    }
+}
+
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, window: &mut eframe::Frame) {
         while let Ok(message) = self.rx.try_recv() {
             self.handle(message);
         }
         if self.capture_if_requested(ctx) {
             return;
+        }
+        if self.frames_drawn == 1 {
+            self.frames_drawn = 2;
+            self.import_on_launch();
         }
         self.account_watch();
         self.log_first_frame();
@@ -8513,7 +13474,7 @@ impl eframe::App for App {
                 self.top_bar(ctx);
             }
             self.sidebar_grip(ctx);
-            self.resize_edges(ctx);
+            Self::resize_edges(ctx);
         }
         #[cfg(target_os = "macos")]
         self.sync_traffic_lights(ctx, immersive);
@@ -8521,7 +13482,7 @@ impl eframe::App for App {
         // Immersive mode owns the whole window: no inner margin, no page
         // background, just black so the video can go edge to edge.
         let frame = if immersive {
-            egui::Frame::NONE.fill(Color32::BLACK)
+            egui::Frame::NONE.fill(t::scrim(255))
         } else {
             egui::Frame::NONE.fill(t::bg()).inner_margin(Margin {
                 left: 24,
@@ -8538,6 +13499,12 @@ impl eframe::App for App {
                     self.fullscreen_view(ui);
                     return;
                 }
+                // The web view is a window of its own over this area, so the
+                // page does not scroll.
+                if self.route == Route::SignIn {
+                    self.view_sign_in(ui);
+                    return;
+                }
                 let default_scroll = ui.style().spacing.scroll;
                 // Put only the page scrollbar on the window edge. The inner
                 // margin keeps the page clear of it; nested scroll areas get
@@ -8545,9 +13512,18 @@ impl eframe::App for App {
                 let scroll = &mut ui.style_mut().spacing.scroll;
                 scroll.bar_outer_margin = 0.0;
                 scroll.bar_inner_margin = 16.0;
-                egui::ScrollArea::vertical()
+                let mut content = egui::ScrollArea::vertical()
                     .id_salt(("content", self.route.scroll_key()))
-                    .auto_shrink([false, false])
+                    .auto_shrink([false, false]);
+                // A screenshot is one frame, so it can ask for the part of the
+                // page that many points down: RUSTTUBE_SHOT_SCROLL=600.
+                if self.shot_path.is_some() {
+                    let asked = std::env::var("RUSTTUBE_SHOT_SCROLL").ok();
+                    if let Some(offset) = asked.and_then(|value| value.trim().parse::<f32>().ok()) {
+                        content = content.vertical_scroll_offset(offset.max(0.0));
+                    }
+                }
+                content
                     .show(ui, |ui| {
                         ui.style_mut().spacing.scroll = default_scroll;
                         // Keep full-width cards and right-aligned controls clear
@@ -8574,18 +13550,21 @@ impl eframe::App for App {
                             ui.set_opacity(opacity);
                         }
                         match self.route.clone() {
-                            Route::Trending => self.view_trending(ui),
-                            Route::Search(query, page) => self.view_search(ui, query, page),
+                            Route::Search(query) => self.view_search(ui, query),
                             Route::Subscriptions => self.view_subscriptions(ui),
                             Route::Saved => self.view_saved(ui),
                             Route::Playlists => self.view_playlists(ui),
                             Route::Playlist(id) => self.view_playlist(ui, id),
-                            Route::RemotePlaylist(id) => self.view_remote_playlist(ui, id),
+                            Route::RemotePlaylist(id) | Route::Podcast(id) => self.view_remote_playlist(ui, id),
+                            Route::Podcasts => self.view_podcasts(ui),
                             Route::Channel(id) => self.view_channel(ui, id),
                             Route::Watch(id) => self.view_watch(ui, id),
                             Route::History => self.view_history(ui),
+                            Route::Downloads => self.view_downloads(ui),
+                            Route::Notes => self.view_notes(ui),
                             Route::Stats => self.view_stats(ui),
                             Route::Settings => self.view_settings(ui),
+                            Route::SignIn => {}
                         }
                     });
                 if self.closing.is_some() {
@@ -8606,20 +13585,45 @@ impl eframe::App for App {
         }
         self.draw_opening(ctx);
         self.draw_closing(ctx);
+        self.show_away_picture(ctx);
         if self.scrubbing {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-        } else if self.fullscreen && !self.bookmark_menu_open && !self.playback_menu_open
-            && self.last_pointer_move.elapsed() > Duration::from_millis(1500)
-        {
-            ctx.set_cursor_icon(egui::CursorIcon::None);
+        } else if self.fullscreen && !self.bookmark_menu_open && !self.playback_menu_open {
+            let still = self.last_pointer_move.elapsed();
+            if still > CURSOR_HIDE_AFTER {
+                ctx.set_cursor_icon(egui::CursorIcon::None);
+            } else {
+                // Nothing else may draw the next frame of a paused picture.
+                ctx.request_repaint_after(CURSOR_HIDE_AFTER - still);
+            }
         }
         self.sync_hover_preview();
+        self.tick_note(ctx);
         self.suggestions_layer(ctx);
         self.toast_layer(ctx);
+        // Over everything else, so no layer drawn later covers it.
+        t::paint_focus_ring(ctx);
+        // Debug aid: RUSTTUBE_FRAME_LOG=1 prints every frame drawn and what
+        // asked for it, to check that a still page is not drawn again.
+        static FRAME_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *FRAME_LOG.get_or_init(|| std::env::var("RUSTTUBE_FRAME_LOG").is_ok_and(|value| value.trim() == "1")) {
+            eprintln!("[frame] {:.3} {:?}", ctx.input(|input| input.time), ctx.repaint_causes());
+        }
+        self.drive_sign_in(ctx, window);
+        if self.frames_drawn == 0 {
+            // The launch import starts at the next frame.
+            self.frames_drawn = 1;
+            ctx.request_repaint();
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // First, while everything else is still standing: the last words
+        // typed must not wait for the autosave pause.
+        self.flush_note();
+        self.close_sign_in_now();
         self.flush_watch();
+        self.stop_downloads();
         self.player.quit();
         self.preview.quit();
     }
@@ -8660,6 +13664,16 @@ fn paint_rounded_image(
 
 /// Width of the video column inside the page. Shared by the watch layout and
 /// the opening animation so the two can never disagree.
+/// Where a save button sits on a thumbnail: its top-right corner, clear of
+/// the length badge at the bottom right and the preview badge at top left.
+fn save_corner(thumb: Rect, size: f32) -> Rect {
+    let inset = (size * 0.22).round();
+    Rect::from_min_size(
+        egui::pos2(thumb.right() - size - inset, thumb.top() + inset),
+        Vec2::splat(size),
+    )
+}
+
 fn player_width(available: f32, wide: bool) -> f32 {
     if wide {
         available
@@ -8679,19 +13693,102 @@ fn travel_duration(base: f32, from: f32, to: f32) -> f32 {
     (base * (to - from).abs()).max(0.001)
 }
 
+/// Where a toast is, `elapsed` seconds after it was raised: how far it has
+/// arrived (0 to 1) and when to draw it next. It rises on the drawer curve
+/// over `travel` seconds, rests, and goes back down the way it came before
+/// `TOAST_SECONDS` are up; between the two it sleeps.
+fn toast_motion(elapsed: f32, travel: f32) -> (f32, Duration) {
+    let travel = travel.max(0.0);
+    let left = (TOAST_SECONDS - elapsed).max(0.0);
+    let arriving = travel > 0.0 && elapsed < travel;
+    let leaving = travel > 0.0 && left < travel;
+    let shown = if arriving {
+        t::ease_drawer(elapsed / travel)
+    } else if leaving {
+        t::ease_drawer(left / travel)
+    } else {
+        1.0
+    };
+    let next = if arriving || leaving {
+        Duration::from_millis(16)
+    } else {
+        // Wake when it starts to leave, or when it is gone.
+        Duration::from_secs_f32((left - travel).max(0.0).max(0.016))
+    };
+    (shown.clamp(0.0, 1.0), next)
+}
+
+/// How long a toast stays, arrival and leaving included.
+const TOAST_SECONDS: f32 = 4.0;
+
+/// Debug aid for captures, which cannot press Tab or click a field:
+/// `RUSTTUBE_FOCUS=search` keeps the search field focused and
+/// `settings-tab` the Interface tab of Settings, so the focus ring shows.
+/// Read once; only a launch that saves a frame honours it.
+fn focus_aid(name: &str) -> bool {
+    static AID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    AID.get_or_init(|| {
+        std::env::var_os("RUSTTUBE_SHOT")?;
+        std::env::var("RUSTTUBE_FOCUS").ok().map(|value| value.trim().to_string())
+    })
+    .as_deref()
+        == Some(name)
+}
+
+/// Debug aid for captures: `RUSTTUBE_SHOT_SELECT=<name>` focuses the field
+/// of that name (`search`, `note`) and selects all of `text` in it, so a
+/// capture shows how selected text is drawn.
+fn select_aid(ctx: &egui::Context, field: &egui::Response, name: &str, text: &str) {
+    if !select_aid_names(name) {
+        return;
+    }
+    let Some(mut state) = egui::text_edit::TextEditState::load(ctx, field.id) else {
+        return;
+    };
+    let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()));
+    state.cursor.set_char_range(Some(all));
+    state.store(ctx, field.id);
+    field.request_focus();
+}
+
+/// Whether `RUSTTUBE_SHOT_SELECT` names this field, in a capture run.
+fn select_aid_names(name: &str) -> bool {
+    static AID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    AID.get_or_init(|| {
+        std::env::var_os("RUSTTUBE_SHOT")?;
+        std::env::var("RUSTTUBE_SHOT_SELECT").ok().map(|value| value.trim().to_string())
+    })
+    .as_deref()
+        == Some(name)
+}
+
 fn anim_preset(value: &str) -> &'static str {
     match value.trim() {
         "slow" => "slow",
         "fast" => "fast",
+        "off" => "off",
         _ => "normal",
     }
 }
 
+/// How long the app's motion takes against Normal. Off is zero: everything
+/// that moves is where it is going on the next frame.
 fn anim_scale(preset: &str) -> f32 {
     match anim_preset(preset) {
         "slow" => 1.65,
         "fast" => 0.55,
+        "off" => 0.0,
         _ => 1.0,
+    }
+}
+
+/// How far a motion of `duration` seconds is after `elapsed`, 0 to 1. A
+/// motion of no length, as every motion is with the speed Off, is done.
+fn motion_progress(elapsed: f32, duration: f32) -> f32 {
+    if duration > 0.0 {
+        (elapsed / duration).clamp(0.0, 1.0)
+    } else {
+        1.0
     }
 }
 
@@ -8728,24 +13825,1234 @@ fn sidebar_target(
     0.0
 }
 
-/// True when the next channel page should already be on its way: the end of
-/// the loaded grid is close to the bottom of the viewport.
-fn wants_more_page(
-    viewport_bottom: f32,
-    content_bottom: f32,
-    loading: bool,
-    exhausted: bool,
-    page: u32,
-) -> bool {
-    !loading
-        && !exhausted
-        && page < CHANNEL_PAGE_LIMIT
-        && content_bottom - viewport_bottom < CHANNEL_PREFETCH_DISTANCE
+/// Where the top bar should be heading: 1.0 shown, 0.0 hidden. `in_use` is
+/// the search field having the keyboard or its dropdown being open, which must
+/// not disappear under someone using them.
+fn top_bar_target(
+    pinned: bool,
+    reveal: f32,
+    pointer: Option<egui::Pos2>,
+    screen: Rect,
+    in_use: bool,
+) -> f32 {
+    if pinned || in_use {
+        return 1.0;
+    }
+    // Once open, the bar keeps itself open while the pointer is anywhere over
+    // it; closed, only the top edge of the window reopens it.
+    let band = if reveal > 0.01 {
+        t::TOP_BAR_HEIGHT + CHROME_HOT_MARGIN
+    } else {
+        TOP_BAR_EDGE
+    };
+    if pointer.is_some_and(|pos| pos.y <= screen.top() + band) {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// One comment: who wrote it, when, how many liked it, and what it says.
+fn comment_row(ui: &mut Ui, comment: &Comment) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(&comment.author).font(t::semibold(13.0)));
+        let mut meta = Vec::new();
+        if !comment.published.is_empty() {
+            meta.push(comment.published.clone());
+        }
+        if !comment.likes.is_empty() {
+            let noun = if comment.likes == "1" { "like" } else { "likes" };
+            meta.push(format!("{} {noun}", comment.likes));
+        }
+        ui.label(RichText::new(meta.join(" · ")).size(12.0).color(t::dim_2()));
+    });
+    ui.add(egui::Label::new(RichText::new(&comment.text).size(13.0)).wrap());
+    ui.add_space(4.0);
+}
+
+/// What ends a list of comments: a line while its next page is on its way,
+/// why that page did not arrive, or the way to ask for it. True when the user
+/// asked.
+fn comments_footer(ui: &mut Ui, list: &CommentList, loading: &str, more: &str) -> bool {
+    if list.loading {
+        ui.horizontal(|ui| {
+            t::spinner(ui);
+            ui.label(RichText::new(loading).size(12.0).color(t::dim_2()));
+        });
+        return false;
+    }
+    if let Some(error) = &list.failed {
+        return ui
+            .horizontal(|ui| {
+                ui.label(RichText::new(error).size(12.0).color(t::dim()));
+                ui.link("Retry").clicked()
+            })
+            .inner;
+    }
+    list.next.is_some() && t::quiet_button(ui, more).clicked()
+}
+
+/// True when the next page of a channel or a search should already be on its
+/// way: YouTube gave a token for one, and the end of the loaded grid is close
+/// to the bottom of the viewport.
+fn wants_more_page(viewport_bottom: f32, content_bottom: f32, loading: bool, has_next: bool) -> bool {
+    !loading && has_next && content_bottom - viewport_bottom < CHANNEL_PREFETCH_DISTANCE
+}
+
+/// What a download's row says after the channel name, and in which color.
+fn download_status(row: &db::Download, cancelling: bool) -> (String, Color32) {
+    match row.state {
+        DownloadState::Queued => ("Waiting".to_string(), t::dim_2()),
+        DownloadState::Running if cancelling => ("Cancelling…".to_string(), t::dim_2()),
+        DownloadState::Running => ("Downloading".to_string(), t::dim_2()),
+        DownloadState::Done => {
+            let name = Path::new(&row.file_path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            (format!("Saved as {name}"), t::dim_2())
+        }
+        DownloadState::Failed => (format!("Failed: {}", row.error), t::DANGER),
+        DownloadState::Cancelled => ("Cancelled".to_string(), t::dim_2()),
+        DownloadState::Interrupted => ("Interrupted when RustTube closed".to_string(), t::dim_2()),
+    }
+}
+
+/// Percent, speed and time left of a running download, leaving out what
+/// yt-dlp does not know yet.
+fn progress_line(progress: Option<&downloads::Progress>) -> String {
+    let Some(progress) = progress else {
+        return "Starting…".to_string();
+    };
+    let mut line = format!("{:.1}%", progress.percent);
+    if !progress.speed.is_empty() {
+        line.push_str(&format!(" · {}", progress.speed));
+    }
+    if !progress.eta.is_empty() {
+        line.push_str(&format!(" · {} left", progress.eta));
+    }
+    line
+}
+
+/// An outlined button that is disabled while `reason` is set, and shows the
+/// reason when pointed at. True when it was clicked.
+fn gated_button(ui: &mut Ui, label: &str, reason: Option<&str>) -> bool {
+    let response = ui
+        .add_enabled_ui(reason.is_none(), |ui| t::quiet_button(ui, label))
+        .inner;
+    match reason {
+        Some(reason) => {
+            response.on_disabled_hover_text(reason);
+            false
+        }
+        None => response.clicked(),
+    }
+}
+
+/// The column a chapter's start time takes, wide enough for "10:00:00".
+const CHAPTER_TIME_WIDTH: f32 = 56.0;
+/// The room the Save settings button needs at the end of the tab row.
+const SAVE_BUTTON_ROOM: f32 = 132.0;
+/// The widest the Settings column grows, so its lines stay readable.
+const SETTINGS_WIDTH: f32 = 820.0;
+/// The space between two cards of a Settings tab.
+const SETTINGS_GAP: f32 = 12.0;
+
+/// A Settings card. Every card fills the column, so the cards of a tab share
+/// one width and their help lines wrap inside them.
+fn settings_card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    t::panel_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        add(ui);
+    });
+}
+
+/// One tab of the Settings tab row: the playback menu's choice chip, a size
+/// up to sit under a page heading. It is a button, so Tab reaches it and
+/// Enter or Space picks it, like the app's other chips.
+fn settings_tab_chip(ui: &mut Ui, selected: bool, label: &str) -> egui::Response {
+    t::chip(ui, selected, label, 13.0, t::CONTROL_HEIGHT)
+}
+
+/// The width from which the Notes page shows its list and the open note side
+/// by side; narrower, the note takes the page with a way back.
+const NOTES_TWO_PANE_WIDTH: f32 = 860.0;
+/// The width from which a note can show its text and rendering side by side.
+const NOTE_SPLIT_MIN_WIDTH: f32 = 680.0;
+const NOTE_ROW_HEIGHT: f32 = 92.0;
+const NOTE_HINT: &str = "Write in Markdown: # Heading, - list, - [ ] task, **bold**, [link](https://…), > quote, ``` code";
+
+/// Which face of a note the editor shows.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum NoteView {
+    Edit,
+    Preview,
+    /// The text and its rendering next to each other, when there is room.
+    Split,
+}
+
+/// Whether the note on screen has reached the database.
+enum NoteSave {
+    /// Just read: nothing to report.
+    Idle,
+    Saved,
+    /// The last write failed. Holds the database's reason, never the note.
+    Failed(String),
+}
+
+/// The Markdown note open on the watch page or the Notes page. There is one at
+/// a time; opening another video's note writes this one first.
+struct NoteEditor {
+    video: db::NoteVideo,
+    body: String,
+    tags: Vec<String>,
+    tag_draft: String,
+    view: NoteView,
+    /// Edits not yet written, and when the last one was made.
+    dirty: bool,
+    edited: Instant,
+    save: NoteSave,
+    /// False when the stored note could not be read: typing would then
+    /// overwrite a note the user cannot see, so the editor is not offered.
+    readable: bool,
+    /// What the preview draws, rebuilt when the text changes rather than on
+    /// every frame.
+    preview: String,
+    preview_stale: bool,
+    markdown: egui_commonmark::CommonMarkCache,
+    /// Drawn this frame. A note that was not is being left, and is written at
+    /// once.
+    shown: bool,
+    /// The watch page folds an empty note into a "Write a note" button.
+    open: bool,
+    /// Put the cursor in the text on the next frame.
+    focus: bool,
+}
+
+impl NoteEditor {
+    fn new(video: db::NoteVideo, page: Option<db::NotePage>) -> Self {
+        let (body, tags) = page.map(|page| (page.body, page.tags)).unwrap_or_default();
+        let written = !body.trim().is_empty();
+        Self {
+            video,
+            open: written || !tags.is_empty(),
+            // A note with words opens to be read; an empty one to be written.
+            view: if written { NoteView::Preview } else { NoteView::Edit },
+            body,
+            tags,
+            tag_draft: String::new(),
+            dirty: false,
+            edited: Instant::now(),
+            save: NoteSave::Idle,
+            readable: true,
+            preview: String::new(),
+            preview_stale: true,
+            markdown: egui_commonmark::CommonMarkCache::default(),
+            shown: false,
+            focus: false,
+        }
+    }
+
+    fn unreadable(video: db::NoteVideo, reason: String) -> Self {
+        let mut note = Self::new(video, None);
+        note.readable = false;
+        note.open = true;
+        note.save = NoteSave::Failed(reason);
+        note
+    }
+
+    fn changed(&mut self) {
+        self.dirty = true;
+        self.edited = Instant::now();
+        self.preview_stale = true;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.body.trim().is_empty() && self.tags.is_empty()
+    }
+}
+
+/// One row of the Notes page, with what it shows and searches by worked out
+/// once when the list is read.
+struct NotesRow {
+    item: db::NotedVideo,
+    search: String,
+    excerpt: String,
+    /// Channel, moment count and when last edited, as one line.
+    meta: String,
+}
+
+/// The Notes page's own state: the rows, the search and tag filters, and the
+/// video whose notes are open.
+struct NotesPage {
+    rows: Load<Vec<NotesRow>>,
+    query: String,
+    tags_on: Vec<String>,
+    /// Every tag in use, for the filter chips.
+    all_tags: Vec<String>,
+    /// Which rows pass the filters, worked out when they change.
+    shown: Vec<usize>,
+    selected: Option<String>,
+    selected_video: Option<db::NoteVideo>,
+    moments: Vec<db::VideoNote>,
+    delete_armed: bool,
+}
+
+impl Default for NotesPage {
+    fn default() -> Self {
+        Self {
+            rows: Load::Idle,
+            query: String::new(),
+            tags_on: Vec::new(),
+            all_tags: Vec::new(),
+            shown: Vec::new(),
+            selected: None,
+            selected_video: None,
+            moments: Vec::new(),
+            delete_armed: false,
+        }
+    }
+}
+
+impl NotesPage {
+    fn set_rows(&mut self, list: Vec<db::NotedVideo>) {
+        let mut all_tags: Vec<String> = Vec::new();
+        let rows: Vec<NotesRow> = list
+            .into_iter()
+            .map(|item| {
+                for tag in &item.tags {
+                    if !all_tags.iter().any(|kept| kept.eq_ignore_ascii_case(tag)) {
+                        all_tags.push(tag.clone());
+                    }
+                }
+                let search = notes::search_text(&item.video.title, &item.video.channel_name, &item.body, &item.tags);
+                let excerpt = notes::excerpt(&item.body, notes::EXCERPT_CHARS);
+                let meta = note_row_meta(&item);
+                NotesRow { item, search, excerpt, meta }
+            })
+            .collect();
+        all_tags.sort_by_key(|tag| tag.to_lowercase());
+        // A filter on a tag no note carries any more would hide everything.
+        self.tags_on.retain(|wanted| all_tags.iter().any(|tag| tag.eq_ignore_ascii_case(wanted)));
+        self.all_tags = all_tags;
+        self.rows = Load::Ready(rows);
+        self.refilter();
+    }
+
+    fn refilter(&mut self) {
+        self.shown = match &self.rows {
+            Load::Ready(rows) => rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| notes::matches(&row.search, &row.item.tags, &self.query, &self.tags_on))
+                .map(|(index, _)| index)
+                .collect(),
+            _ => Vec::new(),
+        };
+    }
+
+    fn toggle_tag(&mut self, tag: String) {
+        if let Some(at) = self.tags_on.iter().position(|wanted| wanted.eq_ignore_ascii_case(&tag)) {
+            self.tags_on.remove(at);
+        } else {
+            self.tags_on.push(tag);
+        }
+        self.refilter();
+    }
+
+    fn row(&self, video_id: &str) -> Option<&NotesRow> {
+        self.rows.ready()?.iter().find(|row| row.item.video.video_id == video_id)
+    }
+
+    fn row_at(&self, index: usize) -> Option<&NotesRow> {
+        self.rows.ready()?.get(index)
+    }
+}
+
+/// What a click in the open note on the Notes page asked for.
+enum NoteDetailAction {
+    Back,
+    Open(Option<f64>),
+    Arm,
+    Disarm,
+    DeleteAll,
+    DeleteMoment(String),
+    Link(String),
+}
+
+fn note_video(card: &VideoCard) -> db::NoteVideo {
+    db::NoteVideo {
+        video_id: card.id.clone(),
+        title: card.title.clone(),
+        channel_id: card.channel_id.clone(),
+        channel_name: card.channel_name.clone(),
+    }
+}
+
+fn note_row_meta(item: &db::NotedVideo) -> String {
+    let mut parts = Vec::new();
+    if !item.video.channel_name.is_empty() {
+        parts.push(item.video.channel_name.clone());
+    }
+    match item.moments {
+        0 => {}
+        1 => parts.push("1 moment".to_string()),
+        n => parts.push(format!("{n} moments")),
+    }
+    if item.edited_at > 0 {
+        parts.push(format!("edited {}", t::format_relative(item.edited_at)));
+    }
+    parts.join(" · ")
+}
+
+/// A note's view switch, save state, tags, and its text or rendering. Returns
+/// a link clicked in the rendering, for the app to judge; the click itself
+/// opens nothing.
+fn draw_note(ui: &mut Ui, note: &mut NoteEditor) -> Option<String> {
+    if !note.readable {
+        note_status(ui, note);
+        return None;
+    }
+    let split_fits = ui.available_width() >= NOTE_SPLIT_MIN_WIDTH;
+    // A capture of selected note text needs the text, not its rendering.
+    if select_aid_names("note") {
+        note.view = NoteView::Edit;
+    }
+    // Side by side, chosen in a wide window, reads as Edit in a narrow one
+    // and comes back when there is room again.
+    let view = if note.view == NoteView::Split && !split_fits { NoteView::Edit } else { note.view };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for (choice, label) in [
+            (NoteView::Edit, "Edit"),
+            (NoteView::Preview, "Preview"),
+            (NoteView::Split, "Side by side"),
+        ] {
+            if choice == NoteView::Split && !split_fits {
+                continue;
+            }
+            if t::choice_chip(ui, view == choice, label).clicked() {
+                note.view = choice;
+                note.focus = choice != NoteView::Preview;
+            }
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| note_status(ui, note));
+    });
+    ui.add_space(10.0);
+    note_tags(ui, note);
+    ui.add_space(10.0);
+    let mut clicked = None;
+    match view {
+        NoteView::Edit => note_text(ui, note),
+        NoteView::Preview => clicked = note_preview(ui, note),
+        NoteView::Split => {
+            ui.columns(2, |columns| {
+                note_text(&mut columns[0], note);
+                clicked = note_preview(&mut columns[1], note);
+            });
+        }
+    }
+    clicked
+}
+
+/// "Saving…" while edits wait, "Saved" once written, and a failure in red.
+fn note_status(ui: &mut Ui, note: &NoteEditor) {
+    let (text, color) = match &note.save {
+        NoteSave::Failed(reason) => (reason.as_str(), t::DANGER),
+        _ if note.dirty => ("Saving…", t::dim_2()),
+        NoteSave::Saved => ("Saved", t::dim_2()),
+        NoteSave::Idle => return,
+    };
+    ui.label(RichText::new(text).size(12.0).color(color));
+}
+
+/// The tag chips, each removed by a click, and a field that adds what is
+/// typed on Enter.
+fn note_tags(ui: &mut Ui, note: &mut NoteEditor) {
+    let mut remove = None;
+    let mut added = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+        for (index, tag) in note.tags.iter().enumerate() {
+            if tag_chip(ui, tag).on_hover_text("Remove this tag").clicked() {
+                remove = Some(index);
+            }
+        }
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut note.tag_draft)
+                .id_salt(("note-tag", &note.video.video_id))
+                .hint_text(if note.tags.is_empty() { "Add tags…" } else { "Add a tag…" })
+                .desired_width(130.0)
+                .margin(Vec2::new(8.0, 4.0)),
+        );
+        if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+            added = notes::add_tags(&mut note.tags, &note.tag_draft);
+            note.tag_draft.clear();
+            // Back into the field, so the next tag is typed straight away.
+            field.request_focus();
+        }
+    });
+    if let Some(index) = remove {
+        note.tags.remove(index);
+    }
+    if added || remove.is_some() {
+        note.changed();
+    }
+}
+
+/// The Markdown source, in a monospace face with room between the lines. Tab
+/// indents (Shift+Tab takes it back) instead of leaving the field.
+fn note_text(ui: &mut Ui, note: &mut NoteEditor) {
+    let font = FontId::monospace(13.5);
+    let color = t::text();
+    let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
+        // egui's own layouter copies the text the same way; the galley is
+        // cached, so an unchanged note is not laid out again.
+        let mut job = egui::text::LayoutJob::single_section(
+            text.as_str().to_owned(),
+            egui::TextFormat {
+                font_id: font.clone(),
+                color,
+                line_height: Some(21.0),
+                ..Default::default()
+            },
+        );
+        job.wrap.max_width = wrap_width;
+        ui.fonts(|fonts| fonts.layout_job(job))
+    };
+    let response = ui.add(
+        egui::TextEdit::multiline(&mut note.body)
+            .id_salt(("note-text", &note.video.video_id))
+            .hint_text(NOTE_HINT)
+            .desired_width(f32::INFINITY)
+            .desired_rows(12)
+            .lock_focus(true)
+            .margin(Vec2::new(12.0, 10.0))
+            .layouter(&mut layouter),
+    );
+    if note.focus {
+        response.request_focus();
+        note.focus = false;
+    }
+    select_aid(ui.ctx(), &response, "note", &note.body);
+    if response.changed() {
+        note.changed();
+    }
+}
+
+fn note_preview(ui: &mut Ui, note: &mut NoteEditor) -> Option<String> {
+    if note.preview_stale {
+        note.preview = notes::without_images(&note.body).into_owned();
+        note.preview_stale = false;
+    }
+    if note.body.trim().is_empty() {
+        ui.label(
+            RichText::new("Nothing written yet. Switch to Edit to start.")
+                .size(13.0)
+                .color(t::dim_2()),
+        );
+        return None;
+    }
+    show_markdown(ui, &mut note.markdown, &note.preview)
+}
+
+/// Draws Markdown in the app's look and returns a link clicked in it. The
+/// renderer asks egui to open links itself; those requests are taken back
+/// here so only links the app accepts are ever opened.
+fn show_markdown(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, text: &str) -> Option<String> {
+    let before = ui.ctx().output(|output| output.commands.len());
+    ui.scope(|ui| {
+        let visuals = ui.visuals_mut();
+        // The app pins every text to one colour, which made **bold** (egui's
+        // "strong" is a colour, not a weight) look like the words around it
+        // and left links white. Here body text is a shade softer than strong
+        // text and headings, and links take the link colour.
+        visuals.override_text_color = None;
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, t::prose());
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, t::text());
+        // The code block's fill; on a panel the default is the panel itself.
+        visuals.extreme_bg_color = t::bg();
+        visuals.code_bg_color = t::panel_3();
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, t::line());
+        // Checkbox boxes rest in this fill, which vanished on a panel, and
+        // the app's rounding made them circles.
+        visuals.widgets.inactive.bg_fill = t::line();
+        visuals.widgets.inactive.weak_bg_fill = t::line();
+        for widget in [
+            &mut visuals.widgets.noninteractive,
+            &mut visuals.widgets.inactive,
+            &mut visuals.widgets.hovered,
+            &mut visuals.widgets.active,
+        ] {
+            widget.corner_radius = CornerRadius::same(t::RADIUS_SMALL);
+        }
+        let style = ui.style_mut();
+        // Links are laid out top-aligned by the renderer; the words around
+        // them follow, or a link sits higher than its sentence.
+        style.override_text_valign = Some(Align::Min);
+        style.spacing.item_spacing.y = 7.0;
+        style.text_styles.insert(egui::TextStyle::Heading, t::semibold(20.0));
+        style.text_styles.insert(egui::TextStyle::Monospace, FontId::monospace(13.0));
+        egui_commonmark::CommonMarkViewer::new().show(ui, cache, text);
+    });
+    ui.ctx().output_mut(|output| {
+        let at = before.min(output.commands.len());
+        let mut clicked = None;
+        for command in output.commands.split_off(at) {
+            match command {
+                egui::OutputCommand::OpenUrl(open) => clicked = Some(open.url),
+                other => output.commands.push(other),
+            }
+        }
+        clicked
+    })
+}
+
+/// A tag on a note being edited: a pill a click removes.
+fn tag_chip(ui: &mut Ui, tag: &str) -> egui::Response {
+    t::chip(ui, true, &format!("{tag}  ×"), 12.0, 24.0)
+}
+
+/// A tag shown on a row of the Notes page: read only.
+fn tag_label(ui: &mut Ui, tag: &str) {
+    egui::Frame::NONE
+        .fill(t::tint(t::TINT_HOVER))
+        .corner_radius(CornerRadius::same(t::RADIUS_SMALL))
+        .inner_margin(Margin::symmetric(6, 1))
+        .show(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new(tag).size(11.0).color(t::dim())).selectable(false));
+        });
+}
+
+/// A video's moment notes: the time opens the video there, × deletes the note.
+/// Returns the time clicked and the note to delete.
+fn moment_rows(ui: &mut Ui, moments: &[db::VideoNote]) -> (Option<f64>, Option<String>) {
+    let mut seek = None;
+    let mut delete = None;
+    ui.label(RichText::new("Moments").font(t::semibold(14.0)));
+    ui.add_space(4.0);
+    let right = ui.max_rect().right();
+    for moment in moments {
+        ui.horizontal_top(|ui| {
+            let time = RichText::new(t::format_clock(moment.seconds))
+                .font(t::semibold(13.0))
+                .color(ui.visuals().hyperlink_color);
+            if ui.link(time).on_hover_text("Play from here").clicked() {
+                seek = Some(moment.seconds);
+            }
+            // The text wraps short of the row's end, where × always sits.
+            let room = (right - ui.cursor().left() - 30.0).max(60.0);
+            let top = ui.cursor().top();
+            ui.allocate_ui_with_layout(Vec2::new(room, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_max_width(room);
+                ui.add(egui::Label::new(RichText::new(&moment.note).size(13.0)).wrap());
+            });
+            let cross = Rect::from_min_size(egui::pos2(right - 22.0, top - 4.0), Vec2::new(22.0, 18.0));
+            let response = ui
+                .interact(cross, ui.id().with(("moment-delete", &moment.id)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            t::paint_chrome_button(ui, cross, &response, true, |painter, rect, color| {
+                painter.text(rect.center(), Align2::CENTER_CENTER, "×", t::regular(14.0), color);
+            });
+            if response.on_hover_text("Delete this note").clicked() {
+                delete = Some(moment.id.clone());
+            }
+        });
+    }
+    (seek, delete)
+}
+
+/// The tab the Subscriptions page opens on: the one remembered on this
+/// device while it still exists, otherwise "All" (`None`), for instance after
+/// it was deleted here or on another device.
+fn remembered_feed_tab(stored: Option<&str>, tabs: &[db::FeedTab]) -> Option<String> {
+    let stored = stored.map(str::trim).filter(|id| !id.is_empty())?;
+    tabs.iter().find(|tab| tab.tab_id == stored).map(|tab| tab.tab_id.clone())
+}
+
+/// The tab `feed:<spec>` names: one whose name it is, letter case aside, or
+/// else the one at that place in the row, counting from 1.
+fn find_feed_tab<'a>(tabs: &'a [db::FeedTab], spec: &str) -> Option<&'a db::FeedTab> {
+    let spec = spec.trim();
+    let folded = spec.to_lowercase();
+    tabs.iter().find(|tab| tab.name.to_lowercase() == folded).or_else(|| {
+        let place: usize = spec.parse().ok()?;
+        tabs.get(place.checked_sub(1)?)
+    })
+}
+
+/// What `RUSTTUBE_START=feed:<tab>` names after the colon, if anything.
+fn start_feed_tab(value: &str) -> Option<&str> {
+    match value.trim().split_once(':') {
+        Some(("feed", spec)) if !spec.trim().is_empty() => Some(spec.trim()),
+        _ => None,
+    }
+}
+
+/// The tab editor's list: every subscription, then the channels in the tab
+/// that are not subscriptions, so those can be taken out too.
+fn picker_rows(subs: &[Subscription], members: &[db::FeedTabChannel]) -> Vec<PickerRow> {
+    let inside: HashSet<&str> = members.iter().map(|member| member.channel_id.as_str()).collect();
+    let subscribed: HashSet<&str> = subs.iter().map(|sub| sub.channel_id.as_str()).collect();
+    let row = |channel_id: &str, name: &str, avatar: &str, subscribed: bool| {
+        let name = if name.is_empty() { channel_id } else { name };
+        // An avatar off YouTube's image hosts, say from a sync file, is not fetched.
+        let avatar = if is_youtube_image(avatar) { avatar } else { "" };
+        PickerRow {
+            channel_id: channel_id.to_string(),
+            name: name.to_string(),
+            avatar: avatar.to_string(),
+            key: name.to_lowercase(),
+            subscribed,
+            inside: inside.contains(channel_id),
+        }
+    };
+    let mut rows: Vec<PickerRow> = subs
+        .iter()
+        .map(|sub| row(&sub.channel_id, &sub.channel_name, &sub.channel_avatar, true))
+        .collect();
+    let mut others: Vec<PickerRow> = members
+        .iter()
+        .filter(|member| !subscribed.contains(member.channel_id.as_str()))
+        .map(|member| row(&member.channel_id, &member.channel_name, &member.channel_avatar, false))
+        .collect();
+    others.sort_by(|a, b| a.key.cmp(&b.key));
+    rows.append(&mut others);
+    rows
+}
+
+/// The rows whose name holds `filter`, letter case aside, as indices.
+fn filter_picker(rows: &[PickerRow], filter: &str) -> Vec<usize> {
+    let filter = filter.trim().to_lowercase();
+    rows.iter()
+        .enumerate()
+        .filter(|(_, row)| row.key.contains(&filter))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// A one-line field for a tab name. Returns whether Enter confirmed it and
+/// whether Escape left it.
+fn tab_name_input(ui: &mut Ui, field: &mut TabNameField, hint: &str, width: f32) -> (bool, bool) {
+    let response = ui.add(
+        egui::TextEdit::singleline(&mut field.text)
+            .hint_text(RichText::new(hint).color(t::dim_2()))
+            .desired_width(width)
+            .margin(Vec2::new(8.0, 6.0)),
+    );
+    if std::mem::take(&mut field.focus) {
+        response.request_focus();
+    }
+    if response.changed() {
+        field.error = None;
+    }
+    let (enter, escape) =
+        ui.input(|input| (input.key_pressed(egui::Key::Enter), input.key_pressed(egui::Key::Escape)));
+    (response.lost_focus() && enter, response.lost_focus() && escape)
+}
+
+/// The video `RUSTTUBE_START=notes:<id>` opens the Notes page on.
+fn start_notes_video(value: &str) -> Option<String> {
+    match value.trim().split_once(':') {
+        Some(("notes", id)) if rusttube_youtube::is_video_id(id) => Some(id.to_string()),
+        _ => None,
+    }
+}
+
+/// The Settings tab `RUSTTUBE_START=settings:<tab>` names, such as
+/// `settings:ai`. Plain `settings` names none, and the page opens on its
+/// remembered tab.
+fn start_settings_tab(value: &str) -> Option<SettingsTab> {
+    match value.trim().split_once(':') {
+        Some(("settings", tab)) => SettingsTab::from_id(tab),
+        _ => None,
+    }
+}
+
+/// The tab of the Podcasts page `RUSTTUBE_START` names: `podcasts` is New
+/// episodes, `podcasts:following` and `podcasts:search` the others.
+fn start_podcast_tab(value: &str) -> Option<PodcastTab> {
+    match value.trim() {
+        "podcasts" => Some(PodcastTab::Episodes),
+        "podcasts:following" => Some(PodcastTab::Following),
+        "podcasts:search" => Some(PodcastTab::Search),
+        _ => None,
+    }
+}
+
+/// The page `RUSTTUBE_START` names: `channel:<id>`, `channel-podcasts:<id>`
+/// (the channel's Podcasts tab), `playlist:<id>`,
+/// `podcast:<id>`, `local-playlist:<id>`, `video:<id>`, `settings:<tab>`,
+/// `feed:<tab name or place>`,
+/// `feed-edit`, `podcasts[:<tab>]`, or one of the pages that need no id.
+/// Anything else is ignored.
+fn start_route(value: &str) -> Option<Route> {
+    let value = value.trim();
+    if start_podcast_tab(value).is_some() {
+        return Some(Route::Podcasts);
+    }
+    match value.split_once(':') {
+        Some(("channel" | "channel-podcasts", id)) if rusttube_youtube::is_channel_id(id) => {
+            Some(Route::Channel(id.to_string()))
+        }
+        Some(("playlist", id)) if rusttube_youtube::is_playlist_id(id) => {
+            Some(Route::RemotePlaylist(id.to_string()))
+        }
+        Some(("podcast", id)) if rusttube_youtube::is_playlist_id(id) => Some(Route::Podcast(id.to_string())),
+        // One of the user's own playlists, by its local id.
+        Some(("local-playlist", id)) if !id.trim().is_empty() => Some(Route::Playlist(id.trim().to_string())),
+        Some(("video", id)) if rusttube_youtube::is_video_id(id) => Some(Route::Watch(id.to_string())),
+        Some(("settings", tab)) if SettingsTab::from_id(tab).is_some() => Some(Route::Settings),
+        Some(("notes", id)) if rusttube_youtube::is_video_id(id) => Some(Route::Notes),
+        Some(("feed", _)) if start_feed_tab(value).is_some() => Some(Route::Subscriptions),
+        Some(_) => None,
+        None => match value {
+            "settings" => Some(Route::Settings),
+            "feed" | "feed-edit" => Some(Route::Subscriptions),
+            "history" => Some(Route::History),
+            "downloads" => Some(Route::Downloads),
+            "notes" => Some(Route::Notes),
+            "saved" => Some(Route::Saved),
+            "playlists" => Some(Route::Playlists),
+            "stats" => Some(Route::Stats),
+            "signin" => Some(Route::SignIn),
+            _ => None,
+        },
+    }
+}
+
+/// Whether a refresh may start: one runs at a time, and none starts before the
+/// pause YouTube asked for is over. Times are in milliseconds.
+fn may_refresh(running: bool, cooldown_until: i64, now: i64) -> bool {
+    !running && now >= cooldown_until
+}
+
+/// Whether the subscriptions feed or the podcast episodes may start a
+/// refresh. They ask the same YouTube, so neither starts while either runs,
+/// and both keep to the one pause YouTube asked for.
+fn both_feeds_may_refresh(feed_running: bool, podcasts_running: bool, cooldown_until: i64, now: i64) -> bool {
+    may_refresh(feed_running || podcasts_running, cooldown_until, now)
+}
+
+/// When the pause YouTube asked for ends, in milliseconds; 0 for never. One
+/// setting for both feeds.
+fn cooldown_until(conn: &Connection) -> i64 {
+    db::get_setting(conn, FEED_COOLDOWN_KEY).and_then(|until| until.parse().ok()).unwrap_or(0)
+}
+
+/// Starts the half-hour pause after YouTube turned a refresh away, whichever
+/// feed it was.
+fn start_cooldown(conn: &Connection, now: i64) -> rusqlite::Result<()> {
+    db::set_setting(conn, FEED_COOLDOWN_KEY, &(now + FEED_COOLDOWN_MS).to_string())
+}
+
+/// What a finished episodes refresh has to say, in the words the
+/// subscriptions feed uses.
+fn podcast_note(asked: usize, failed: usize, blocked: bool) -> Option<String> {
+    if blocked {
+        Some("YouTube asked for a pause. Podcasts refresh again in 30 minutes.".into())
+    } else if failed == 0 {
+        None
+    } else if failed == asked {
+        Some("Could not refresh the podcasts".into())
+    } else if failed == 1 {
+        Some("Could not refresh 1 podcast".into())
+    } else {
+        Some(format!("Could not refresh {failed} podcasts"))
+    }
+}
+
+/// Writes what one podcast answered into the episode cache. A failure only
+/// stamps the podcast: the episodes cached for it earlier stay.
+fn store_podcast_feed(
+    conn: &Connection,
+    playlist_id: &str,
+    answer: &Result<PodcastFeed, String>,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let result = match answer {
+        Ok(feed) => {
+            let rows: Vec<db::PodcastEpisode> = feed
+                .episodes
+                .iter()
+                .enumerate()
+                .map(|(position, card)| db::PodcastEpisode {
+                    playlist_id: playlist_id.to_string(),
+                    video_id: card.id.clone(),
+                    title: card.title.clone(),
+                    channel_id: card.channel_id.clone(),
+                    channel_name: card.channel_name.clone(),
+                    podcast_title: String::new(),
+                    published: card.published_unix,
+                    published_exact: feed.exact,
+                    views: card.views,
+                    duration: card.duration,
+                    position: position as i64,
+                })
+                .collect();
+            db::upsert_podcast_episodes(conn, &rows, now)?;
+            if rows.is_empty() { "empty" } else { "ok" }
+        }
+        Err(error) => error,
+    };
+    db::stamp_podcast(conn, playlist_id, result, now)
+}
+
+/// The card of a cached episode. The podcast's name stands where the
+/// channel's would; the channel id stays, so the name still opens the
+/// channel. Its age is written now, from the stored time.
+fn episode_card(episode: db::PodcastEpisode) -> VideoCard {
+    VideoCard {
+        thumbnail: rusttube_youtube::thumbnail(&episode.video_id),
+        published: if episode.published > 0 {
+            t::format_relative(episode.published * 1000)
+        } else {
+            String::new()
+        },
+        id: episode.video_id,
+        title: episode.title,
+        channel_id: episode.channel_id,
+        channel_name: if episode.podcast_title.is_empty() { episode.channel_name } else { episode.podcast_title },
+        channel_avatar: String::new(),
+        duration: episode.duration,
+        views: episode.views,
+        published_unix: episode.published,
+        live: false,
+    }
+}
+
+/// A podcast's episodes newest first, by the ages its page gave them. The
+/// sort is stable, so episodes of the same age keep the playlist's order,
+/// and those without an age go last. An ordinary playlist keeps its order.
+fn newest_first_if_podcast(playlist: &mut RemotePlaylist) {
+    if playlist.podcast.is_some() {
+        playlist.videos.sort_by_key(|video| (video.published_unix == 0, std::cmp::Reverse(video.published_unix)));
+    }
+}
+
+/// The part of a picture, as texture coordinates, that fills a frame of
+/// `aspect` (width over height) without stretching it: the middle of it.
+fn cover_uv(width: f32, height: f32, aspect: f32) -> Rect {
+    let full = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    if width <= 0.0 || height <= 0.0 || aspect <= 0.0 {
+        return full;
+    }
+    let picture = width / height;
+    if picture > aspect {
+        let keep = aspect / picture;
+        Rect::from_min_max(egui::pos2((1.0 - keep) / 2.0, 0.0), egui::pos2((1.0 + keep) / 2.0, 1.0))
+    } else {
+        let keep = picture / aspect;
+        Rect::from_min_max(egui::pos2(0.0, (1.0 - keep) / 2.0), egui::pos2(1.0, (1.0 + keep) / 2.0))
+    }
+}
+
+/// "459 episodes", "1 episode", or "Podcast" when the count is unknown.
+fn episode_count_text(count: i64) -> String {
+    match count {
+        0 => "Podcast".to_string(),
+        1 => "1 episode".to_string(),
+        count => format!("{} episodes", t::format_compact(count as u64)),
+    }
+}
+
+/// A podcast's description as its page shows it: the first paragraphs, up
+/// to about 400 characters, ending on a whole word.
+fn short_description(text: &str) -> String {
+    const LIMIT: usize = 400;
+    let text = text.trim();
+    if text.chars().count() <= LIMIT {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(LIMIT).collect();
+    let end = cut.rfind(char::is_whitespace).unwrap_or(cut.len());
+    format!("{}…", cut[..end].trim_end())
+}
+
+/// A text laid out to `width`, at most `rows` lines, ending in "…" when it
+/// does not fit.
+fn elided(
+    painter: &egui::Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    width: f32,
+    rows: usize,
+) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_string(), font, color, width);
+    job.wrap.max_rows = rows;
+    job.wrap.break_anywhere = rows == 1;
+    job.wrap.overflow_character = Some('…');
+    painter.layout_job(job)
+}
+
+/// What a finished feed refresh has to say, if anything.
+/// One action of the Library card from its file dialog to its result line, on
+/// the thread `start_library_job` gave it. `None` when the dialog was closed
+/// without a file.
+fn run_library_job(
+    job: LibraryJob,
+    conn: &Mutex<Connection>,
+    device: &str,
+) -> Option<Result<String, String>> {
+    let dialog = rfd::FileDialog::new();
+    Some(match job {
+        LibraryJob::Takeout => {
+            let path = dialog
+                .set_title("Import from Google Takeout")
+                .add_filter("Google Takeout", &["zip", "csv"])
+                .pick_file()?;
+            import_takeout(&path, conn)
+        }
+        LibraryJob::Export => {
+            let path = dialog
+                .set_title("Export library")
+                .add_filter("RustTube library", &["json"])
+                .set_file_name("rusttube-library.json")
+                .save_file()?;
+            export_library(&path, conn, device)
+        }
+        LibraryJob::Import => {
+            let path = dialog
+                .set_title("Import library")
+                .add_filter("RustTube library", &["json"])
+                .pick_file()?;
+            import_library(&path, conn)
+        }
+    })
+}
+
+/// Follows the channels of a Takeout archive or `subscriptions.csv`. The
+/// file is read before the database is locked, so the window never waits on
+/// the disk.
+fn import_takeout(path: &Path, conn: &Mutex<Connection>) -> Result<String, String> {
+    let channels = rusttube_youtube::takeout::read_subscriptions(path)?;
+    let mut conn = conn.lock().map_err(|_| "database lock poisoned".to_string())?;
+    Ok(db::import_subscriptions(&mut conn, &channels)?.summary())
+}
+
+fn export_library(path: &Path, conn: &Mutex<Connection>, device: &str) -> Result<String, String> {
+    let snapshot = {
+        let conn = conn.lock().map_err(|_| "database lock poisoned".to_string())?;
+        db::library_snapshot(&conn, device)?
+    };
+    std::fs::write(path, snapshot).map_err(|e| format!("The library could not be saved: {e}"))?;
+    Ok(format!("Library saved to {}", path.display()))
+}
+
+fn import_library(path: &Path, conn: &Mutex<Connection>) -> Result<String, String> {
+    let library = db::read_library(path)?;
+    let mut conn = conn.lock().map_err(|_| "database lock poisoned".to_string())?;
+    let report = db::merge_payload(&mut conn, &library)?;
+    Ok(format!("Library imported: {} changes", report.records_applied))
+}
+
+fn feed_note(asked: usize, failed: usize, blocked: bool) -> Option<String> {
+    if blocked {
+        Some("YouTube asked for a pause. The feed refreshes again in 30 minutes.".into())
+    } else if failed == 0 {
+        None
+    } else if failed == asked {
+        Some("Could not refresh the feed".into())
+    } else if failed == 1 {
+        Some("Could not refresh 1 channel".into())
+    } else {
+        Some(format!("Could not refresh {failed} channels"))
+    }
+}
+
+/// Writes what one channel answered into the feed cache. A failure only
+/// stamps the channel: the videos cached for it earlier stay.
+fn store_channel_feed(
+    conn: &Connection,
+    channel_id: &str,
+    answer: &Result<ChannelFeed, String>,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let result = match answer {
+        Ok(feed) => {
+            let exact = feed.source == FeedSource::Rss;
+            let rows: Vec<db::FeedVideo> = feed.videos.iter().map(|card| feed_row(card, exact)).collect();
+            db::upsert_feed_videos(conn, &rows, now)?;
+            if rows.is_empty() { "empty" } else { "ok" }
+        }
+        Err(error) => error,
+    };
+    db::stamp_feed_channel(conn, channel_id, result, now)
+}
+
+/// A card as the feed cache keeps it. `exact` says whether its upload time
+/// came from a feed or was worked out from "3 weeks ago".
+fn feed_row(card: &VideoCard, exact: bool) -> db::FeedVideo {
+    db::FeedVideo {
+        video_id: card.id.clone(),
+        channel_id: card.channel_id.clone(),
+        title: card.title.clone(),
+        channel_name: card.channel_name.clone(),
+        published: card.published_unix,
+        published_exact: exact,
+        views: card.views,
+        duration: card.duration,
+        live: card.live,
+    }
+}
+
+/// The card of a cached feed video. Its age is written now, from the stored
+/// time, because the row may be days old.
+fn feed_card(video: db::FeedVideo, channel_avatar: &str) -> VideoCard {
+    VideoCard {
+        thumbnail: rusttube_youtube::thumbnail(&video.video_id),
+        published: if video.published > 0 {
+            t::format_relative(video.published * 1000)
+        } else {
+            String::new()
+        },
+        id: video.video_id,
+        title: video.title,
+        channel_id: video.channel_id,
+        channel_name: video.channel_name,
+        channel_avatar: channel_avatar.to_string(),
+        duration: video.duration,
+        views: video.views,
+        published_unix: video.published,
+        live: video.live,
+    }
+}
+
+/// Whether an image address is on one of YouTube's own image hosts.
+fn is_youtube_image(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or_default();
+    url.scheme() == "https"
+        && [".ggpht.com", ".googleusercontent.com", ".ytimg.com"]
+            .iter()
+            .any(|site| host.ends_with(site))
+}
+
+/// The length to store for a video: the one its card gave, and otherwise the
+/// one the player reports, which is 0 until it has opened the stream.
+fn watched_duration(card: i64, reported: f64) -> i64 {
+    if card > 0 {
+        card
+    } else {
+        reported as i64
+    }
+}
+
+/// Where a video starts when no time was asked for: the stored position,
+/// unless that is within its first seconds or its last ones. A live stream
+/// starts where it is now. A length of 0 is a length nobody told the card
+/// (the subscriptions feed and the library do not), not a live stream, so
+/// such a video resumes too.
+fn resume_point(live: bool, resume: i64, duration: i64) -> f64 {
+    if !live && resume > 5 && (duration == 0 || resume < duration - 10) {
+        resume as f64
+    } else {
+        0.0
+    }
+}
+
+/// The position and the length history keeps for what is being watched. A
+/// live stream has neither: there is nothing to come back to, and the numbers
+/// mpv reports for one would list it under Continue watching or tick it off
+/// as watched. Its watch time is counted all the same.
+fn watch_progress(live: bool, duration_hint: i64, position: f64, reported: f64) -> (i64, i64) {
+    if live {
+        (0, 0)
+    } else {
+        (position as i64, watched_duration(duration_hint, reported))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn memory_library() -> Mutex<Connection> {
+        let conn = Connection::open_in_memory().expect("open");
+        db::init(&conn).expect("init");
+        Mutex::new(conn)
+    }
+
+    /// Cancel closes the sign-in page while YouTube is still being asked: the
+    /// answer that comes later is for no one, and so is one for an attempt
+    /// before the present one.
+    #[test]
+    fn a_sign_in_answer_is_taken_only_by_the_attempt_still_waiting_for_it() {
+        let flow = |finishing| SignInFlow {
+            view: None,
+            opened: Instant::now(),
+            last_read: Instant::now(),
+            found: None,
+            finishing,
+            first_page_logged: false,
+            bounds: [0; 4],
+        };
+        assert!(sign_in_awaits(Some(&flow(Some(2))), 2));
+        assert!(!sign_in_awaits(Some(&flow(Some(2))), 1), "an earlier attempt, cancelled and started over");
+        assert!(!sign_in_awaits(Some(&flow(None)), 2), "a new page that has asked nothing yet");
+        assert!(!sign_in_awaits(None, 2), "cancelled, or the page was left");
+    }
+
+    /// A file in the temporary folder that no other test uses.
+    fn temp_file(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("rusttube-app-test-{}-{name}", std::process::id()))
+    }
+
+    fn subscription_names(conn: &Mutex<Connection>) -> Vec<String> {
+        db::list_subscriptions(&conn.lock().unwrap()).into_iter().map(|sub| sub.channel_name).collect()
+    }
+
+    #[test]
+    fn a_takeout_file_ends_as_subscriptions_and_one_result_line() {
+        let conn = memory_library();
+        db::set_subscription(&conn.lock().unwrap(), "UC0000000000000000000001", "Already Here", "", true)
+            .unwrap();
+        let path = temp_file("subscriptions.csv");
+        std::fs::write(
+            &path,
+            "Channel Id,Channel Url,Channel Title\n\
+             UC0000000000000000000001,http://www.youtube.com/channel/UC0000000000000000000001,Already Here\n\
+             UC0000000000000000000002,http://www.youtube.com/channel/UC0000000000000000000002,New One\n\
+             UC0000000000000000000003,https://www.youtube.com/channel/UC0000000000000000000003,\"New, Two\"\n",
+        )
+        .unwrap();
+        let line = import_takeout(&path, &conn);
+        assert_eq!(line, Ok("2 added, 1 already subscribed".to_string()));
+        assert_eq!(subscription_names(&conn), ["Already Here", "New One", "New, Two"]);
+
+        // A file that is something else gives its one line and changes nothing.
+        std::fs::write(&path, "not a list of channels").unwrap();
+        let refused = import_takeout(&path, &conn);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(refused, Err("This file has no subscriptions in it.".to_string()));
+        assert_eq!(subscription_names(&conn).len(), 3);
+    }
+
+    #[test]
+    fn a_library_goes_out_to_a_file_and_into_another_install() {
+        let a = memory_library();
+        db::set_subscription(&a.lock().unwrap(), "UC0000000000000000000001", "Followed", "", true).unwrap();
+        db::set_saved(&a.lock().unwrap(), "savedvideo1", "Saved", "UC0000000000000000000001", "Followed", 300, true)
+            .unwrap();
+        let path = temp_file("library.json");
+        assert_eq!(export_library(&path, &a, "dev-a"), Ok(format!("Library saved to {}", path.display())));
+
+        let b = memory_library();
+        // One subscription and one saved video are new to it.
+        assert_eq!(import_library(&path, &b), Ok("Library imported: 2 changes".to_string()));
+        assert_eq!(subscription_names(&b), ["Followed"]);
+        assert!(db::is_saved(&b.lock().unwrap(), "savedvideo1"));
+        // The same file again has nothing newer than what is here now.
+        assert_eq!(import_library(&path, &b), Ok("Library imported: 0 changes".to_string()));
+
+        std::fs::write(&path, "{}").unwrap();
+        let refused = import_library(&path, &b);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(refused, Err("This file is not a RustTube library.".to_string()));
+    }
 
     #[test]
     fn previews_start_at_ten_percent_clamped_between_five_and_thirty_seconds() {
@@ -8823,6 +15130,81 @@ mod tests {
     }
 
     #[test]
+    fn the_save_menu_opens_above_a_control_bar_that_has_room_over_it() {
+        // A large window: the bar at the bottom of a tall player.
+        let area = Rect::from_min_max(egui::pos2(264.0, 56.0), egui::pos2(1900.0, 1060.0));
+        let bar = Rect::from_min_max(egui::pos2(300.0, 780.0), egui::pos2(1300.0, 860.0));
+        let button = Rect::from_min_max(egui::pos2(1100.0, 816.0), egui::pos2(1134.0, 850.0));
+        let place = bookmark_menu_place(area, bar, button);
+        assert_eq!(place.align, egui::RectAlign::TOP_END);
+        // Its bottom is over the bar's top, not over the button's.
+        assert_eq!(place.gap, button.top() - bar.top() + MENU_CLEARANCE);
+        // All of it below the top bar.
+        assert!(bar.top() - MENU_CLEARANCE - place.room - POPUP_FRAME_ALLOWANCE >= area.top());
+    }
+
+    #[test]
+    fn under_a_short_player_the_save_menu_opens_below_its_bar_inside_the_page() {
+        // 900 by 560: the player is short and at the top, with no room over
+        // its bar for the menu between it and the top bar.
+        let area = Rect::from_min_max(egui::pos2(264.0, 56.0), egui::pos2(880.0, 540.0));
+        let bar = Rect::from_min_max(egui::pos2(278.0, 106.0), egui::pos2(570.0, 186.0));
+        let button = Rect::from_min_max(egui::pos2(414.0, 146.0), egui::pos2(448.0, 180.0));
+        let place = bookmark_menu_place(area, bar, button);
+        assert_eq!(place.align, egui::RectAlign::BOTTOM_START, "below, and not over the sidebar");
+        let top = button.bottom() + place.gap;
+        assert_eq!(top, bar.bottom() + MENU_CLEARANCE, "clear of the whole control bar");
+        assert!(top + place.room + POPUP_FRAME_ALLOWANCE <= area.bottom());
+        assert!(button.left() + BOOKMARK_MENU_OUTER_WIDTH <= area.right());
+    }
+
+    #[test]
+    fn the_save_menu_never_claims_more_height_than_the_page_has() {
+        // A page with less height than the menu's frame on either side.
+        let area = Rect::from_min_max(egui::pos2(0.0, 56.0), egui::pos2(900.0, 80.0));
+        let point = Rect::from_center_size(egui::pos2(450.0, 68.0), Vec2::ZERO);
+        assert_eq!(bookmark_menu_place(area, point, point).room, 0.0);
+        let area = Rect::from_min_max(egui::pos2(0.0, 56.0), egui::pos2(900.0, 120.0));
+        let point = Rect::from_center_size(egui::pos2(450.0, 90.0), Vec2::ZERO);
+        let place = bookmark_menu_place(area, point, point);
+        assert!(90.0 - MENU_CLEARANCE - place.room - POPUP_FRAME_ALLOWANCE >= area.top());
+        // The list gives up its height before the field under it does.
+        assert_eq!(playlist_list_height(-20.0), 0.0);
+        assert_eq!(playlist_list_height(120.0), 120.0);
+        assert_eq!(playlist_list_height(900.0), BOOKMARK_PLAYLISTS_HEIGHT);
+    }
+
+    #[test]
+    fn with_the_speed_off_every_motion_is_done_at_once() {
+        assert_eq!(anim_preset("off"), "off");
+        assert_eq!(anim_scale("off"), 0.0);
+        let duration = REVEAL_DURATION * anim_scale("off");
+        assert_eq!(motion_progress(0.0, duration), 1.0, "no division by a zero duration");
+        assert!(transition_finished(0.0, duration));
+        assert_eq!(motion_progress(0.16, 0.32), 0.5);
+        assert_eq!(motion_progress(1.0, 0.32), 1.0);
+    }
+
+    #[test]
+    fn a_toast_rises_rests_and_leaves_the_way_it_came() {
+        let travel = 0.24;
+        let (start, next) = toast_motion(0.0, travel);
+        assert_eq!(start, 0.0);
+        assert_eq!(next, Duration::from_millis(16));
+        let (arriving, _) = toast_motion(0.06, travel);
+        assert!(arriving > 0.3 && arriving < 1.0);
+        // Resting, it sleeps until it has to leave.
+        let (resting, next) = toast_motion(1.0, travel);
+        assert_eq!(resting, 1.0);
+        assert!(next > Duration::from_secs(2));
+        let (leaving, next) = toast_motion(TOAST_SECONDS - 0.06, travel);
+        assert!((leaving - arriving).abs() < 1e-4, "it leaves along the path it came by");
+        assert_eq!(next, Duration::from_millis(16));
+        // With the motion off it simply appears and goes.
+        assert_eq!(toast_motion(0.0, 0.0).0, 1.0);
+    }
+
+    #[test]
     fn sidebar_target_follows_pin_and_pointer() {
         let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1200.0, 800.0));
         // Pinning always wins.
@@ -8866,26 +15248,969 @@ mod tests {
         assert_eq!(sidebar_target(false, true, 0.1, Some(panel), screen), 1.0);
         // Closed: hovering the content area does nothing.
         assert_eq!(sidebar_target(false, true, 0.0, Some(panel), screen), 0.0);
+    }
+
+    #[test]
+    fn top_bar_target_is_pinned_or_follows_the_pointer() {
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1200.0, 800.0));
+        let page = Some(egui::pos2(600.0, 400.0));
+        // Pinned is always shown, wherever the pointer is or is not.
+        assert_eq!(top_bar_target(true, 0.0, None, screen, false), 1.0);
+        assert_eq!(top_bar_target(true, 1.0, page, screen, false), 1.0);
+        // Hidden: the top 16 points reopen it, anything lower does not.
+        assert_eq!(top_bar_target(false, 0.0, Some(egui::pos2(600.0, 4.0)), screen, false), 1.0);
+        assert_eq!(top_bar_target(false, 0.0, Some(egui::pos2(600.0, 16.0)), screen, false), 1.0);
+        assert_eq!(top_bar_target(false, 0.0, Some(egui::pos2(600.0, 40.0)), screen, false), 0.0);
+        // Shown: the whole 56-point bar plus 14 points of slack keep it open.
+        assert_eq!(top_bar_target(false, 1.0, Some(egui::pos2(600.0, 40.0)), screen, false), 1.0);
+        assert_eq!(top_bar_target(false, 0.3, Some(egui::pos2(600.0, 70.0)), screen, false), 1.0);
+        assert_eq!(top_bar_target(false, 1.0, Some(egui::pos2(600.0, 71.0)), screen, false), 0.0);
+        // Over the page, or out of the window, it hides.
+        assert_eq!(top_bar_target(false, 1.0, page, screen, false), 0.0);
+        assert_eq!(top_bar_target(false, 1.0, None, screen, false), 0.0);
+        // Typing in the search field or an open dropdown keeps it shown.
+        assert_eq!(top_bar_target(false, 1.0, page, screen, true), 1.0);
+        assert_eq!(top_bar_target(false, 0.0, None, screen, true), 1.0);
         // No pointer (window unfocused) settles hidden.
         assert_eq!(sidebar_target(false, true, 0.8, None, screen), 0.0);
     }
 
     #[test]
-    fn channel_prefetch_waits_until_the_end_is_near() {
+    fn the_next_page_waits_until_the_end_is_near() {
         // Content far below the viewport: nothing to do yet.
-        assert!(!wants_more_page(1000.0, 4000.0, false, false, 1));
+        assert!(!wants_more_page(1000.0, 4000.0, false, true));
         // Within two card rows of the end.
-        assert!(wants_more_page(1000.0, 1500.0, false, false, 1));
-        // Never while a page is in flight, when exhausted, or at the cap.
-        assert!(!wants_more_page(1000.0, 1100.0, true, false, 1));
-        assert!(!wants_more_page(1000.0, 1100.0, false, true, 1));
-        assert!(!wants_more_page(
-            1000.0,
-            1100.0,
-            false,
-            false,
-            CHANNEL_PAGE_LIMIT
-        ));
+        assert!(wants_more_page(1000.0, 1500.0, false, true));
+        // Never while a page is in flight, or when YouTube gave no token for
+        // another one.
+        assert!(!wants_more_page(1000.0, 1100.0, true, true));
+        assert!(!wants_more_page(1000.0, 1100.0, false, false));
+    }
+
+    fn comment(id: &str) -> Comment {
+        Comment {
+            id: id.into(),
+            author: "@someone".into(),
+            text: "A comment".into(),
+            likes: String::new(),
+            published: "1 day ago".into(),
+            replies: None,
+            reply_count: String::new(),
+        }
+    }
+
+    fn comment_page(ids: &[&str], next: Option<&str>) -> Result<Page<Comment>, String> {
+        Ok(Page { items: ids.iter().map(|id| comment(id)).collect(), next: next.map(str::to_owned) })
+    }
+
+    fn comment_ids(list: &CommentList) -> Vec<&str> {
+        list.items.iter().map(|comment| comment.id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_comment_list_grows_a_page_at_a_time() {
+        let mut list = CommentList::starting("first".into());
+        assert_eq!(list.ask().as_deref(), Some("first"));
+        // While that page is on its way, asking again sends nothing.
+        assert!(list.loading);
+        assert_eq!(list.ask(), None);
+
+        list.receive("first", comment_page(&["a", "b"], Some("second")));
+        assert_eq!(comment_ids(&list), ["a", "b"]);
+        assert!(!list.loading);
+        assert_eq!(list.ask().as_deref(), Some("second"));
+        list.receive("second", comment_page(&["c"], None));
+        assert_eq!(comment_ids(&list), ["a", "b", "c"]);
+
+        // The last page leaves nothing to ask for: no "Load more".
+        assert_eq!(list.next, None);
+        assert_eq!(list.ask(), None);
+        assert!(!list.loading);
+    }
+
+    /// A video opened twice in a row asks for its first comments twice.
+    #[test]
+    fn a_comment_list_drops_an_answer_it_is_not_waiting_for() {
+        let mut list = CommentList::starting("first".into());
+        list.ask();
+        list.receive("first", comment_page(&["a", "b"], Some("second")));
+        // The user asks for more, and the other first page arrives instead.
+        list.ask();
+        list.receive("first", comment_page(&["a", "b"], Some("second")));
+        assert_eq!(comment_ids(&list), ["a", "b"]);
+        assert!(list.loading);
+        list.receive("second", comment_page(&["c"], None));
+        assert_eq!(comment_ids(&list), ["a", "b", "c"]);
+
+        // Nothing was asked for, so nothing is taken.
+        list.receive("second", comment_page(&["c"], None));
+        assert_eq!(comment_ids(&list), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_comment_page_that_failed_can_be_asked_for_again() {
+        let mut list = CommentList::starting("first".into());
+        list.ask();
+        list.receive("first", comment_page(&["a"], Some("second")));
+        list.ask();
+        list.receive("second", Err("Could not connect to YouTube".into()));
+        // What was loaded stays, with the reason and the same token.
+        assert_eq!(comment_ids(&list), ["a"]);
+        assert_eq!(list.failed.as_deref(), Some("Could not connect to YouTube"));
+        assert!(!list.loading);
+
+        assert_eq!(list.ask().as_deref(), Some("second"));
+        assert_eq!(list.failed, None);
+        list.receive("second", comment_page(&["b"], None));
+        assert_eq!(comment_ids(&list), ["a", "b"]);
+    }
+
+    /// A search has one page that grows, so its scroll position belongs to
+    /// the query and nothing else.
+    #[test]
+    fn a_search_keeps_one_scroll_position_per_query() {
+        assert_eq!(Route::Search("rust egui".into()).scroll_key(), "search:rust egui");
+        assert_eq!(Route::Search("rust egui".into()).nav_key(), "search");
+        assert!(Route::Search("rust".into()) != Route::Search("rust egui".into()));
+    }
+
+    fn feed_tab(id: &str, name: &str) -> db::FeedTab {
+        db::FeedTab { tab_id: id.into(), name: name.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn the_start_route_opens_the_subscriptions_page_on_the_tab_it_names() {
+        assert!(start_route("feed") == Some(Route::Subscriptions));
+        assert!(start_route("feed-edit") == Some(Route::Subscriptions));
+        assert!(start_route("feed:Tech") == Some(Route::Subscriptions));
+        assert!(start_route(" feed:2 ") == Some(Route::Subscriptions));
+        assert!(start_route("feed:").is_none());
+        assert_eq!(start_feed_tab("feed:Tech"), Some("Tech"));
+        assert_eq!(start_feed_tab(" feed: Car care "), Some("Car care"));
+        assert_eq!(start_feed_tab("feed"), None);
+        assert_eq!(start_feed_tab("feed:  "), None);
+        assert_eq!(start_feed_tab("settings:ai"), None);
+
+        let tabs = [feed_tab("a", "Tech"), feed_tab("b", "Music"), feed_tab("c", "1984")];
+        let found = |spec: &str| find_feed_tab(&tabs, spec).map(|tab| tab.tab_id.as_str());
+        assert_eq!(found("music"), Some("b"));
+        assert_eq!(found("1"), Some("a"));
+        assert_eq!(found("2"), Some("b"));
+        // A name wins over a place.
+        assert_eq!(found("1984"), Some("c"));
+        assert_eq!(found("0"), None);
+        assert_eq!(found("4"), None);
+        assert_eq!(found("News"), None);
+    }
+
+    #[test]
+    fn the_remembered_tab_falls_back_to_all_once_it_is_gone() {
+        let tabs = [feed_tab("a", "Tech"), feed_tab("b", "Music")];
+        assert_eq!(remembered_feed_tab(Some("b"), &tabs).as_deref(), Some("b"));
+        assert_eq!(remembered_feed_tab(Some("deleted"), &tabs), None);
+        assert_eq!(remembered_feed_tab(Some(""), &tabs), None);
+        assert_eq!(remembered_feed_tab(None, &tabs), None);
+        assert_eq!(remembered_feed_tab(Some("a"), &[]), None);
+
+        // Through the database: the setting outlives a tab deleted since.
+        let conn = Connection::open_in_memory().expect("open");
+        db::init(&conn).expect("init");
+        let tab = db::create_feed_tab(&conn, "Tech").expect("tab");
+        db::set_setting(&conn, FEED_TAB_KEY, &tab.tab_id).expect("remembered");
+        let stored = db::get_setting(&conn, FEED_TAB_KEY);
+        assert_eq!(remembered_feed_tab(stored.as_deref(), &db::list_feed_tabs(&conn)), Some(tab.tab_id.clone()));
+        db::delete_feed_tab(&conn, &tab.tab_id).expect("deleted");
+        assert_eq!(remembered_feed_tab(stored.as_deref(), &db::list_feed_tabs(&conn)), None);
+        // And it stays on this device.
+        assert!(!db::SYNCED_SETTINGS.contains(&FEED_TAB_KEY));
+    }
+
+    #[test]
+    fn the_tab_picker_lists_subscriptions_then_tab_only_channels_and_filters_by_name() {
+        let sub = |id: &str, name: &str| Subscription { channel_id: id.into(), channel_name: name.into(), ..Default::default() };
+        let member = |id: &str, name: &str| db::FeedTabChannel {
+            tab_id: "t".into(),
+            channel_id: id.into(),
+            channel_name: name.into(),
+            ..Default::default()
+        };
+        let subs = [sub("UC1", "Alpha Cars"), sub("UC2", "Beta Music")];
+        let members = [member("UC2", "Beta Music"), member("UC9", "Zeta Detail"), member("UC8", "")];
+        let rows = picker_rows(&subs, &members);
+        let summary: Vec<(&str, bool, bool)> =
+            rows.iter().map(|row| (row.name.as_str(), row.subscribed, row.inside)).collect();
+        assert_eq!(
+            summary,
+            [
+                ("Alpha Cars", true, false),
+                ("Beta Music", true, true),
+                // A channel without a name is listed by its id.
+                ("UC8", false, true),
+                ("Zeta Detail", false, true),
+            ]
+        );
+        assert_eq!(filter_picker(&rows, ""), [0, 1, 2, 3]);
+        assert_eq!(filter_picker(&rows, " CAR"), [0]);
+        assert_eq!(filter_picker(&rows, "detail"), [3]);
+        assert!(filter_picker(&rows, "nothing").is_empty());
+    }
+
+    #[test]
+    fn the_start_route_opens_the_page_it_names() {
+        let channel = "UCuAXFkgsw1L7xaCfnd5JJOw";
+        let playlist = "PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI";
+        let video = "dQw4w9WgXcQ";
+        assert!(start_route(&format!("channel:{channel}")) == Some(Route::Channel(channel.into())));
+        assert!(start_route(&format!("channel-podcasts:{channel}")) == Some(Route::Channel(channel.into())));
+        assert!(start_route("channel-podcasts:nope").is_none());
+        assert!(start_route(&format!("playlist:{playlist}")) == Some(Route::RemotePlaylist(playlist.into())));
+        assert!(start_route(&format!("video:{video}")) == Some(Route::Watch(video.into())));
+        assert!(start_route(&format!("podcast:{playlist}")) == Some(Route::Podcast(playlist.into())));
+        assert!(start_route("podcast:not/an/id").is_none());
+        assert!(start_route("podcasts") == Some(Route::Podcasts));
+        assert!(start_route("podcasts:following") == Some(Route::Podcasts));
+        assert!(start_route(" podcasts:search ") == Some(Route::Podcasts));
+        assert!(start_route("podcasts:elsewhere").is_none());
+        assert!(start_route("settings") == Some(Route::Settings));
+        assert!(start_route("history") == Some(Route::History));
+        assert!(start_route("downloads") == Some(Route::Downloads));
+        assert!(start_route("saved") == Some(Route::Saved));
+        assert!(start_route("playlists") == Some(Route::Playlists));
+        assert!(start_route("stats") == Some(Route::Stats));
+        assert!(start_route(" settings ") == Some(Route::Settings));
+        assert!(start_route("signin") == Some(Route::SignIn));
+        assert!(start_route("signin:x").is_none());
+        assert!(start_route("notes") == Some(Route::Notes));
+        assert!(start_route(&format!("notes:{video}")) == Some(Route::Notes));
+        assert!(start_route("notes:not-an-id").is_none());
+        for tab in ["playback", "interface", "account", "library", "ai"] {
+            assert!(start_route(&format!("settings:{tab}")) == Some(Route::Settings), "{tab}");
+        }
+    }
+
+    #[test]
+    fn the_start_route_opens_the_podcast_tab_it_names() {
+        assert_eq!(start_podcast_tab("podcasts"), Some(PodcastTab::Episodes));
+        assert_eq!(start_podcast_tab("podcasts:following"), Some(PodcastTab::Following));
+        assert_eq!(start_podcast_tab(" podcasts:search "), Some(PodcastTab::Search));
+        for value in ["podcasts:", "podcasts:new", "podcast:PLx", "feed", ""] {
+            assert_eq!(start_podcast_tab(value), None, "{value:?}");
+        }
+        // Each tab of the row is one a start route can name.
+        assert_eq!(PodcastTab::ALL.map(PodcastTab::label), ["New episodes", "Following", "Search"]);
+    }
+
+    #[test]
+    fn the_start_route_opens_the_notes_of_the_video_it_names() {
+        assert_eq!(start_notes_video("notes:dQw4w9WgXcQ").as_deref(), Some("dQw4w9WgXcQ"));
+        assert_eq!(start_notes_video(" notes:dQw4w9WgXcQ ").as_deref(), Some("dQw4w9WgXcQ"));
+        for value in ["notes", "notes:", "notes:short", "video:dQw4w9WgXcQ"] {
+            assert_eq!(start_notes_video(value), None, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn the_start_route_opens_the_settings_tab_it_names() {
+        assert_eq!(start_settings_tab("settings:playback"), Some(SettingsTab::Playback));
+        assert_eq!(start_settings_tab("settings:interface"), Some(SettingsTab::Interface));
+        assert_eq!(start_settings_tab("settings:account"), Some(SettingsTab::Account));
+        assert_eq!(start_settings_tab("settings:library"), Some(SettingsTab::Library));
+        assert_eq!(start_settings_tab(" settings:ai "), Some(SettingsTab::Ai));
+        assert_eq!(start_settings_tab("settings:views"), Some(SettingsTab::Views));
+        // Plain "settings" keeps the remembered tab.
+        assert_eq!(start_settings_tab("settings"), None);
+        for value in ["settings:extra", "settings:", "settings:AI", "video:ai", "history"] {
+            assert_eq!(start_settings_tab(value), None, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn every_settings_tab_id_round_trips() {
+        for tab in SettingsTab::ALL {
+            assert_eq!(SettingsTab::from_id(tab.id()), Some(tab));
+        }
+        assert_eq!(SettingsTab::from_id("extra"), None);
+        assert_eq!(SettingsTab::from_id(""), None);
+    }
+
+    #[test]
+    fn a_link_into_settings_opens_the_tab_it_is_about() {
+        assert_eq!(SettingsLink::AiSummaries.tab(), SettingsTab::Ai);
+        assert_eq!(SettingsLink::Account.tab(), SettingsTab::Account);
+        assert_eq!(SettingsLink::Sync.tab(), SettingsTab::Library);
+        assert_eq!(SettingsLink::Update.tab(), SettingsTab::Library);
+    }
+
+    #[test]
+    fn only_tabs_with_draft_settings_show_the_save_action() {
+        assert!(SettingsTab::Playback.shows_save());
+        assert!(SettingsTab::Interface.shows_save());
+        assert!(SettingsTab::Library.shows_save());
+        assert!(SettingsTab::Ai.shows_save());
+        assert!(!SettingsTab::Account.shows_save());
+        assert!(!SettingsTab::Views.shows_save());
+    }
+
+    #[test]
+    fn the_views_tab_follows_interface_and_is_a_start_route() {
+        assert_eq!(SettingsTab::from_id("views"), Some(SettingsTab::Views));
+        assert_eq!(SettingsTab::Views.label(), "Views");
+        let after_interface = SettingsTab::ALL
+            .iter()
+            .position(|tab| *tab == SettingsTab::Interface)
+            .map(|index| SettingsTab::ALL[index + 1]);
+        assert_eq!(after_interface, Some(SettingsTab::Views));
+        assert!(start_route("settings:views") == Some(Route::Settings));
+    }
+
+    #[test]
+    fn every_view_switch_starts_on_under_its_own_synced_key() {
+        let expected = [
+            (ViewSwitch::UpNext, "view_watch_up_next"),
+            (ViewSwitch::Description, "view_watch_description"),
+            (ViewSwitch::Comments, "view_watch_comments"),
+            (ViewSwitch::SearchTitles, "view_search_titles"),
+        ];
+        assert_eq!(ViewSwitch::ALL.len(), expected.len());
+        let prefs = ViewPrefs::default();
+        for (switch, key) in expected {
+            assert_eq!(switch.key(), key);
+            assert!(switch.default_on(), "{key}");
+            assert!(prefs.shows(switch), "{key}");
+            assert!(db::SYNCED_SETTINGS.contains(&key), "{key} is not synced");
+        }
+        // Every switch is on exactly one card of the tab.
+        for switch in ViewSwitch::ALL {
+            let cards = VIEW_CARDS.iter().filter(|card| card.switches.contains(&switch)).count();
+            assert_eq!(cards, 1, "{switch:?}");
+        }
+    }
+
+    #[test]
+    fn view_switches_read_off_only_from_a_stored_zero() {
+        let library = memory_library();
+        let conn = library.lock().unwrap();
+        assert_eq!(ViewPrefs::read(&conn), ViewPrefs::default());
+        db::set_setting(&conn, "view_watch_comments", "0").unwrap();
+        db::set_setting(&conn, "view_watch_up_next", "1").unwrap();
+        db::set_setting(&conn, "view_search_titles", " 0 ").unwrap();
+        let prefs = ViewPrefs::read(&conn);
+        assert!(!prefs.shows(ViewSwitch::Comments));
+        assert!(!prefs.shows(ViewSwitch::SearchTitles));
+        assert!(prefs.shows(ViewSwitch::UpNext));
+        assert!(prefs.shows(ViewSwitch::Description));
+    }
+
+    #[test]
+    fn comments_are_requested_only_while_they_are_shown() {
+        let fresh = CommentList::starting("first".to_string());
+        assert!(first_comments_due(true, Some(&fresh)));
+        assert!(!first_comments_due(false, Some(&fresh)));
+        // Turned off with no request made, the list still holds its first
+        // token, so turning comments on asks then.
+        let mut list = CommentList::starting("first".to_string());
+        assert!(!first_comments_due(false, Some(&list)));
+        assert_eq!(list.ask().as_deref(), Some("first"));
+        // Asked once: not asked again while it is on its way.
+        assert!(!first_comments_due(true, Some(&list)));
+        // A video with comments turned off by its uploader has no list.
+        assert!(!first_comments_due(true, None));
+        let failed = CommentList { failed: Some("offline".to_string()), ..CommentList::starting("first".to_string()) };
+        assert!(!first_comments_due(true, Some(&failed)));
+    }
+
+    #[test]
+    fn only_search_cards_lose_their_titles() {
+        let mut prefs = ViewPrefs::default();
+        assert!(prefs.grid_titles(Grid::Search));
+        assert!(prefs.grid_titles(Grid::Other));
+        prefs.set(ViewSwitch::SearchTitles, false);
+        assert!(!prefs.grid_titles(Grid::Search));
+        assert!(prefs.grid_titles(Grid::Other));
+        // The watch page switches do not touch any grid.
+        let mut watch_off = ViewPrefs::default();
+        watch_off.set(ViewSwitch::UpNext, false);
+        watch_off.set(ViewSwitch::Description, false);
+        watch_off.set(ViewSwitch::Comments, false);
+        assert!(watch_off.grid_titles(Grid::Search));
+    }
+
+    #[test]
+    fn the_saved_ids_follow_every_save_and_removal() {
+        let library = memory_library();
+        let conn = library.lock().unwrap();
+        let card = App::stored_card("savedvideo1", "A video", "UC0000000000000000000001", "A channel", 300);
+        let mut ids = HashSet::new();
+        assert_eq!(store_saved(&conn, &mut ids, &card, true), Ok(true));
+        assert!(ids.contains("savedvideo1"));
+        assert!(db::is_saved(&conn, "savedvideo1"));
+        assert_eq!(db::saved_ids(&conn).unwrap(), vec!["savedvideo1".to_string()]);
+        // Saving twice keeps one entry.
+        assert_eq!(store_saved(&conn, &mut ids, &card, true), Ok(true));
+        assert_eq!(ids.len(), 1);
+        assert_eq!(store_saved(&conn, &mut ids, &card, false), Ok(false));
+        assert!(ids.is_empty());
+        assert!(!db::is_saved(&conn, "savedvideo1"));
+        assert!(db::saved_ids(&conn).unwrap().is_empty());
+        // The set read back after a restart matches the one kept in step.
+        assert_eq!(store_saved(&conn, &mut ids, &card, true), Ok(true));
+        let reread: HashSet<String> = db::saved_ids(&conn).unwrap().into_iter().collect();
+        assert_eq!(reread, ids);
+    }
+
+    #[test]
+    fn the_save_button_sits_inside_the_thumbnail_corner() {
+        let thumb = Rect::from_min_size(egui::pos2(10.0, 20.0), Vec2::new(232.0, 130.0));
+        let button = save_corner(thumb, 28.0);
+        assert!(thumb.contains_rect(button));
+        assert!(button.right() < thumb.right() && button.top() > thumb.top());
+        // Clear of the length badge in the bottom-right corner.
+        assert!(button.bottom() < thumb.center().y);
+    }
+
+    #[test]
+    fn a_running_download_shows_percent_speed_and_time_left() {
+        let progress = |percent, speed: &str, eta: &str| downloads::Progress {
+            percent,
+            speed: speed.into(),
+            eta: eta.into(),
+        };
+        assert_eq!(
+            progress_line(Some(&progress(42.3, "1.2MiB/s", "00:31"))),
+            "42.3% · 1.2MiB/s · 00:31 left"
+        );
+        // What yt-dlp does not know yet is left out, not shown as "NA".
+        assert_eq!(progress_line(Some(&progress(100.0, "388.57KiB/s", ""))), "100.0% · 388.57KiB/s");
+        assert_eq!(progress_line(Some(&progress(3.0, "", ""))), "3.0%");
+        assert_eq!(progress_line(None), "Starting…");
+    }
+
+    #[test]
+    fn the_start_route_ignores_what_it_does_not_know() {
+        for value in [
+            "",
+            "trending",
+            "channel:",
+            "channel:not-a-channel",
+            "video:../../../ab",
+            "playlist:has space",
+            "settings:extra",
+            "search:cats",
+        ] {
+            assert!(start_route(value).is_none(), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn only_youtubes_own_image_hosts_count_as_an_avatar() {
+        for url in [
+            "https://yt3.ggpht.com/abc=s176-c-k-c0x00ffffff-no-rj",
+            "https://yt3.googleusercontent.com/abc=s160",
+            "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg",
+            "https://lh3.googleusercontent.com/a/abc",
+        ] {
+            assert!(is_youtube_image(url), "{url}");
+        }
+        for url in [
+            "",
+            // Image hosts that are not YouTube's own.
+            "https://proxy.example.org/abc=s176?host=yt3.ggpht.com",
+            "https://instance.example/ggpht/abc=s176",
+            // The name of a YouTube host inside another host's name.
+            "https://yt3.ggpht.com.example.org/abc",
+            "https://notggpht.com/abc",
+            "https://ggpht.com.evil.example/abc",
+            "https://yt3.ggpht.com@evil.example/abc",
+            "//yt3.ggpht.com/abc",
+            "not a url",
+        ] {
+            assert!(!is_youtube_image(url), "{url}");
+        }
+    }
+
+    /// The watch page does not say how long a video is, so a video opened
+    /// without a card is stored with the length the player found.
+    #[test]
+    fn history_keeps_the_duration_the_player_reports_when_the_card_has_none() {
+        assert_eq!(watched_duration(0, 212.6), 212);
+        assert_eq!(watched_duration(213, 212.6), 213);
+        // Nothing known yet, or a live stream.
+        assert_eq!(watched_duration(0, 0.0), 0);
+    }
+
+    /// A length of 0 means "not known": feed and library cards have none. It
+    /// does not mean live, so such a video still resumes.
+    #[test]
+    fn a_video_of_unknown_length_resumes_and_a_live_stream_never_does() {
+        assert_eq!(resume_point(false, 600, 0), 600.0);
+        assert_eq!(resume_point(false, 600, 7200), 600.0);
+        assert_eq!(resume_point(true, 600, 0), 0.0);
+        assert_eq!(resume_point(true, 600, 7200), 0.0);
+        // The first seconds and the last ones are not worth coming back to.
+        assert_eq!(resume_point(false, 5, 7200), 0.0);
+        assert_eq!(resume_point(false, 7195, 7200), 0.0);
+    }
+
+    #[test]
+    fn a_live_stream_stores_no_position_and_no_length() {
+        // mpv reports a position in a live stream, and sometimes a length.
+        assert_eq!(watch_progress(true, 0, 5400.7, 30.0), (0, 0));
+        assert_eq!(watch_progress(false, 0, 40.2, 600.9), (40, 600));
+        assert_eq!(watch_progress(false, 213, 40.2, 212.6), (40, 213));
+    }
+
+    fn watch<'a>(video_id: &'a str, progress: (i64, i64), seconds: i64, new_view: bool) -> db::WatchUpdate<'a> {
+        db::WatchUpdate {
+            video_id,
+            title: "A video",
+            channel_id: "UC_test",
+            channel_name: "A channel",
+            duration: progress.1,
+            position: progress.0,
+            seconds,
+            new_view,
+        }
+    }
+
+    /// A card from the subscriptions feed or the library has length 0. Opening
+    /// it must not tick it off in playlists, and it must come back where it
+    /// was left.
+    #[test]
+    fn a_video_of_unknown_length_is_not_completed_at_once_and_keeps_its_place() {
+        let conn = Connection::open_in_memory().expect("open");
+        db::init(&conn).expect("init");
+        // The start, as `record_view` writes it for a card that was never watched.
+        let start = resume_point(false, db::history_position(&conn, "feed0000001"), 0) as i64;
+        db::record_watch(&conn, &watch("feed0000001", (start, 0), 0, true)).unwrap();
+        assert!(!db::completed_video_ids(&conn).contains("feed0000001"));
+        // A flush a little later, with the length the player found.
+        db::record_watch(&conn, &watch("feed0000001", watch_progress(false, 0, 40.2, 600.9), 15, false)).unwrap();
+        assert!(!db::completed_video_ids(&conn).contains("feed0000001"));
+        assert_eq!(db::history_position(&conn, "feed0000001"), 40);
+        assert_eq!(resume_point(false, db::history_position(&conn, "feed0000001"), 0), 40.0);
+    }
+
+    /// Covers AE6: watching a live stream counts as watch time and leaves
+    /// nothing to resume, nothing completed and nothing to continue.
+    #[test]
+    fn a_finished_video_of_unknown_length_starts_over() {
+        let conn = Connection::open_in_memory().expect("open");
+        db::init(&conn).expect("init");
+        db::record_watch(&conn, &watch("feed0000002", (0, 0), 0, true)).unwrap();
+        db::record_watch(&conn, &watch("feed0000002", (313, 313), 15, false)).unwrap();
+        let resume = db::history_position(&conn, "feed0000002");
+        assert_eq!(resume, 313);
+        assert_eq!(db::history_duration(&conn, "feed0000002"), 313);
+        assert_eq!(resume_point(false, resume, db::history_duration(&conn, "feed0000002")), 0.0);
+        assert_eq!(db::history_duration(&conn, "never-watched"), 0);
+    }
+
+    #[test]
+    fn live_playback_adds_watch_time_and_no_history_position() {
+        let conn = Connection::open_in_memory().expect("open");
+        db::init(&conn).expect("init");
+        db::record_watch(&conn, &watch("live0000001", (0, 0), 0, true)).unwrap();
+        for _ in 0..3 {
+            db::record_watch(&conn, &watch("live0000001", watch_progress(true, 0, 5400.7, 30.0), 15, false)).unwrap();
+        }
+        assert_eq!(db::history_position(&conn, "live0000001"), 0);
+        assert!(!db::completed_video_ids(&conn).contains("live0000001"));
+        assert!(db::continue_watching(&conn, 12).is_empty());
+        let stats = db::stats_overview(&conn);
+        assert_eq!(stats.total_seconds, 45);
+        assert_eq!(stats.total_videos, 1);
+    }
+
+    const MINUTE: i64 = 60_000;
+    /// 2026-11-29, in milliseconds.
+    const NOW: i64 = 1_795_990_000_000;
+
+    fn feed_db() -> Connection {
+        let conn = Connection::open_in_memory().expect("open");
+        db::init(&conn).expect("init");
+        db::set_subscription(&conn, "UC1", "One", "", true).expect("subscribe");
+        conn
+    }
+
+    fn uploaded(id: &str, published_unix: i64) -> VideoCard {
+        VideoCard {
+            id: id.into(),
+            title: format!("Video {id}"),
+            channel_id: "UC1".into(),
+            channel_name: "One".into(),
+            channel_avatar: String::new(),
+            duration: 0,
+            views: 10,
+            published: String::new(),
+            published_unix,
+            thumbnail: String::new(),
+            live: false,
+        }
+    }
+
+    fn answered(source: FeedSource, videos: Vec<VideoCard>) -> Result<ChannelFeed, String> {
+        Ok(ChannelFeed { videos, source, avatar: String::new() })
+    }
+
+    fn stamp(conn: &Connection, channel: &str) -> String {
+        conn.query_row("SELECT result FROM feed_channels WHERE channel_id = ?1", [channel], |row| row.get(0))
+            .expect("a stamp")
+    }
+
+    fn followed(conn: &Connection, id: &str, title: &str) {
+        let podcast = db::Podcast { playlist_id: id.into(), title: title.into(), ..Default::default() };
+        db::set_podcast_follow(conn, &podcast, true).expect("follow");
+    }
+
+    fn episodes(videos: Vec<VideoCard>, exact: bool) -> Result<PodcastFeed, String> {
+        Ok(PodcastFeed { episodes: videos, exact })
+    }
+
+    fn podcast_stamp(conn: &Connection, id: &str) -> String {
+        conn.query_row("SELECT result FROM podcast_fetches WHERE playlist_id = ?1", [id], |row| row.get(0))
+            .expect("a stamp")
+    }
+
+    #[test]
+    fn a_podcast_refresh_caches_episodes_newest_first_with_the_podcasts_name() {
+        let conn = feed_db();
+        followed(&conn, "PLa", "Alpha Show");
+        followed(&conn, "PLb", "Beta Show");
+        store_podcast_feed(&conn, "PLa", &episodes(vec![uploaded("a1", 300), uploaded("a2", 100)], true), NOW)
+            .expect("stored");
+        store_podcast_feed(&conn, "PLb", &episodes(vec![uploaded("b1", 200)], false), NOW).expect("stored");
+        let cards: Vec<VideoCard> =
+            db::list_podcast_feed(&conn, PODCAST_FEED_LIMIT).into_iter().map(episode_card).collect();
+        let ids: Vec<&str> = cards.iter().map(|card| card.id.as_str()).collect();
+        assert_eq!(ids, ["a1", "b1", "a2"]);
+        // The podcast's name where the channel's would be, the channel kept.
+        assert_eq!(cards[0].channel_name, "Alpha Show");
+        assert_eq!(cards[1].channel_name, "Beta Show");
+        assert_eq!(cards[0].channel_id, "UC1");
+        assert_eq!(cards[0].thumbnail, "https://i.ytimg.com/vi/a1/mqdefault.jpg");
+        assert_eq!(podcast_stamp(&conn, "PLa"), "ok");
+        // Following a podcast left the subscriptions as they were.
+        assert_eq!(db::list_subscriptions(&conn).len(), 1);
+    }
+
+    #[test]
+    fn a_failed_podcast_refresh_keeps_its_cached_episodes() {
+        let conn = feed_db();
+        followed(&conn, "PLa", "Alpha Show");
+        store_podcast_feed(&conn, "PLa", &episodes(vec![uploaded("a1", 300)], true), NOW).expect("stored");
+        store_podcast_feed(&conn, "PLa", &Err("HTTP 500".into()), NOW + MINUTE).expect("stamped");
+        let ids: Vec<String> =
+            db::list_podcast_feed(&conn, PODCAST_FEED_LIMIT).into_iter().map(|episode| episode.video_id).collect();
+        assert_eq!(ids, ["a1"]);
+        assert_eq!(podcast_stamp(&conn, "PLa"), "HTTP 500");
+        // It was still asked, so it waits half an hour like the others.
+        assert!(db::stale_podcasts(&conn, NOW + MINUTE).is_empty());
+        assert_eq!(db::stale_podcasts(&conn, NOW + 32 * MINUTE), ["PLa"]);
+        // An answer with nothing in it is stamped as such and keeps them too.
+        store_podcast_feed(&conn, "PLa", &episodes(Vec::new(), true), NOW + 40 * MINUTE).expect("stamped");
+        assert_eq!(podcast_stamp(&conn, "PLa"), "empty");
+        assert_eq!(db::list_podcast_feed(&conn, PODCAST_FEED_LIMIT).len(), 1);
+    }
+
+    #[test]
+    fn the_two_feeds_share_one_pause_and_never_refresh_together() {
+        let conn = feed_db();
+        assert!(both_feeds_may_refresh(false, false, cooldown_until(&conn), NOW));
+        // Either one running holds back the other.
+        assert!(!both_feeds_may_refresh(true, false, cooldown_until(&conn), NOW));
+        assert!(!both_feeds_may_refresh(false, true, cooldown_until(&conn), NOW));
+        // A pause asked of either is the pause of both, for half an hour.
+        start_cooldown(&conn, NOW).expect("stored");
+        assert_eq!(cooldown_until(&conn), NOW + FEED_COOLDOWN_MS);
+        assert!(!both_feeds_may_refresh(false, false, cooldown_until(&conn), NOW + 29 * MINUTE));
+        assert!(both_feeds_may_refresh(false, false, cooldown_until(&conn), NOW + 30 * MINUTE));
+        // The pause stays on this device.
+        assert!(!db::SYNCED_SETTINGS.contains(&FEED_COOLDOWN_KEY));
+    }
+
+    #[test]
+    fn a_podcast_refresh_note_reads_like_the_feeds() {
+        assert_eq!(podcast_note(5, 0, false), None);
+        assert_eq!(podcast_note(5, 1, false).as_deref(), Some("Could not refresh 1 podcast"));
+        assert_eq!(podcast_note(5, 3, false).as_deref(), Some("Could not refresh 3 podcasts"));
+        assert_eq!(podcast_note(2, 2, false).as_deref(), Some("Could not refresh the podcasts"));
+        assert!(podcast_note(5, 0, true).is_some_and(|note| note.contains("pause")));
+    }
+
+    #[test]
+    fn a_podcasts_episodes_are_newest_first_by_age_and_a_playlist_keeps_its_order() {
+        let mut playlist = RemotePlaylist {
+            videos: vec![uploaded("old", 100), uploaded("none", 0), uploaded("new", 300), uploaded("mid", 200)],
+            ..Default::default()
+        };
+        newest_first_if_podcast(&mut playlist);
+        let ids = |playlist: &RemotePlaylist| playlist.videos.iter().map(|video| video.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&playlist), ["old", "none", "new", "mid"]);
+        playlist.podcast = Some(Default::default());
+        newest_first_if_podcast(&mut playlist);
+        assert_eq!(ids(&playlist), ["new", "mid", "old", "none"]);
+    }
+
+    #[test]
+    fn a_cover_is_cut_from_the_middle_and_never_stretched() {
+        let full = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        // A square cover in a square frame is whole.
+        assert_eq!(cover_uv(240.0, 240.0, 1.0), full);
+        // A 16:9 thumbnail in a square frame keeps its middle 9/16.
+        let wide = cover_uv(1280.0, 720.0, 1.0);
+        assert!((wide.width() - 0.5625).abs() < 1e-6 && (wide.center().x - 0.5).abs() < 1e-6);
+        assert_eq!((wide.top(), wide.bottom()), (0.0, 1.0));
+        // A tall picture keeps its middle rows.
+        let tall = cover_uv(100.0, 200.0, 1.0);
+        assert!((tall.height() - 0.5).abs() < 1e-6 && (tall.center().y - 0.5).abs() < 1e-6);
+        // A picture of no size is drawn whole rather than divided by zero.
+        assert_eq!(cover_uv(0.0, 0.0, 1.0), full);
+    }
+
+    #[test]
+    fn a_podcasts_counts_and_description_read_well() {
+        assert_eq!(episode_count_text(459), "459 episodes");
+        assert_eq!(episode_count_text(1), "1 episode");
+        assert_eq!(episode_count_text(0), "Podcast");
+        assert_eq!(episode_count_text(1_200), "1.2K episodes");
+        assert_eq!(short_description("  Short.  "), "Short.");
+        let long = "word ".repeat(200);
+        let short = short_description(&long);
+        assert!(short.ends_with("word…") && short.chars().count() <= 401);
+    }
+
+    /// A refresh keeps eight feed requests in flight, two per channel, and
+    /// three Videos tabs.
+    #[test]
+    fn a_refresh_keeps_eight_feed_requests_and_three_tabs_in_flight() {
+        assert_eq!(FEED_RSS_CHANNELS * 2, 8);
+        assert_eq!(FEED_TAB_CHANNELS, 3);
+        assert_eq!(FEED_LIMIT, 200);
+    }
+
+    #[test]
+    fn one_refresh_runs_at_a_time() {
+        assert!(may_refresh(false, 0, NOW));
+        assert!(!may_refresh(true, 0, NOW));
+    }
+
+    #[test]
+    fn nothing_is_refreshed_for_half_an_hour_after_youtube_turned_one_away() {
+        let until = NOW + FEED_COOLDOWN_MS;
+        assert!(!may_refresh(false, until, NOW));
+        assert!(!may_refresh(false, until, NOW + 29 * MINUTE));
+        assert!(may_refresh(false, until, NOW + 30 * MINUTE));
+        assert!(!may_refresh(true, until, NOW + 30 * MINUTE));
+    }
+
+    #[test]
+    fn a_refresh_says_how_many_channels_it_could_not_read() {
+        assert_eq!(feed_note(300, 0, false), None);
+        assert_eq!(feed_note(300, 1, false).as_deref(), Some("Could not refresh 1 channel"));
+        assert_eq!(feed_note(300, 7, false).as_deref(), Some("Could not refresh 7 channels"));
+        // Offline: no channel answered.
+        assert_eq!(feed_note(300, 300, false).as_deref(), Some("Could not refresh the feed"));
+        assert_eq!(feed_note(1, 1, false).as_deref(), Some("Could not refresh the feed"));
+        let paused = feed_note(300, 2, true).expect("a note");
+        assert!(paused.contains("pause") && paused.contains("30 minutes"), "{paused}");
+    }
+
+    #[test]
+    fn an_answered_channel_is_cached_and_not_asked_again_at_once() {
+        let conn = feed_db();
+        let feed = answered(FeedSource::Rss, vec![uploaded("v1", 1_795_000_000), uploaded("v2", 1_795_000_500)]);
+        store_channel_feed(&conn, "UC1", &feed, NOW).expect("stored");
+
+        let rows = db::list_feed(&conn, FEED_LIMIT);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].video_id, "v2");
+        assert!(rows.iter().all(|row| row.published_exact));
+        assert_eq!(stamp(&conn, "UC1"), "ok");
+        assert!(db::stale_feed_channels(&conn, NOW + 10 * MINUTE).is_empty());
+        assert_eq!(db::stale_feed_channels(&conn, NOW + 31 * MINUTE), ["UC1"]);
+    }
+
+    #[test]
+    fn a_channel_that_failed_keeps_its_videos_and_records_why() {
+        let conn = feed_db();
+        store_channel_feed(&conn, "UC1", &answered(FeedSource::Rss, vec![uploaded("v1", 1_795_000_000)]), NOW)
+            .expect("stored");
+        let failed = Err("YouTube answered HTTP 503".to_string());
+        store_channel_feed(&conn, "UC1", &failed, NOW + 40 * MINUTE).expect("stamped");
+
+        let rows = db::list_feed(&conn, FEED_LIMIT);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].video_id, "v1");
+        assert_eq!(stamp(&conn, "UC1"), "YouTube answered HTTP 503");
+        // It was asked, so it waits half an hour like the others.
+        assert!(db::stale_feed_channels(&conn, NOW + 50 * MINUTE).is_empty());
+    }
+
+    #[test]
+    fn a_channel_with_nothing_to_show_is_stamped_empty() {
+        let conn = feed_db();
+        store_channel_feed(&conn, "UC1", &answered(FeedSource::Rss, Vec::new()), NOW).expect("stamped");
+        assert_eq!(stamp(&conn, "UC1"), "empty");
+        assert!(db::list_feed(&conn, FEED_LIMIT).is_empty());
+        assert!(db::unfetched_feed_channels(&conn).is_empty());
+    }
+
+    #[test]
+    fn the_videos_tab_does_not_blur_a_time_the_feed_knew() {
+        let conn = feed_db();
+        store_channel_feed(&conn, "UC1", &answered(FeedSource::Rss, vec![uploaded("v1", 1_795_000_000)]), NOW)
+            .expect("stored");
+        // "1 week ago", and the length a feed does not carry.
+        let from_tab = VideoCard { duration: 213, views: 25, ..uploaded("v1", 1_794_950_000) };
+        let also_new = uploaded("v2", 1_794_900_000);
+        store_channel_feed(&conn, "UC1", &answered(FeedSource::VideosTab, vec![from_tab, also_new]), NOW)
+            .expect("stored");
+
+        let rows = db::list_feed(&conn, FEED_LIMIT);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].video_id, "v1");
+        assert_eq!(rows[0].published, 1_795_000_000);
+        assert!(rows[0].published_exact);
+        assert_eq!(rows[0].duration, 213);
+        assert_eq!(rows[0].views, 25);
+        assert_eq!(rows[1].published, 1_794_900_000);
+        assert!(!rows[1].published_exact);
+    }
+
+    #[test]
+    fn a_cached_video_becomes_the_card_the_grid_draws() {
+        let row = db::FeedVideo {
+            video_id: "dQw4w9WgXcQ".into(),
+            channel_id: "UC1".into(),
+            title: "Never Gonna Give You Up".into(),
+            channel_name: "One".into(),
+            published: chrono::Utc::now().timestamp() - 3 * 86_400 - 60,
+            published_exact: true,
+            views: 1_600_000_000,
+            duration: 213,
+            live: false,
+        };
+        let published = row.published;
+        let card = feed_card(row, "https://yt3.ggpht.com/a=s88");
+        assert_eq!(card.id, "dQw4w9WgXcQ");
+        assert_eq!(card.title, "Never Gonna Give You Up");
+        assert_eq!(card.channel_id, "UC1");
+        assert_eq!(card.channel_name, "One");
+        assert_eq!(card.channel_avatar, "https://yt3.ggpht.com/a=s88");
+        assert_eq!(card.thumbnail, "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg");
+        assert_eq!(card.duration, 213);
+        assert_eq!(card.views, 1_600_000_000);
+        assert_eq!(card.published_unix, published);
+        assert_eq!(card.published, "3d ago");
+        assert!(!card.live);
+
+        // A video whose upload time is unknown says nothing about its age.
+        let undated = feed_card(db::FeedVideo::default(), "");
+        assert_eq!(undated.published, "");
+    }
+
+    /// A watch page with nothing on it but the video's id and a description.
+    fn watch_page(id: &str, description: &str) -> Watch {
+        Watch {
+            detail: VideoDetail {
+                card: App::stored_card(id, "", "", "", 0),
+                description: description.to_string(),
+                likes: 0,
+                related: Vec::new(),
+            },
+            chapters: Vec::new(),
+            comments: CommentSection::Off,
+            upcoming: false,
+        }
+    }
+
+    #[test]
+    fn a_watch_page_is_fetched_once_while_its_fetch_is_on_its_way() {
+        let mut details = DetailCache::default();
+        let now = Instant::now();
+        assert!(details.claim("v1", now));
+        assert!(!details.claim("v1", now + Duration::from_secs(1)));
+        // Another video is not held up by it.
+        assert!(details.claim("v2", now));
+    }
+
+    #[test]
+    fn a_kept_watch_page_answers_for_five_minutes_and_is_fetched_again_after() {
+        let mut details = DetailCache::default();
+        let fetched = Instant::now();
+        assert!(details.claim("v1", fetched));
+        details.store("v1", watch_page("v1", "first"), fetched);
+
+        // Hovering again inside five minutes starts nothing: the page is here.
+        let inside = fetched + Duration::from_secs(299);
+        assert_eq!(details.get("v1", inside).map(|watch| watch.detail.description.as_str()), Some("first"));
+        assert!(!details.claim("v1", inside));
+
+        // Past five minutes it is neither served nor in the way of a new fetch.
+        let after = fetched + Duration::from_secs(301);
+        assert!(details.get("v1", after).is_none());
+        assert!(details.claim("v1", after));
+        assert!(!details.claim("v1", after));
+        details.store("v1", watch_page("v1", "second"), after);
+        let later = after + Duration::from_secs(299);
+        assert_eq!(details.get("v1", later).map(|watch| watch.detail.description.as_str()), Some("second"));
+        assert_eq!(details.kept.len(), 1);
+    }
+
+    #[test]
+    fn a_failed_watch_page_fetch_keeps_nothing_and_can_be_tried_again() {
+        let mut details = DetailCache::default();
+        let now = Instant::now();
+        assert!(details.claim("v1", now));
+        details.release("v1");
+        assert!(details.get("v1", now).is_none());
+        assert!(details.kept.is_empty());
+        assert!(details.claim("v1", now));
+    }
+
+    #[test]
+    fn the_kept_watch_pages_stop_at_thirty_two_and_the_oldest_goes_first() {
+        let mut details = DetailCache::default();
+        let start = Instant::now();
+        // One a second, so all forty are younger than five minutes at the end.
+        for index in 0..40u64 {
+            let id = format!("v{index}");
+            let now = start + Duration::from_secs(index);
+            assert!(details.claim(&id, now));
+            details.store(&id, watch_page(&id, ""), now);
+            assert!(details.kept.len() <= 32);
+        }
+        let end = start + Duration::from_secs(40);
+        assert_eq!(details.kept.len(), 32);
+        assert!(details.in_flight.is_empty());
+        for index in 0..8 {
+            assert!(details.get(&format!("v{index}"), end).is_none(), "v{index} should have been dropped");
+        }
+        for index in 8..40 {
+            let id = format!("v{index}");
+            assert_eq!(details.get(&id, end).map(|watch| watch.detail.card.id.as_str()), Some(id.as_str()));
+        }
+        // Fetching one of the kept videos again takes no other video's place.
+        details.store("v8", watch_page("v8", "again"), end);
+        assert_eq!(details.kept.len(), 32);
+        assert!(details.get("v9", end).is_some());
+    }
+
+    #[test]
+    fn the_watch_page_of_a_stream_that_has_not_started_is_not_kept() {
+        let mut details = DetailCache::default();
+        let now = Instant::now();
+        assert!(details.claim("v1", now));
+        details.store("v1", Watch { upcoming: true, ..watch_page("v1", "") }, now);
+        // It is asked about again on the next hover or open: it may have started.
+        assert!(details.get("v1", now + Duration::from_secs(1)).is_none());
+        assert!(details.claim("v1", now + Duration::from_secs(1)));
+
+        // A kept page gives way when the next fetch says the same.
+        let mut details = DetailCache::default();
+        details.store("v2", watch_page("v2", ""), now);
+        details.store("v2", Watch { upcoming: true, ..watch_page("v2", "") }, now + Duration::from_secs(301));
+        assert!(details.kept.is_empty());
     }
 }
 
