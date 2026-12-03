@@ -245,11 +245,18 @@ jobs:
           Get-Item "UnlistD-$version-windows-x64-setup.exe" | Select-Object Name, Length
 
       - name: Compose release notes
+        env:
+          WITH_MACOS: ${{ github.event_name != 'workflow_dispatch' || inputs.macos }}
         run: |
+          $macos = $env:WITH_MACOS -eq 'true'
           $notes = @(
-            'Native macOS and Windows builds of UnlistD, with libmpv, yt-dlp and rclone bundled.',
-            '',
-            '- **macOS (Apple silicon):** unzip and move `UnlistD.app` to Applications. The build is unsigned, so the first launch needs right-click → Open (or `xattr -dr com.apple.quarantine UnlistD.app`).',
+            $(if ($macos) { 'Native macOS and Windows builds of UnlistD, with libmpv, yt-dlp and rclone bundled.' } else { 'A native Windows build of UnlistD, with libmpv, yt-dlp and rclone bundled.' }),
+            ''
+          )
+          if ($macos) {
+            $notes += '- **macOS (Apple silicon):** unzip and move `UnlistD.app` to Applications. The build is unsigned, so the first launch needs right-click → Open (or `xattr -dr com.apple.quarantine UnlistD.app`).'
+          }
+          $notes += @(
             '- **Windows (x64):** run `UnlistD-<version>-windows-x64-setup.exe`. It installs for your user without an administrator prompt and adds UnlistD to the Start menu. Or unzip the folder from the `.zip` and run `UnlistD.exe`. The build is unsigned, so SmartScreen may ask for More info → Run anyway.',
             '',
             'Embedded playback renders through libmpv inside UnlistD; Settings > Playback can open a separate mpv window.',
@@ -257,8 +264,10 @@ jobs:
             "## What changed in $env:TAG"
           )
           $notes | Set-Content release-notes.md
-          $prev = git describe --tags --abbrev=0 "$env:TAG^" 2>$null
-          $range = if ($prev) { "$prev..$env:TAG" } else { $env:TAG }
+          # HEAD, not the tag: a release started by hand has no tag yet, and
+          # the release step creates it on this commit.
+          $prev = git describe --tags --abbrev=0 HEAD^ 2>$null
+          $range = if ($prev) { "$prev..HEAD" } else { "HEAD" }
           git log --no-merges --pretty=format:"- %s (%h)" $range | Add-Content release-notes.md
 
       - uses: softprops/action-gh-release@v2
