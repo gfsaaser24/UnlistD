@@ -657,7 +657,7 @@ SAPISID3PHASH 1700000000_898be6c615e322770fcdc5dd5d0a8a799ff7f1d6_u";
 
     impl Folder {
         fn new(test: &str) -> Self {
-            let path = std::env::temp_dir().join(format!("rusttube-session-{}-{test}", std::process::id()));
+            let path = std::env::temp_dir().join(format!("unlisted-session-{}-{test}", std::process::id()));
             let _ = std::fs::remove_dir_all(&path);
             Self(path)
         }

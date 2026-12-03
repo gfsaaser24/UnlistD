@@ -9,8 +9,8 @@
 
 use crate::db::{self, ImportedVideo};
 use rusqlite::Connection;
-use rusttube_youtube::account::{AccountError, Watched};
-use rusttube_youtube::{VideoCard, YouTube};
+use unlisted_youtube::account::{AccountError, Watched};
+use unlisted_youtube::{VideoCard, YouTube};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -114,7 +114,7 @@ pub fn summary(report: &Report) -> String {
     if report.expired {
         line.push_str(" Stopped: your YouTube sign-in has expired.");
     } else if report.slowed {
-        line.push_str(" Stopped: YouTube asked RustTube to slow down; it tries again later.");
+        line.push_str(" Stopped: YouTube asked Unlisted to slow down; it tries again later.");
     }
     line
 }
@@ -132,7 +132,7 @@ fn thousands(n: usize) -> String {
     out
 }
 
-/// The `RUSTTUBE_TIMING` line of a step: counts only, never a name or an id.
+/// The `UNLISTED_TIMING` line of a step: counts only, never a name or an id.
 pub fn timing_line(step: Step, outcome: &Outcome) -> String {
     match outcome {
         Outcome::Done { read, added, cut } => format!(
@@ -164,7 +164,7 @@ pub async fn run(youtube: YouTube, conn: &Mutex<Connection>, on_step: impl Fn(St
             Err(StepError::Account(AccountError::Failed(why)) | StepError::Library(why)) => Outcome::Failed(why),
         };
         if crate::stream::timing_enabled() {
-            eprintln!("[rusttube timing] {}", timing_line(step, &outcome));
+            eprintln!("[unlisted timing] {}", timing_line(step, &outcome));
         }
         report.steps.push((step, outcome));
         if report.expired || report.slowed {

@@ -19,7 +19,7 @@ use eframe::egui::{
 };
 use futures::StreamExt;
 use rusqlite::Connection;
-use rusttube_youtube::{
+use unlisted_youtube::{
     ChannelCard, ChannelFeed, ChannelPage, ChannelSummary, Chapter, Comment, CommentSection, FeedError, FeedSource,
     Page, PlaylistPage, PodcastCard, PodcastFeed, RemotePlaylist, SearchPage, SearchResults, SessionState, VideoCard,
     VideoDetail, Watch, YouTube,
@@ -170,7 +170,7 @@ enum Msg {
     /// What `YouTube::sign_in` answered for the cookies of the sign-in view.
     /// Which attempt asked, and what YouTube said to its cookies. Nothing is
     /// stored until the app takes the answer.
-    SignedIn(u64, Result<rusttube_youtube::VerifiedSignIn, String>),
+    SignedIn(u64, Result<unlisted_youtube::VerifiedSignIn, String>),
     /// The import from the YouTube account started this step.
     AccountImportStep(account_import::Step),
     /// The import from the YouTube account ended.
@@ -305,7 +305,7 @@ impl SettingsTab {
     const ALL: [SettingsTab; 6] =
         [Self::Playback, Self::Interface, Self::Views, Self::Account, Self::Library, Self::Ai];
 
-    /// The name `RUSTTUBE_START=settings:<id>` uses.
+    /// The name `UNLISTED_START=settings:<id>` uses.
     fn id(self) -> &'static str {
         match self {
             Self::Playback => "playback",
@@ -922,7 +922,7 @@ const CAPTION_HOT_PAD: f32 = 48.0;
 #[cfg(target_os = "macos")]
 extern "C" {
     /// Hides or shows the close, minimize and zoom buttons of the app window.
-    fn rusttube_set_traffic_lights_visible(visible: std::os::raw::c_int);
+    fn unlisted_set_traffic_lights_visible(visible: std::os::raw::c_int);
 }
 
 /// What the updater is doing right now; drives the Settings card and the
@@ -982,7 +982,7 @@ impl Thumbs {
         Self {
             map: Arc::new(Mutex::new(HashMap::new())),
             client: reqwest::Client::builder()
-                .user_agent("RustTube/0.2")
+                .user_agent("Unlisted/0.2")
                 .timeout(Duration::from_secs(12))
                 .build()
                 .unwrap_or_default(),
@@ -1689,7 +1689,7 @@ pub struct App {
     toast: Option<(String, Instant)>,
     clear_armed: bool,
     stats_reset_armed: bool,
-    /// Debug aid: when RUSTTUBE_SHOT is set, render once, save the viewport
+    /// Debug aid: when UNLISTED_SHOT is set, render once, save the viewport
     /// to that path and quit. Used to inspect the UI without a human.
     shot_path: Option<PathBuf>,
     shot_started: Instant,
@@ -1750,7 +1750,7 @@ pub struct App {
     /// Whose YouTube the app shows: what the session folder held at launch,
     /// as signing in and out changed it since.
     account: SessionState,
-    /// `%LOCALAPPDATA%\RustTube\session`, or why sign-in is refused.
+    /// `%LOCALAPPDATA%\Unlisted\session`, or why sign-in is refused.
     session_folder: Result<PathBuf, String>,
     /// What the last Account card action did, or why it failed.
     account_note: Option<Result<String, String>>,
@@ -1810,18 +1810,18 @@ impl App {
             .expect("tokio runtime");
         let (tx, rx) = std::sync::mpsc::channel();
 
-        let db_path = data_dir().join("rusttube.db");
+        let db_path = data_dir().join("unlisted.db");
         if let Some(parent) = db_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let conn = db::open(&db_path).expect("Could not open the RustTube database");
+        let conn = db::open(&db_path).expect("Could not open the Unlisted database");
         let device = db::device_id(&conn).unwrap_or_else(|_| "unknown".to_string());
         // No download survives the app: what the last session left waiting or
         // running is listed as interrupted, with Retry.
         let _ = db::interrupt_downloads(&conn, db::now_ms());
-        // Debug aid: RUSTTUBE_SET="quality=2160,hardware_decoding=off" stores
+        // Debug aid: UNLISTED_SET="quality=2160,hardware_decoding=off" stores
         // those settings before they are read, for a launch nobody can click in.
-        if let Ok(pairs) = std::env::var("RUSTTUBE_SET") {
+        if let Ok(pairs) = std::env::var("UNLISTED_SET") {
             for (key, value) in pairs.split(',').filter_map(|pair| pair.split_once('=')) {
                 let _ = db::set_setting(&conn, key.trim(), value.trim());
             }
@@ -2047,9 +2047,9 @@ impl App {
             toast: None,
             clear_armed: false,
             stats_reset_armed: false,
-            shot_path: std::env::var_os("RUSTTUBE_SHOT").map(PathBuf::from),
+            shot_path: std::env::var_os("UNLISTED_SHOT").map(PathBuf::from),
             shot_started: Instant::now(),
-            shot_delay: std::env::var("RUSTTUBE_SHOT_DELAY_MS")
+            shot_delay: std::env::var("UNLISTED_SHOT_DELAY_MS")
                 .ok()
                 .and_then(|value| value.parse::<u64>().ok())
                 .map(Duration::from_millis)
@@ -2074,7 +2074,7 @@ impl App {
             last_flush: Instant::now(),
             attempted: None,
             live_id: None,
-            autoplay_first: std::env::var_os("RUSTTUBE_AUTOPLAY").is_some(),
+            autoplay_first: std::env::var_os("UNLISTED_AUTOPLAY").is_some(),
             recent,
             suggest_terms: Vec::new(),
             remote_playlist: Load::Idle,
@@ -2137,9 +2137,9 @@ impl App {
         // After the first page, so that a feed refresh it started goes first.
         app.backfill_avatars();
         app.check_updates_on_launch();
-        let start = std::env::var("RUSTTUBE_START").unwrap_or_default();
+        let start = std::env::var("UNLISTED_START").unwrap_or_default();
         let podcast_start = start_podcast_tab(&start);
-        if let Ok(query) = std::env::var("RUSTTUBE_SHOT_QUERY") {
+        if let Ok(query) = std::env::var("UNLISTED_SHOT_QUERY") {
             // On the podcast search the query goes to that page's own field.
             if podcast_start == Some(PodcastTab::Search) && !query.trim().is_empty() {
                 app.podcast_search.input = query;
@@ -2155,7 +2155,7 @@ impl App {
             }
         }
         // Debug aid for captures: open a page other than the first one.
-        if let Ok(value) = std::env::var("RUSTTUBE_START") {
+        if let Ok(value) = std::env::var("UNLISTED_START") {
             if let Some(route) = start_route(&value) {
                 app.route = route;
                 if let Some(tab) = start_settings_tab(&value) {
@@ -2184,9 +2184,9 @@ impl App {
                 }
             }
         }
-        // Debug aid for captures: RUSTTUBE_TOAST="Saved" raises that toast.
+        // Debug aid for captures: UNLISTED_TOAST="Saved" raises that toast.
         if app.shot_path.is_some() {
-            if let Ok(message) = std::env::var("RUSTTUBE_TOAST") {
+            if let Ok(message) = std::env::var("UNLISTED_TOAST") {
                 app.toast(message);
             }
         }
@@ -2198,7 +2198,7 @@ impl App {
         app
     }
 
-    /// Render one frame, capture it to `RUSTTUBE_SHOT`, then close. Returns true
+    /// Render one frame, capture it to `UNLISTED_SHOT`, then close. Returns true
     /// once the capture has been handled, so the frame is not drawn twice.
     fn capture_if_requested(&mut self, ctx: &egui::Context) -> bool {
         let Some(path) = self.shot_path.clone() else {
@@ -2255,10 +2255,10 @@ impl App {
         });
     }
 
-    /// Debug aid for captures: whether `RUSTTUBE_SHOT_MENU` names this
+    /// Debug aid for captures: whether `UNLISTED_SHOT_MENU` names this
     /// menu or panel, to show it open in a frame nobody can click.
     fn shot_menu(&self, name: &str) -> bool {
-        self.shot_path.is_some() && std::env::var("RUSTTUBE_SHOT_MENU").is_ok_and(|menu| menu.trim() == name)
+        self.shot_path.is_some() && std::env::var("UNLISTED_SHOT_MENU").is_ok_and(|menu| menu.trim() == name)
     }
 
     fn toast(&mut self, message: impl Into<String>) {
@@ -2512,12 +2512,12 @@ impl App {
 
     /// One quiet check per day in release builds, so a new release shows up
     /// without anyone hunting for it. Debug builds stay out of it unless
-    /// `RUSTTUBE_UPDATE` is set, and `RUSTTUBE_NO_UPDATE` disables it outright.
+    /// `UNLISTED_UPDATE` is set, and `UNLISTED_NO_UPDATE` disables it outright.
     fn check_updates_on_launch(&mut self) {
-        if std::env::var_os("RUSTTUBE_NO_UPDATE").is_some() {
+        if std::env::var_os("UNLISTED_NO_UPDATE").is_some() {
             return;
         }
-        let opted_in = !cfg!(debug_assertions) || std::env::var_os("RUSTTUBE_UPDATE").is_some();
+        let opted_in = !cfg!(debug_assertions) || std::env::var_os("UNLISTED_UPDATE").is_some();
         if !opted_in || !self.settings.auto_update {
             return;
         }
@@ -2593,7 +2593,7 @@ impl App {
             .get_or_insert_with(|| crate::tools::locate("streamlink"));
         let note = match found {
             Some(path) => format!("Streamlink found at {}. This applies at once.", path.display()),
-            None => "Streamlink was not found next to RustTube or on PATH, so live streams play the built-in way. This applies at once."
+            None => "Streamlink was not found next to Unlisted or on PATH, so live streams play the built-in way. This applies at once."
                 .to_string(),
         };
         ui.label(RichText::new(note).size(11.0).color(t::dim_2()));
@@ -2960,7 +2960,7 @@ impl App {
         // goes through the same steps in the same order either way.
         if let Some(watch) = self.details.get(id, Instant::now()).cloned() {
             if stream::timing_enabled() {
-                eprintln!("[rusttube timing] details for {id}: from memory");
+                eprintln!("[unlisted timing] details for {id}: from memory");
             }
             let id = id.to_string();
             self.spawn(async move { Msg::Detail(id, request, Ok(Box::new(watch))) });
@@ -2987,7 +2987,7 @@ impl App {
             if stream::timing_enabled() {
                 let outcome = if result.is_ok() { "fetched in" } else { "failed after" };
                 eprintln!(
-                    "[rusttube timing] details for {id}: {outcome} {:.2}s",
+                    "[unlisted timing] details for {id}: {outcome} {:.2}s",
                     started.elapsed().as_secs_f64()
                 );
             }
@@ -3652,7 +3652,7 @@ impl App {
         draft.rclone_remotes = sync::rclone_remotes();
         if draft.sync_mode == "rclone" && draft.sync_rclone.trim().is_empty() {
             if let [name] = draft.rclone_remotes.as_slice() {
-                draft.sync_rclone = format!("{name}:RustTube");
+                draft.sync_rclone = format!("{name}:Unlisted");
             }
         }
         self.settings = draft;
@@ -3783,7 +3783,7 @@ impl App {
     /// stays false at launch so a skin missing on another machine does not
     /// toast before the window is up.
     fn apply_icon_skin(&mut self, ctx: &egui::Context, announce: bool) {
-        let selected = std::env::var("RUSTTUBE_ICON_SKIN")
+        let selected = std::env::var("UNLISTED_ICON_SKIN")
             .ok()
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
@@ -4034,7 +4034,7 @@ impl App {
                     sync::cloud_label(&settings.cloud)
                 ),
                 "folder" => "Set a sync folder first".to_string(),
-                "rclone" => "Set the rclone remote first, for example mega:RustTube".to_string(),
+                "rclone" => "Set the rclone remote first, for example mega:Unlisted".to_string(),
                 "webdav" => "Set a WebDAV address first".to_string(),
                 _ => "Pick a cloud account, a folder, rclone or WebDAV first".to_string(),
             };
@@ -4056,7 +4056,7 @@ impl App {
         });
     }
 
-    /// The rclone wizard writes its remote outside RustTube, so "run the
+    /// The rclone wizard writes its remote outside Unlisted, so "run the
     /// wizard" is the whole setup: when sync is on rclone but no path is stored
     /// yet, adopt the only remote that exists.
     fn adopt_rclone_if_needed(&mut self) {
@@ -4070,13 +4070,13 @@ impl App {
         let [name] = remotes.as_slice() else {
             return;
         };
-        settings.rclone = format!("{name}:RustTube");
+        settings.rclone = format!("{name}:Unlisted");
         if self.with_db(|conn| settings.save(conn).is_ok()) != Some(true) {
             return;
         }
         self.settings.sync_rclone = settings.rclone.clone();
         self.refresh_sync_status();
-        self.toast(format!("Using the rclone remote {name}:RustTube"));
+        self.toast(format!("Using the rclone remote {name}:Unlisted"));
     }
 
     /// The top-bar chip: a tick after a successful merge, a dot when something
@@ -4446,7 +4446,7 @@ impl App {
                 {
                     if stream::timing_enabled() {
                         eprintln!(
-                            "[rusttube timing] preview prefetch {} @ {height}p after {}ms",
+                            "[unlisted timing] preview prefetch {} @ {height}p after {}ms",
                             id,
                             since.elapsed().as_millis()
                         );
@@ -4509,7 +4509,7 @@ impl App {
         self.stop_preview();
         if stream::timing_enabled() {
             eprintln!(
-                "[rusttube timing] preview {} starts at {start_at:.1}s after {}ms hover",
+                "[unlisted timing] preview {} starts at {start_at:.1}s after {}ms hover",
                 id,
                 elapsed.as_millis()
             );
@@ -4704,13 +4704,13 @@ impl App {
         let total = probe.clicked_at.elapsed();
         if let Some(loaded_at) = probe.loaded_at {
             eprintln!(
-                "[rusttube timing] click → load for {}: {:.2}s",
+                "[unlisted timing] click → load for {}: {:.2}s",
                 id,
                 loaded_at.duration_since(probe.clicked_at).as_secs_f64()
             );
         }
         eprintln!(
-            "[rusttube timing] click → first frame for {}: {:.2}s",
+            "[unlisted timing] click → first frame for {}: {:.2}s",
             id,
             total.as_secs_f64()
         );
@@ -5136,7 +5136,7 @@ impl App {
                 self.spawn(async move {
                     let started = Instant::now();
                     let result = stream::video_metadata(&id).await
-                        .and_then(|value| rusttube_youtube::text::ytdlp_detail(&value, &id));
+                        .and_then(|value| unlisted_youtube::text::ytdlp_detail(&value, &id));
                     if stream::timing_enabled() && result.is_ok() {
                         eprintln!("yt-dlp metadata recovered for {id} in {:?}", started.elapsed());
                     }
@@ -5337,7 +5337,7 @@ impl App {
             Msg::UpdateCheck(result) => {
                 self.update = match result {
                     Ok(update::Found::Newer(release)) => {
-                        self.toast(format!("RustTube {} is available", release.version));
+                        self.toast(format!("Unlisted {} is available", release.version));
                         UpdateState::Available(release)
                     }
                     Ok(update::Found::Current) => UpdateState::Current,
@@ -5538,7 +5538,7 @@ impl App {
                     if response.clicked() {
                         self.open_settings(SettingsLink::Update);
                     }
-                    response.on_hover_text(format!("Update to RustTube {}", release.version));
+                    response.on_hover_text(format!("Update to Unlisted {}", release.version));
                 }
 
                 // The update pill owns this corner when there is one, so the
@@ -5955,7 +5955,7 @@ impl App {
         if self.traffic_lights != Some(visible) {
             self.traffic_lights = Some(visible);
             unsafe {
-                rusttube_set_traffic_lights_visible(visible as std::os::raw::c_int);
+                unlisted_set_traffic_lights_visible(visible as std::os::raw::c_int);
             }
         }
     }
@@ -8381,10 +8381,10 @@ impl App {
                     .align(egui::RectAlign::TOP_END)
                     .gap(34.0)
                     .frame(t::float_frame(t::RADIUS_FLOAT).inner_margin(Margin::same(16)));
-                // `RUSTTUBE_SHOT_MENU=bookmark` opens the bookmark's menu instead,
+                // `UNLISTED_SHOT_MENU=bookmark` opens the bookmark's menu instead,
                 // and `card:<video id>` a card's.
                 if self.shot_path.is_some()
-                    && std::env::var("RUSTTUBE_SHOT_MENU")
+                    && std::env::var("UNLISTED_SHOT_MENU")
                         .is_ok_and(|menu| {
                             !matches!(menu.trim(), "bookmark" | "bookmark-title" | "queue" | "description")
                                 && !menu.starts_with("card:")
@@ -8541,7 +8541,7 @@ impl App {
             .gap(place.gap)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
         // Debug aid for captures, which cannot click the bookmark:
-        // `RUSTTUBE_SHOT_MENU=bookmark` opens the one in the control bar,
+        // `UNLISTED_SHOT_MENU=bookmark` opens the one in the control bar,
         // `bookmark-title` the one under the title.
         let aid = if bar.is_some() { "bookmark" } else { "bookmark-title" };
         if self.shot_menu(aid) {
@@ -8686,10 +8686,10 @@ impl App {
         let mut popup =
             egui::Popup::context_menu(&response).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
         // Debug aid for captures, which cannot right-click:
-        // `RUSTTUBE_SHOT_MENU=card:<video id>` opens that card's menu where a
+        // `UNLISTED_SHOT_MENU=card:<video id>` opens that card's menu where a
         // right-click on its save button would.
         if self.shot_path.is_some()
-            && std::env::var("RUSTTUBE_SHOT_MENU").is_ok_and(|menu| menu.strip_prefix("card:") == Some(video_id))
+            && std::env::var("UNLISTED_SHOT_MENU").is_ok_and(|menu| menu.strip_prefix("card:") == Some(video_id))
         {
             popup = popup.open(true).at_position(rect.center());
         }
@@ -8984,7 +8984,7 @@ impl App {
             }
         }
         if warn {
-            self.toast("Couldn’t save your note. RustTube keeps trying.");
+            self.toast("Couldn’t save your note. Unlisted keeps trying.");
         }
         if result.is_ok() && self.route == Route::Notes {
             self.reload_notes_page();
@@ -9629,7 +9629,7 @@ impl App {
         }
         t::section(ui, "Comments");
         let Some(comments) = &self.comments else {
-            let note = if self.comments_changed { rusttube_youtube::parse::CHANGED } else { "Comments are turned off" };
+            let note = if self.comments_changed { unlisted_youtube::parse::CHANGED } else { "Comments are turned off" };
             ui.label(RichText::new(note).size(13.0).color(t::dim()));
             return;
         };
@@ -9731,7 +9731,7 @@ impl App {
             match &self.description {
                 Load::Ready(text) if !text.is_empty() => {
                     let expand = ui.id().with(("description-expanded", id));
-                    // `RUSTTUBE_SHOT_MENU=description` shows it open, for a capture.
+                    // `UNLISTED_SHOT_MENU=description` shows it open, for a capture.
                     let expanded = ui.data(|data| data.get_temp::<bool>(expand)).unwrap_or(false)
                         || self.shot_menu("description");
                     let mut job = egui::text::LayoutJob::simple(
@@ -9816,12 +9816,12 @@ impl App {
             } else if let Some(text) = self.description.ready() {
                 // No chapter list from YouTube: read the timestamps people
                 // write in descriptions.
-                self.chapters = rusttube_youtube::text::parse_chapters(text);
+                self.chapters = unlisted_youtube::text::parse_chapters(text);
                 self.chapters_for = id.clone();
             }
         }
         let next_episode = detail.as_ref().and_then(|detail| {
-            rusttube_youtube::text::next_episode(
+            unlisted_youtube::text::next_episode(
                 &detail.card.title,
                 &detail.related,
                 &detail.card.channel_id,
@@ -11564,7 +11564,7 @@ impl App {
             ui.label(RichText::new("Playback").font(t::semibold(15.0)));
             ui.label(
                 RichText::new(
-                    "Choose whether video is drawn inside RustTube or opened in a separate mpv window.",
+                    "Choose whether video is drawn inside Unlisted or opened in a separate mpv window.",
                 )
                 .size(12.0)
                 .color(t::dim_2()),
@@ -11572,7 +11572,7 @@ impl App {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = t::SPACE_1;
-                for (value, label) in [("embedded", "Inside RustTube"), ("mpv", "Separate MPV window")] {
+                for (value, label) in [("embedded", "Inside Unlisted"), ("mpv", "Separate MPV window")] {
                     if settings_tab_chip(ui, self.settings.playback == value, label).clicked() {
                         self.settings.playback = value.to_string();
                     }
@@ -11697,7 +11697,7 @@ impl App {
             ui.add_space(12.0);
             ui.label(RichText::new("Color theme").size(12.0).color(t::dim()));
             let mut appearance = self.settings.appearance;
-            // Debug aid for captures: `RUSTTUBE_SHOT_MENU=appearance` shows
+            // Debug aid for captures: `UNLISTED_SHOT_MENU=appearance` shows
             // the list open, with its chosen entry.
             if self.shot_menu("appearance") {
                 // The id egui gives the box's list: its salt is an `Id`.
@@ -11721,7 +11721,7 @@ impl App {
             ui.add_space(10.0);
             ui.label(RichText::new("Icon skin").size(12.0).color(t::dim()));
             let current_skin = if self.settings.icon_skin.is_empty() {
-                "RustTube (built-in)".to_string()
+                "Unlisted (built-in)".to_string()
             } else if self.settings.icon_skin == t::SF_SYMBOLS_ID {
                 t::SF_SYMBOLS_NAME.to_string()
             } else {
@@ -11742,7 +11742,7 @@ impl App {
                     ui.selectable_value(
                         &mut chosen,
                         String::new(),
-                        "RustTube (built-in)",
+                        "Unlisted (built-in)",
                     );
                     #[cfg(target_os = "macos")]
                     ui.selectable_value(
@@ -11894,7 +11894,7 @@ impl App {
             ui.label(RichText::new("SponsorBlock").font(t::semibold(15.0)));
             ui.label(
                 RichText::new(
-                    "On unless you turn it off. RustTube asks SponsorBlock (sponsor.ajay.app) which parts of the current video are sponsor segments and jumps over them. The request carries the chosen categories and four characters of a hash of the video ID, not the ID itself — no account, history or watch position.",
+                    "On unless you turn it off. Unlisted asks SponsorBlock (sponsor.ajay.app) which parts of the current video are sponsor segments and jumps over them. The request carries the chosen categories and four characters of a hash of the video ID, not the ID itself — no account, history or watch position.",
                 )
                 .size(12.0)
                 .color(t::dim_2()),
@@ -11931,7 +11931,7 @@ impl App {
             ui.label(RichText::new("AI summaries").font(t::semibold(15.0)));
             ui.label(
                 RichText::new(
-                    "Off by default. When you press Summarize, RustTube sends the video's caption text, title and channel name to the provider below. Nothing is sent automatically, and summaries are cached locally.",
+                    "Off by default. When you press Summarize, Unlisted sends the video's caption text, title and channel name to the provider below. Nothing is sent automatically, and summaries are cached locally.",
                 )
                 .size(12.0)
                 .color(t::dim_2()),
@@ -12064,14 +12064,14 @@ impl App {
             ui.add_space(10.0);
 
             if self.settings.sync_mode == "cloud" {
-                // List every client RustTube knows. The ones whose
+                // List every client Unlisted knows. The ones whose
                 // desktop app is not signed in on this machine stay
                 // visibly disabled, so they read as "not installed"
                 // rather than as a build that lacks them.
                 let clouds = sync::detect_clouds();
                 ui.label(
                     RichText::new(
-                        "RustTube writes into the folder a signed-in desktop client already syncs, so only installed clients can be picked here. Folder and WebDAV below work with anything else.",
+                        "Unlisted writes into the folder a signed-in desktop client already syncs, so only installed clients can be picked here. Folder and WebDAV below work with anything else.",
                     )
                     .size(12.0)
                     .color(t::dim_2()),
@@ -12125,7 +12125,7 @@ impl App {
                 let width = ui.available_width();
                 ui.add(
                     egui::TextEdit::singleline(&mut self.settings.sync_folder).margin(t::FIELD_MARGIN)
-                        .hint_text("~/Library/Mobile Documents/com~apple~CloudDocs/RustTube")
+                        .hint_text("~/Library/Mobile Documents/com~apple~CloudDocs/Unlisted")
                         .desired_width(width),
                 );
                 let presets = sync::presets();
@@ -12145,7 +12145,7 @@ impl App {
                 let width = ui.available_width();
                 ui.add(
                     egui::TextEdit::singleline(&mut self.settings.webdav_url).margin(t::FIELD_MARGIN)
-                        .hint_text("https://cloud.example.com/remote.php/dav/files/you/RustTube")
+                        .hint_text("https://cloud.example.com/remote.php/dav/files/you/Unlisted")
                         .desired_width(width),
                 );
                 ui.add_space(6.0);
@@ -12172,7 +12172,7 @@ impl App {
                     });
                 });
                 ui.label(
-                    RichText::new("Stored locally in RustTube's database, never in the synced file.")
+                    RichText::new("Stored locally in Unlisted's database, never in the synced file.")
                         .size(11.0)
                         .color(t::dim_2()),
                 );
@@ -12186,7 +12186,7 @@ impl App {
                     let mut chosen: Option<String> = None;
                     ui.horizontal_wrapped(|ui| {
                         for name in remotes {
-                            let path = format!("{name}:RustTube");
+                            let path = format!("{name}:Unlisted");
                             let active = current == path;
                             let button = t::chip(ui, active, &name, 12.0, 28.0);
                             if button
@@ -12207,12 +12207,12 @@ impl App {
                 let width = ui.available_width();
                 ui.add(
                     egui::TextEdit::singleline(&mut self.settings.sync_rclone).margin(t::FIELD_MARGIN)
-                        .hint_text("mega:RustTube")
+                        .hint_text("mega:Unlisted")
                         .desired_width(width),
                 );
                 ui.label(
                     RichText::new(
-                        "One-time setup per machine: run the wizard, choose a new remote, name it mega, pick MEGA, then enter your email, password and 2FA code. RustTube writes rusttube-sync.json into that remote.",
+                        "One-time setup per machine: run the wizard, choose a new remote, name it mega, pick MEGA, then enter your email, password and 2FA code. Unlisted writes unlisted-sync.json into that remote.",
                     )
                     .size(11.0)
                     .color(t::dim_2()),
@@ -12229,7 +12229,7 @@ impl App {
                             && self.settings.rclone_remotes.len() == 1
                         {
                             if let Some(name) = self.settings.rclone_remotes.first().cloned() {
-                                self.settings.sync_rclone = format!("{name}:RustTube");
+                                self.settings.sync_rclone = format!("{name}:Unlisted");
                             }
                         }
                     }
@@ -12356,16 +12356,16 @@ impl App {
                 UpdateState::Idle => ("Updates are checked once a day.".to_string(), t::dim_2()),
                 UpdateState::Checking => ("Checking for updates…".to_string(), t::dim()),
                 UpdateState::Current => (
-                    format!("RustTube {} is the latest version.", update::current_version()),
+                    format!("Unlisted {} is the latest version.", update::current_version()),
                     t::dim(),
                 ),
                 UpdateState::Unpublished => (
-                    "GitHub shows no published release of RustTube, so this copy cannot tell whether it is the latest."
+                    "GitHub shows no published release of Unlisted, so this copy cannot tell whether it is the latest."
                         .to_string(),
                     t::dim(),
                 ),
                 UpdateState::Available(release) => (
-                    format!("RustTube {} is available.", release.version),
+                    format!("Unlisted {} is available.", release.version),
                     t::text(),
                 ),
                 UpdateState::Installing => ("Installing the update…".to_string(), t::dim()),
@@ -13129,14 +13129,14 @@ impl App {
 
     /// Once the first frame is drawn: imports when signed in and the last
     /// import that finished was twelve hours ago or more.
-    /// `RUSTTUBE_ACCOUNT_IMPORT` imports at every launch, for testing.
+    /// `UNLISTED_ACCOUNT_IMPORT` imports at every launch, for testing.
     fn import_on_launch(&mut self) {
         let last = self
             .with_db(|conn| db::get_setting(conn, account_import::LAST_SUCCESS_KEY))
             .flatten()
             .and_then(|at| at.parse().ok());
         let signed_in = self.youtube.session_state() == SessionState::SignedIn;
-        let forced = signed_in && std::env::var_os("RUSTTUBE_ACCOUNT_IMPORT").is_some();
+        let forced = signed_in && std::env::var_os("UNLISTED_ACCOUNT_IMPORT").is_some();
         if forced || account_import::due(signed_in, last, db::now_ms()) {
             self.start_account_import();
         }
@@ -13219,7 +13219,7 @@ impl App {
                 let line = if finishing {
                     "Finishing sign-in…"
                 } else {
-                    "RustTube reads the YouTube cookies from this view once you are signed in."
+                    "Unlisted reads the YouTube cookies from this view once you are signed in."
                 };
                 ui.label(RichText::new(line).size(12.0).color(t::dim_2()));
             });
@@ -13336,7 +13336,7 @@ impl App {
             Some((seen, first)) if seen.elapsed() >= signin::SETTLE => {
                 let again = view.cookies().map(|cookies| signin::cookies_txt(&cookies));
                 ready = Some(match again {
-                    Ok(again) if rusttube_youtube::browser_sign_in::is_sign_in(&again) => again,
+                    Ok(again) if unlisted_youtube::browser_sign_in::is_sign_in(&again) => again,
                     _ => first.clone(),
                 });
             }
@@ -13345,7 +13345,7 @@ impl App {
                 flow.last_read = Instant::now();
                 if let Ok(cookies) = view.cookies() {
                     let text = signin::cookies_txt(&cookies);
-                    if rusttube_youtube::browser_sign_in::is_sign_in(&text) {
+                    if unlisted_youtube::browser_sign_in::is_sign_in(&text) {
                         sign_in_timing("a sign-in is in the view; reading the cookies again in 3 s");
                         flow.found = Some((Instant::now(), text));
                     }
@@ -13409,11 +13409,11 @@ impl App {
     }
 }
 
-/// A `RUSTTUBE_TIMING` line about the sign-in view. It never names a cookie,
+/// A `UNLISTED_TIMING` line about the sign-in view. It never names a cookie,
 /// and a page only by host and path.
 fn sign_in_timing(line: &str) {
     if stream::timing_enabled() {
-        eprintln!("[rusttube timing] sign-in view: {line}");
+        eprintln!("[unlisted timing] sign-in view: {line}");
     }
 }
 
@@ -13516,9 +13516,9 @@ impl eframe::App for App {
                     .id_salt(("content", self.route.scroll_key()))
                     .auto_shrink([false, false]);
                 // A screenshot is one frame, so it can ask for the part of the
-                // page that many points down: RUSTTUBE_SHOT_SCROLL=600.
+                // page that many points down: UNLISTED_SHOT_SCROLL=600.
                 if self.shot_path.is_some() {
-                    let asked = std::env::var("RUSTTUBE_SHOT_SCROLL").ok();
+                    let asked = std::env::var("UNLISTED_SHOT_SCROLL").ok();
                     if let Some(offset) = asked.and_then(|value| value.trim().parse::<f32>().ok()) {
                         content = content.vertical_scroll_offset(offset.max(0.0));
                     }
@@ -13603,10 +13603,10 @@ impl eframe::App for App {
         self.toast_layer(ctx);
         // Over everything else, so no layer drawn later covers it.
         t::paint_focus_ring(ctx);
-        // Debug aid: RUSTTUBE_FRAME_LOG=1 prints every frame drawn and what
+        // Debug aid: UNLISTED_FRAME_LOG=1 prints every frame drawn and what
         // asked for it, to check that a still page is not drawn again.
         static FRAME_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *FRAME_LOG.get_or_init(|| std::env::var("RUSTTUBE_FRAME_LOG").is_ok_and(|value| value.trim() == "1")) {
+        if *FRAME_LOG.get_or_init(|| std::env::var("UNLISTED_FRAME_LOG").is_ok_and(|value| value.trim() == "1")) {
             eprintln!("[frame] {:.3} {:?}", ctx.input(|input| input.time), ctx.repaint_causes());
         }
         self.drive_sign_in(ctx, window);
@@ -13722,20 +13722,20 @@ fn toast_motion(elapsed: f32, travel: f32) -> (f32, Duration) {
 const TOAST_SECONDS: f32 = 4.0;
 
 /// Debug aid for captures, which cannot press Tab or click a field:
-/// `RUSTTUBE_FOCUS=search` keeps the search field focused and
+/// `UNLISTED_FOCUS=search` keeps the search field focused and
 /// `settings-tab` the Interface tab of Settings, so the focus ring shows.
 /// Read once; only a launch that saves a frame honours it.
 fn focus_aid(name: &str) -> bool {
     static AID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     AID.get_or_init(|| {
-        std::env::var_os("RUSTTUBE_SHOT")?;
-        std::env::var("RUSTTUBE_FOCUS").ok().map(|value| value.trim().to_string())
+        std::env::var_os("UNLISTED_SHOT")?;
+        std::env::var("UNLISTED_FOCUS").ok().map(|value| value.trim().to_string())
     })
     .as_deref()
         == Some(name)
 }
 
-/// Debug aid for captures: `RUSTTUBE_SHOT_SELECT=<name>` focuses the field
+/// Debug aid for captures: `UNLISTED_SHOT_SELECT=<name>` focuses the field
 /// of that name (`search`, `note`) and selects all of `text` in it, so a
 /// capture shows how selected text is drawn.
 fn select_aid(ctx: &egui::Context, field: &egui::Response, name: &str, text: &str) {
@@ -13751,12 +13751,12 @@ fn select_aid(ctx: &egui::Context, field: &egui::Response, name: &str, text: &st
     field.request_focus();
 }
 
-/// Whether `RUSTTUBE_SHOT_SELECT` names this field, in a capture run.
+/// Whether `UNLISTED_SHOT_SELECT` names this field, in a capture run.
 fn select_aid_names(name: &str) -> bool {
     static AID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     AID.get_or_init(|| {
-        std::env::var_os("RUSTTUBE_SHOT")?;
-        std::env::var("RUSTTUBE_SHOT_SELECT").ok().map(|value| value.trim().to_string())
+        std::env::var_os("UNLISTED_SHOT")?;
+        std::env::var("UNLISTED_SHOT_SELECT").ok().map(|value| value.trim().to_string())
     })
     .as_deref()
         == Some(name)
@@ -13914,7 +13914,7 @@ fn download_status(row: &db::Download, cancelling: bool) -> (String, Color32) {
         }
         DownloadState::Failed => (format!("Failed: {}", row.error), t::DANGER),
         DownloadState::Cancelled => ("Cancelled".to_string(), t::dim_2()),
-        DownloadState::Interrupted => ("Interrupted when RustTube closed".to_string(), t::dim_2()),
+        DownloadState::Interrupted => ("Interrupted when Unlisted closed".to_string(), t::dim_2()),
     }
 }
 
@@ -14481,7 +14481,7 @@ fn find_feed_tab<'a>(tabs: &'a [db::FeedTab], spec: &str) -> Option<&'a db::Feed
     })
 }
 
-/// What `RUSTTUBE_START=feed:<tab>` names after the colon, if anything.
+/// What `UNLISTED_START=feed:<tab>` names after the colon, if anything.
 fn start_feed_tab(value: &str) -> Option<&str> {
     match value.trim().split_once(':') {
         Some(("feed", spec)) if !spec.trim().is_empty() => Some(spec.trim()),
@@ -14551,15 +14551,15 @@ fn tab_name_input(ui: &mut Ui, field: &mut TabNameField, hint: &str, width: f32)
     (response.lost_focus() && enter, response.lost_focus() && escape)
 }
 
-/// The video `RUSTTUBE_START=notes:<id>` opens the Notes page on.
+/// The video `UNLISTED_START=notes:<id>` opens the Notes page on.
 fn start_notes_video(value: &str) -> Option<String> {
     match value.trim().split_once(':') {
-        Some(("notes", id)) if rusttube_youtube::is_video_id(id) => Some(id.to_string()),
+        Some(("notes", id)) if unlisted_youtube::is_video_id(id) => Some(id.to_string()),
         _ => None,
     }
 }
 
-/// The Settings tab `RUSTTUBE_START=settings:<tab>` names, such as
+/// The Settings tab `UNLISTED_START=settings:<tab>` names, such as
 /// `settings:ai`. Plain `settings` names none, and the page opens on its
 /// remembered tab.
 fn start_settings_tab(value: &str) -> Option<SettingsTab> {
@@ -14569,7 +14569,7 @@ fn start_settings_tab(value: &str) -> Option<SettingsTab> {
     }
 }
 
-/// The tab of the Podcasts page `RUSTTUBE_START` names: `podcasts` is New
+/// The tab of the Podcasts page `UNLISTED_START` names: `podcasts` is New
 /// episodes, `podcasts:following` and `podcasts:search` the others.
 fn start_podcast_tab(value: &str) -> Option<PodcastTab> {
     match value.trim() {
@@ -14580,7 +14580,7 @@ fn start_podcast_tab(value: &str) -> Option<PodcastTab> {
     }
 }
 
-/// The page `RUSTTUBE_START` names: `channel:<id>`, `channel-podcasts:<id>`
+/// The page `UNLISTED_START` names: `channel:<id>`, `channel-podcasts:<id>`
 /// (the channel's Podcasts tab), `playlist:<id>`,
 /// `podcast:<id>`, `local-playlist:<id>`, `video:<id>`, `settings:<tab>`,
 /// `feed:<tab name or place>`,
@@ -14592,18 +14592,18 @@ fn start_route(value: &str) -> Option<Route> {
         return Some(Route::Podcasts);
     }
     match value.split_once(':') {
-        Some(("channel" | "channel-podcasts", id)) if rusttube_youtube::is_channel_id(id) => {
+        Some(("channel" | "channel-podcasts", id)) if unlisted_youtube::is_channel_id(id) => {
             Some(Route::Channel(id.to_string()))
         }
-        Some(("playlist", id)) if rusttube_youtube::is_playlist_id(id) => {
+        Some(("playlist", id)) if unlisted_youtube::is_playlist_id(id) => {
             Some(Route::RemotePlaylist(id.to_string()))
         }
-        Some(("podcast", id)) if rusttube_youtube::is_playlist_id(id) => Some(Route::Podcast(id.to_string())),
+        Some(("podcast", id)) if unlisted_youtube::is_playlist_id(id) => Some(Route::Podcast(id.to_string())),
         // One of the user's own playlists, by its local id.
         Some(("local-playlist", id)) if !id.trim().is_empty() => Some(Route::Playlist(id.trim().to_string())),
-        Some(("video", id)) if rusttube_youtube::is_video_id(id) => Some(Route::Watch(id.to_string())),
+        Some(("video", id)) if unlisted_youtube::is_video_id(id) => Some(Route::Watch(id.to_string())),
         Some(("settings", tab)) if SettingsTab::from_id(tab).is_some() => Some(Route::Settings),
-        Some(("notes", id)) if rusttube_youtube::is_video_id(id) => Some(Route::Notes),
+        Some(("notes", id)) if unlisted_youtube::is_video_id(id) => Some(Route::Notes),
         Some(("feed", _)) if start_feed_tab(value).is_some() => Some(Route::Subscriptions),
         Some(_) => None,
         None => match value {
@@ -14703,7 +14703,7 @@ fn store_podcast_feed(
 /// channel. Its age is written now, from the stored time.
 fn episode_card(episode: db::PodcastEpisode) -> VideoCard {
     VideoCard {
-        thumbnail: rusttube_youtube::thumbnail(&episode.video_id),
+        thumbnail: unlisted_youtube::thumbnail(&episode.video_id),
         published: if episode.published > 0 {
             t::format_relative(episode.published * 1000)
         } else {
@@ -14807,15 +14807,15 @@ fn run_library_job(
         LibraryJob::Export => {
             let path = dialog
                 .set_title("Export library")
-                .add_filter("RustTube library", &["json"])
-                .set_file_name("rusttube-library.json")
+                .add_filter("Unlisted library", &["json"])
+                .set_file_name("unlisted-library.json")
                 .save_file()?;
             export_library(&path, conn, device)
         }
         LibraryJob::Import => {
             let path = dialog
                 .set_title("Import library")
-                .add_filter("RustTube library", &["json"])
+                .add_filter("Unlisted library", &["json"])
                 .pick_file()?;
             import_library(&path, conn)
         }
@@ -14826,7 +14826,7 @@ fn run_library_job(
 /// file is read before the database is locked, so the window never waits on
 /// the disk.
 fn import_takeout(path: &Path, conn: &Mutex<Connection>) -> Result<String, String> {
-    let channels = rusttube_youtube::takeout::read_subscriptions(path)?;
+    let channels = unlisted_youtube::takeout::read_subscriptions(path)?;
     let mut conn = conn.lock().map_err(|_| "database lock poisoned".to_string())?;
     Ok(db::import_subscriptions(&mut conn, &channels)?.summary())
 }
@@ -14901,7 +14901,7 @@ fn feed_row(card: &VideoCard, exact: bool) -> db::FeedVideo {
 /// time, because the row may be days old.
 fn feed_card(video: db::FeedVideo, channel_avatar: &str) -> VideoCard {
     VideoCard {
-        thumbnail: rusttube_youtube::thumbnail(&video.video_id),
+        thumbnail: unlisted_youtube::thumbnail(&video.video_id),
         published: if video.published > 0 {
             t::format_relative(video.published * 1000)
         } else {
@@ -14998,7 +14998,7 @@ mod tests {
 
     /// A file in the temporary folder that no other test uses.
     fn temp_file(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("rusttube-app-test-{}-{name}", std::process::id()))
+        std::env::temp_dir().join(format!("unlisted-app-test-{}-{name}", std::process::id()))
     }
 
     fn subscription_names(conn: &Mutex<Connection>) -> Vec<String> {
@@ -15051,7 +15051,7 @@ mod tests {
         std::fs::write(&path, "{}").unwrap();
         let refused = import_library(&path, &b);
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(refused, Err("This file is not a RustTube library.".to_string()));
+        assert_eq!(refused, Err("This file is not a Unlisted library.".to_string()));
     }
 
     #[test]
@@ -16215,7 +16215,7 @@ mod tests {
 }
 
 fn skins_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("RUSTTUBE_SKINS_DIR") {
+    if let Some(dir) = std::env::var_os("UNLISTED_SKINS_DIR") {
         return PathBuf::from(dir);
     }
     data_dir().join("skins")
@@ -16227,20 +16227,20 @@ fn data_dir() -> PathBuf {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
-        home.join("Library/Application Support/RustTube")
+        home.join("Library/Application Support/Unlisted")
     }
     #[cfg(target_os = "windows")]
     {
         let base = std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
-        base.join("RustTube")
+        base.join("Unlisted")
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
-        home.join(".local/share/rusttube")
+        home.join(".local/share/unlisted")
     }
 }

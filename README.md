@@ -87,12 +87,12 @@ libmpv and yt-dlp; [Building](docs/building.md#build-on-windows) says where to
 get each.
 
 ```powershell
-.\scripts\build-windows.ps1 -Deps C:\rusttube-deps build
-.\scripts\build-windows.ps1 -Deps C:\rusttube-deps run
+.\scripts\build-windows.ps1 -Deps C:\unlisted-deps build
+.\scripts\build-windows.ps1 -Deps C:\unlisted-deps run
 ```
 
 When a release is tagged, the workflow attaches an installer
-(`RustTube-<version>-windows-x64-setup.exe`) that installs for the current user
+(`Unlisted-<version>-windows-x64-setup.exe`) that installs for the current user
 without an administrator prompt and adds a Start menu entry, and a zip of the
 same files. Both are unsigned, so Windows may show SmartScreen: **More info**,
 then **Run anyway**.
@@ -101,9 +101,10 @@ Two helpers are optional. Put `ffmpeg.exe` next to the program, or on `PATH`,
 to turn on downloads. Install [Streamlink](https://streamlink.github.io/) for
 steadier live streams.
 
-> Unlisted was called RustTube until December 2026. The program file, the
-> installer, the data folder (`%APPDATA%\RustTube`) and the `RUSTTUBE_`
-> settings still carry that name.
+> Unlisted was called RustTube until December 2026. A copy that was installed
+> under the old name moves its library, settings and sign-in to the new folders
+> the first time Unlisted starts, and sync picks up the old sync file; see
+> [Moving from RustTube](docs/sync.md#moving-from-rusttube).
 
 ## What it sends, and to whom
 

@@ -8,7 +8,7 @@ use crate::pip::{self, AwayPicture, Detached, Picture};
 
 /// The pop-out window's viewport.
 fn popout_id() -> egui::ViewportId {
-    egui::ViewportId::from_hash_of("rusttube-popout")
+    egui::ViewportId::from_hash_of("unlisted-popout")
 }
 
 /// How far below its place the mini player starts as it arrives, in points.
@@ -84,25 +84,25 @@ pub(super) enum HoverAid {
 /// after the playing video has shown its first frame.
 #[derive(Default)]
 pub(super) struct AwayAids {
-    /// RUSTTUBE_AWAY=<page, as RUSTTUBE_START names it>: open that page.
+    /// UNLISTED_AWAY=<page, as UNLISTED_START names it>: open that page.
     away: Option<String>,
-    /// RUSTTUBE_POPOUT=1: pop the picture out.
+    /// UNLISTED_POPOUT=1: pop the picture out.
     pop_out: bool,
-    /// RUSTTUBE_PAUSE=1: pause.
+    /// UNLISTED_PAUSE=1: pause.
     pause: bool,
-    /// RUSTTUBE_RETURN_MS=<ms>: that long after RUSTTUBE_AWAY, open the
+    /// UNLISTED_RETURN_MS=<ms>: that long after UNLISTED_AWAY, open the
     /// video's page again.
     return_after: Option<Duration>,
     went_away: Option<Instant>,
-    /// RUSTTUBE_HOVER=mini|popout|nowplaying.
+    /// UNLISTED_HOVER=mini|popout|nowplaying.
     pub(super) hover: Option<HoverAid>,
-    /// RUSTTUBE_SHOT_WINDOW=popout: RUSTTUBE_SHOT captures the pop-out window.
+    /// UNLISTED_SHOT_WINDOW=popout: UNLISTED_SHOT captures the pop-out window.
     pub(super) shot_popout: bool,
-    /// RUSTTUBE_AWAY_LOG=1: print the position and the page every second,
+    /// UNLISTED_AWAY_LOG=1: print the position and the page every second,
     /// and every stream load, for a timed run.
     pub(super) log: bool,
     logged: Option<Instant>,
-    /// RUSTTUBE_MINI_HOLD=<0 to 1>: a leaving mini player stops that far in
+    /// UNLISTED_MINI_HOLD=<0 to 1>: a leaving mini player stops that far in
     /// its place, so a capture can show it on its way out.
     mini_hold: Option<f32>,
 }
@@ -111,19 +111,19 @@ impl AwayAids {
     fn from_env() -> Self {
         let flag = |name: &str| std::env::var(name).is_ok_and(|value| value.trim() == "1");
         Self {
-            away: std::env::var("RUSTTUBE_AWAY").ok().filter(|value| !value.trim().is_empty()),
-            pop_out: flag("RUSTTUBE_POPOUT"),
-            pause: flag("RUSTTUBE_PAUSE"),
-            return_after: std::env::var("RUSTTUBE_RETURN_MS")
+            away: std::env::var("UNLISTED_AWAY").ok().filter(|value| !value.trim().is_empty()),
+            pop_out: flag("UNLISTED_POPOUT"),
+            pause: flag("UNLISTED_PAUSE"),
+            return_after: std::env::var("UNLISTED_RETURN_MS")
                 .ok()
                 .and_then(|value| value.trim().parse::<u64>().ok())
                 .map(Duration::from_millis),
             went_away: None,
-            hover: std::env::var("RUSTTUBE_HOVER").ok().and_then(|value| hover_aid(&value)),
-            shot_popout: std::env::var("RUSTTUBE_SHOT_WINDOW").is_ok_and(|value| value.trim() == "popout"),
-            log: flag("RUSTTUBE_AWAY_LOG"),
+            hover: std::env::var("UNLISTED_HOVER").ok().and_then(|value| hover_aid(&value)),
+            shot_popout: std::env::var("UNLISTED_SHOT_WINDOW").is_ok_and(|value| value.trim() == "popout"),
+            log: flag("UNLISTED_AWAY_LOG"),
             logged: None,
-            mini_hold: std::env::var("RUSTTUBE_MINI_HOLD")
+            mini_hold: std::env::var("UNLISTED_MINI_HOLD")
                 .ok()
                 .and_then(|value| value.trim().parse::<f32>().ok())
                 .map(|value| value.clamp(0.0, 1.0)),
@@ -131,7 +131,7 @@ impl AwayAids {
     }
 }
 
-/// The control `RUSTTUBE_HOVER` names.
+/// The control `UNLISTED_HOVER` names.
 fn hover_aid(value: &str) -> Option<HoverAid> {
     match value.trim() {
         "mini" => Some(HoverAid::Mini),
@@ -556,8 +556,8 @@ impl App {
         // egui compares the builder with the last frame's and applies what
         // changed, so the pin and the border switch take effect at once.
         let mut builder = egui::ViewportBuilder::default()
-            .with_title(self.player.now().map(|now| now.title.as_str()).unwrap_or("RustTube"))
-            .with_app_id("rusttube")
+            .with_title(self.player.now().map(|now| now.title.as_str()).unwrap_or("Unlisted"))
+            .with_app_id("unlisted")
             .with_icon(icon)
             .with_min_inner_size([240.0, 135.0])
             .with_decorations(!self.away.borderless)
@@ -758,7 +758,7 @@ impl App {
         });
     }
 
-    /// RUSTTUBE_SHOT for the pop-out window: read its picture back from its
+    /// UNLISTED_SHOT for the pop-out window: read its picture back from its
     /// own drawing, then close the app the way the main capture does.
     fn capture_pop_out(&mut self, ctx: &egui::Context) {
         let Some(slot) = self.away.popout.capture.clone() else {

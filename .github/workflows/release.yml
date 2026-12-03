@@ -38,9 +38,9 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${TAG#v}"
-          APP="RustTube.app"
+          APP="Unlisted.app"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
-          cp target/release/rusttube "$APP/Contents/MacOS/RustTube"
+          cp target/release/unlisted "$APP/Contents/MacOS/Unlisted"
           cp icons/icon.icns "$APP/Contents/Resources/AppIcon.icns"
           cp assets/lucide/LICENSE "$APP/Contents/Resources/Lucide-LICENSE.txt"
           curl -L --fail --retry 3 \
@@ -61,37 +61,37 @@ jobs:
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
           <dict>
-            <key>CFBundleName</key><string>RustTube</string>
-            <key>CFBundleDisplayName</key><string>RustTube</string>
-            <key>CFBundleIdentifier</key><string>app.rusttube.player</string>
+            <key>CFBundleName</key><string>Unlisted</string>
+            <key>CFBundleDisplayName</key><string>Unlisted</string>
+            <key>CFBundleIdentifier</key><string>app.unlisted.player</string>
             <key>CFBundleVersion</key><string>${VERSION}</string>
             <key>CFBundleShortVersionString</key><string>${VERSION}</string>
             <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleExecutable</key><string>RustTube</string>
+            <key>CFBundleExecutable</key><string>Unlisted</string>
             <key>CFBundleIconFile</key><string>AppIcon</string>
             <key>LSMinimumSystemVersion</key><string>11.0</string>
             <key>NSHighResolutionCapable</key><true/>
           </dict>
           </plist>
           PLIST
-          dylibbundler -od -b -x "$APP/Contents/MacOS/RustTube" \
+          dylibbundler -od -b -x "$APP/Contents/MacOS/Unlisted" \
             -d "$APP/Contents/Frameworks" \
             -p "@executable_path/../Frameworks"
           codesign --force --deep --sign - "$APP"
-          ditto -c -k --keepParent "$APP" "RustTube-${VERSION}-macos-arm64.zip"
-          ls -lh "RustTube-${VERSION}-macos-arm64.zip"
+          ditto -c -k --keepParent "$APP" "Unlisted-${VERSION}-macos-arm64.zip"
+          ls -lh "Unlisted-${VERSION}-macos-arm64.zip"
 
       - name: Compose release notes
         run: |
           prev=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)
           range="${prev:+$prev..}$TAG"
           {
-            echo 'Native macOS and Windows builds of RustTube, with libmpv, yt-dlp and rclone bundled.'
+            echo 'Native macOS and Windows builds of Unlisted, with libmpv, yt-dlp and rclone bundled.'
             echo
-            echo '- **macOS (Apple silicon):** unzip and move `RustTube.app` to Applications. The build is unsigned, so the first launch needs right-click → Open (or `xattr -dr com.apple.quarantine RustTube.app`).'
-            echo '- **Windows (x64):** run `RustTube-<version>-windows-x64-setup.exe`. It installs for your user without an administrator prompt and adds RustTube to the Start menu. Or unzip the folder from the `.zip` and run `RustTube.exe`. The build is unsigned, so SmartScreen may ask for More info → Run anyway.'
+            echo '- **macOS (Apple silicon):** unzip and move `Unlisted.app` to Applications. The build is unsigned, so the first launch needs right-click → Open (or `xattr -dr com.apple.quarantine Unlisted.app`).'
+            echo '- **Windows (x64):** run `Unlisted-<version>-windows-x64-setup.exe`. It installs for your user without an administrator prompt and adds Unlisted to the Start menu. Or unzip the folder from the `.zip` and run `Unlisted.exe`. The build is unsigned, so SmartScreen may ask for More info → Run anyway.'
             echo
-            echo 'Embedded playback renders through libmpv inside RustTube; Settings > Playback can open a separate mpv window.'
+            echo 'Embedded playback renders through libmpv inside Unlisted; Settings > Playback can open a separate mpv window.'
             echo
             echo "## What changed in $TAG"
             git log --no-merges --pretty=format:'- %s (%h)' "$range"
@@ -101,10 +101,10 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG }}
-          name: RustTube ${{ env.TAG }}
+          name: Unlisted ${{ env.TAG }}
           body_path: release-notes.md
           generate_release_notes: true
-          files: RustTube-*-macos-arm64.zip
+          files: Unlisted-*-macos-arm64.zip
           fail_on_unmatched_files: true
 
   windows:
@@ -177,9 +177,9 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $version = $env:TAG -replace '^v', ''
-          $out = "package\RustTube"
+          $out = "package\Unlisted"
           New-Item -ItemType Directory -Force $out | Out-Null
-          Copy-Item "target\x86_64-pc-windows-gnu\release\rusttube.exe" "$out\RustTube.exe"
+          Copy-Item "target\x86_64-pc-windows-gnu\release\unlisted.exe" "$out\Unlisted.exe"
           Copy-Item $env:LIBMPV_DLL "$out\libmpv-2.dll"
           # A GNU build links WebView2's loader as a DLL, and the exe does not
           # start without it. The webview2-com-sys crate's build puts a copy
@@ -210,19 +210,19 @@ jobs:
             if (Test-Path $src) { Copy-Item $src $out }
           }
           @"
-          RustTube $env:TAG
+          Unlisted $env:TAG
           ================
 
-          1. Keep RustTube.exe, libmpv-2.dll, WebView2Loader.dll, yt-dlp.exe and rclone.exe in the same folder.
-          2. Run RustTube.exe.
+          1. Keep Unlisted.exe, libmpv-2.dll, WebView2Loader.dll, yt-dlp.exe and rclone.exe in the same folder.
+          2. Run Unlisted.exe.
           3. If SmartScreen appears: More info -> Run anyway.
 
           This build is unsigned. Settings, history and subscriptions live in
-          %APPDATA%\RustTube.
+          %APPDATA%\Unlisted.
           "@ | Set-Content "$out\README.txt"
           Get-ChildItem $out | Select-Object Name, Length
-          Compress-Archive -Path $out -DestinationPath "RustTube-$version-windows-x64.zip" -Force
-          Get-Item "RustTube-$version-windows-x64.zip" | Select-Object Name, Length
+          Compress-Archive -Path $out -DestinationPath "Unlisted-$version-windows-x64.zip" -Force
+          Get-Item "Unlisted-$version-windows-x64.zip" | Select-Object Name, Length
 
       - name: Build the installer
         run: |
@@ -233,20 +233,20 @@ jobs:
             choco install innosetup --no-progress -y
             if ($LASTEXITCODE -ne 0) { throw "Inno Setup could not be installed" }
           }
-          $package = (Resolve-Path "package\RustTube").Path
-          & $iscc "/DAppVersion=$version" "/DPackageDir=$package" "/DOutputDir=$PWD" "installer\rusttube.iss"
+          $package = (Resolve-Path "package\Unlisted").Path
+          & $iscc "/DAppVersion=$version" "/DPackageDir=$package" "/DOutputDir=$PWD" "installer\unlisted.iss"
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
-          Get-Item "RustTube-$version-windows-x64-setup.exe" | Select-Object Name, Length
+          Get-Item "Unlisted-$version-windows-x64-setup.exe" | Select-Object Name, Length
 
       - name: Compose release notes
         run: |
           $notes = @(
-            'Native macOS and Windows builds of RustTube, with libmpv, yt-dlp and rclone bundled.',
+            'Native macOS and Windows builds of Unlisted, with libmpv, yt-dlp and rclone bundled.',
             '',
-            '- **macOS (Apple silicon):** unzip and move `RustTube.app` to Applications. The build is unsigned, so the first launch needs right-click → Open (or `xattr -dr com.apple.quarantine RustTube.app`).',
-            '- **Windows (x64):** run `RustTube-<version>-windows-x64-setup.exe`. It installs for your user without an administrator prompt and adds RustTube to the Start menu. Or unzip the folder from the `.zip` and run `RustTube.exe`. The build is unsigned, so SmartScreen may ask for More info → Run anyway.',
+            '- **macOS (Apple silicon):** unzip and move `Unlisted.app` to Applications. The build is unsigned, so the first launch needs right-click → Open (or `xattr -dr com.apple.quarantine Unlisted.app`).',
+            '- **Windows (x64):** run `Unlisted-<version>-windows-x64-setup.exe`. It installs for your user without an administrator prompt and adds Unlisted to the Start menu. Or unzip the folder from the `.zip` and run `Unlisted.exe`. The build is unsigned, so SmartScreen may ask for More info → Run anyway.',
             '',
-            'Embedded playback renders through libmpv inside RustTube; Settings > Playback can open a separate mpv window.',
+            'Embedded playback renders through libmpv inside Unlisted; Settings > Playback can open a separate mpv window.',
             '',
             "## What changed in $env:TAG"
           )
@@ -258,10 +258,10 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG }}
-          name: RustTube ${{ env.TAG }}
+          name: Unlisted ${{ env.TAG }}
           body_path: release-notes.md
           generate_release_notes: true
           files: |
-            RustTube-*-windows-x64.zip
-            RustTube-*-windows-x64-setup.exe
+            Unlisted-*-windows-x64.zip
+            Unlisted-*-windows-x64-setup.exe
           fail_on_unmatched_files: true

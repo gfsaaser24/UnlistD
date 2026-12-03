@@ -3,8 +3,8 @@
 //! core made of the answer.
 //!
 //! ```text
-//! cargo run -p rusttube-youtube --example probe -- search "rust programming"
-//! cargo run -p rusttube-youtube --example probe -- video dQw4w9WgXcQ
+//! cargo run -p unlisted-youtube --example probe -- search "rust programming"
+//! cargo run -p unlisted-youtube --example probe -- video dQw4w9WgXcQ
 //! ```
 //!
 //! Built with `--features probe` it also has a signed mode, for one sitting
@@ -13,11 +13,11 @@
 //! back, and reports one playback. It asks before every change.
 //!
 //! ```text
-//! cargo run -p rusttube-youtube --example probe --features probe -- account <cookies.txt> <session folder> <output folder> <video id> <channel id>
-//! cargo run -p rusttube-youtube --example probe --features probe -- account session <session folder> <output folder> <video id> <channel id>
-//! cargo run -p rusttube-youtube --example probe --features probe -- account-again <session folder> <output folder>
-//! cargo run -p rusttube-youtube --example probe --features probe -- sign-out <session folder>
-//! cargo run -p rusttube-youtube --example probe --features probe -- browser-sign-in <session folder> [edge|chrome]
+//! cargo run -p unlisted-youtube --example probe --features probe -- account <cookies.txt> <session folder> <output folder> <video id> <channel id>
+//! cargo run -p unlisted-youtube --example probe --features probe -- account session <session folder> <output folder> <video id> <channel id>
+//! cargo run -p unlisted-youtube --example probe --features probe -- account-again <session folder> <output folder>
+//! cargo run -p unlisted-youtube --example probe --features probe -- sign-out <session folder>
+//! cargo run -p unlisted-youtube --example probe --features probe -- browser-sign-in <session folder> [edge|chrome]
 //! ```
 //!
 //! `account session ...` runs the same checks from the session already stored
@@ -32,7 +32,7 @@
 //! the window is closed, or after 10 minutes. Ctrl+C is not caught: close the
 //! window instead. A profile left behind is removed at the next run.
 
-use rusttube_youtube::{ChannelCard, VideoCard, YouTube};
+use unlisted_youtube::{ChannelCard, VideoCard, YouTube};
 
 const USAGE: &str = "usage: probe <search|suggest|video|channel|channel-podcasts|feed|playlist|podcasts|podcast|transcript> <query or id>
 with --features probe:
@@ -203,8 +203,8 @@ mod account {
 /// change was not taken back.
 #[cfg(feature = "probe")]
 mod account {
-    use rusttube_youtube::account::probe::{self, Action};
-    use rusttube_youtube::{SessionState, YouTube, is_channel_id, is_video_id, parse};
+    use unlisted_youtube::account::probe::{self, Action};
+    use unlisted_youtube::{SessionState, YouTube, is_channel_id, is_video_id, parse};
     use serde_json::{Value, json};
     use std::io::Write as _;
     use std::path::{Path, PathBuf};
@@ -283,7 +283,7 @@ mod account {
 
         let run = Run { youtube, output };
         run.record("");
-        run.record(&format!("RustTube account probe, {}", probe::utc(parse::unix_now())));
+        run.record(&format!("Unlisted account probe, {}", probe::utc(parse::unix_now())));
         run.record(&format!("video {video}, channel {channel}"));
         run.record(&format!("cookies exported from: {browser}"));
 
@@ -717,7 +717,7 @@ mod account {
     mod browser {
         use super::{absolute, outside_repositories};
         use futures_util::{SinkExt as _, StreamExt as _};
-        use rusttube_youtube::{YouTube, browser_sign_in};
+        use unlisted_youtube::{YouTube, browser_sign_in};
         use serde_json::{Value, json};
         use std::path::{Path, PathBuf};
         use std::process::{Child, Command, Stdio};

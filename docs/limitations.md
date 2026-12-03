@@ -2,8 +2,6 @@
 
 What Unlisted does not do, or does not do well yet. [Back to the README](../README.md)
 
-> Unlisted was called RustTube until December 2026. The program file, the installer, the data folder and the `RUSTTUBE_` settings still carry that name.
-
 - Metadata comes from endpoints YouTube does not document and changes without
   notice. A page YouTube has reshaped shows an error until Unlisted is updated.
   Playback still works when detail calls fail.

@@ -29,7 +29,7 @@ jobs:
         with:
           key: core
       - name: Test
-        run: cargo test -p rusttube-youtube
+        run: cargo test -p unlisted-youtube
 
   windows:
     runs-on: windows-latest

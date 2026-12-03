@@ -2,16 +2,14 @@
 
 Where the library lives, how devices are kept alike, and how to move data in and out. [Back to the README](../README.md)
 
-> Unlisted was called RustTube until December 2026. The program file, the installer, the data folder and the `RUSTTUBE_` settings still carry that name.
-
 | Platform | Location |
 | --- | --- |
-| macOS | `~/Library/Application Support/RustTube/rusttube.db` |
-| Windows | `%APPDATA%\RustTube\rusttube.db` |
+| macOS | `~/Library/Application Support/Unlisted/unlisted.db` |
+| Windows | `%APPDATA%\Unlisted\unlisted.db` |
 
 ### Cloud sync
 
-Settings → Library → Cross-device sync writes **one** `rusttube-sync.json` snapshot into a
+Settings → Library → Cross-device sync writes **one** `unlisted-sync.json` snapshot into a
 cloud folder you already have, or any WebDAV collection. Your provider's own
 client moves the file; Unlisted only merges it. There is no Unlisted account and
 no server in between.
@@ -21,7 +19,7 @@ machine: **Google Drive, OneDrive, iCloud Drive, Dropbox, Box, pCloud, Proton
 Drive, Nextcloud, MEGA, Tresorit, Yandex Disk, Jottacloud and Koofr**. It
 never asks for a password — signing in to the provider's desktop app is the whole
 setup — and it stores the *provider*, not a path, so the same choice means
-`RustTube/rusttube-sync.json` inside that account on macOS and Windows alike.
+`Unlisted/unlisted-sync.json` inside that account on macOS and Windows alike.
 
 Because no path is stored, a second machine set to the same provider picks up the
 same file wherever that client mounts it (`~/Library/CloudStorage/…` on macOS, a
@@ -45,7 +43,7 @@ WebDAV covers Nextcloud/ownCloud-style servers.
 **MEGA without a desktop client** uses rclone: pick **rclone** and run the
 bundled wizard once per machine (`rclone config` → new remote → choose MEGA →
 email, password and 2FA code). Unlisted lists the remotes rclone already has as
-clickable chips and stores the path (e.g. `MegaRustTube:RustTube`) itself, so
+clickable chips and stores the path (e.g. `MegaUnlisted:Unlisted`) itself, so
 there is nothing to retype or install, and it never stores your MEGA password.
 
 ### Merge rules
@@ -90,3 +88,33 @@ The WebDAV password is stored locally in the app database, never in the synced
 snapshot. Use provider app passwords; a future version should move this to the
 OS keychain. rclone keeps its own credentials in `rclone.conf`, outside
 Unlisted — the app only stores the remote path.
+
+## Moving from RustTube
+
+Unlisted was called RustTube until December 2026. The first time Unlisted
+starts on a machine that ran RustTube, it moves what RustTube left behind:
+
+| What | From | To |
+| --- | --- | --- |
+| Library and settings | `%APPDATA%\RustTube` | `%APPDATA%\Unlisted` |
+| Database file | `rusttube.db` | `unlisted.db` |
+| YouTube sign-in | `%LOCALAPPDATA%\RustTube` | `%LOCALAPPDATA%\Unlisted` |
+
+On macOS the library moves from `~/Library/Application Support/RustTube`, and
+on Linux from `~/.local/share/rusttube`. A folder moves only while the new one
+does not exist yet, so this happens once. When the folder cannot simply be
+renamed it is copied, and the old one stays where it was; delete it once
+Unlisted has opened your library.
+
+The sync file is now `Unlisted/unlisted-sync.json` in a cloud folder, and
+`unlisted-sync.json` everywhere else. A device that finds no file under the new
+name reads `RustTube/rusttube-sync.json` (or `rusttube-sync.json`) once, and
+its next sync writes the new name. A device still running RustTube keeps
+writing the old file and no longer sees changes from updated devices, so update
+every device.
+
+The installer replaces an install in `%LOCALAPPDATA%\Programs\RustTube` and its
+shortcuts with `%LOCALAPPDATA%\Programs\Unlisted`. Videos downloaded before the
+rename stay in `Videos\RustTube` and are still listed; new downloads go to
+`Videos\Unlisted` unless you chose a folder. The settings read from the
+environment for testing are now named `UNLISTED_` instead of `RUSTTUBE_`.

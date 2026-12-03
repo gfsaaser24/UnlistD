@@ -8,7 +8,7 @@
 
 #import <Cocoa/Cocoa.h>
 
-void rusttube_set_traffic_lights_visible(int visible) {
+void unlisted_set_traffic_lights_visible(int visible) {
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
         NSWindow *window = [app keyWindow] ?: [app mainWindow];

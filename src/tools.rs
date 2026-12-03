@@ -1,4 +1,4 @@
-//! One home for the helper programs RustTube starts: where each is found, and
+//! One home for the helper programs Unlisted starts: where each is found, and
 //! how a started one is ended together with everything it started.
 
 use std::path::{Path, PathBuf};
@@ -294,7 +294,7 @@ mod tests {
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("rusttube-tools-{name}-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("unlisted-tools-{name}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

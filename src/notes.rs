@@ -156,7 +156,7 @@ pub fn without_images(body: &str) -> Cow<'_, str> {
 pub enum LinkAction {
     /// An ordinary web page: the system browser opens it.
     Browser,
-    /// A YouTube video: RustTube opens it, at the time the link names if any.
+    /// A YouTube video: Unlisted opens it, at the time the link names if any.
     InApp { video_id: String, seconds: Option<f64> },
     /// Anything that is not http or https (`file:`, `javascript:`, custom
     /// schemes, relative paths): nothing happens.
@@ -192,7 +192,7 @@ fn youtube_video(url: &reqwest::Url) -> Option<(String, Option<f64>)> {
         },
         _ => return None,
     };
-    if !rusttube_youtube::is_video_id(&id) {
+    if !unlisted_youtube::is_video_id(&id) {
         return None;
     }
     let seconds = url
