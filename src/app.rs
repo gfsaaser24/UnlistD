@@ -1052,6 +1052,10 @@ struct PendingPlay {
     start_at: f64,
     height: u32,
     restore_pause: bool,
+    /// The video is already playing and is being reopened (a quality change,
+    /// a stalled picture): it goes on from where it is when the new stream
+    /// arrives, not from `start_at`.
+    reopen: bool,
 }
 
 struct LoadProbe {
@@ -4355,6 +4359,7 @@ impl App {
                 start_at,
                 height,
                 restore_pause: false,
+                reopen: false,
             });
             self.resolve(&card.id, height, stream::Intent::Play);
         }
@@ -4645,6 +4650,7 @@ impl App {
                 start_at: position,
                 height: quality.height(),
                 restore_pause,
+                reopen: true,
             });
             self.resolve(&card.id, quality.height(), stream::Intent::Play);
         }
@@ -4700,7 +4706,7 @@ impl App {
         let height = self.player.quality.height();
         self.flush_watch();
         self.streams.clear_cache(&card.id);
-        self.pending_play = Some(PendingPlay { card: card.clone(), start_at: position, height, restore_pause });
+        self.pending_play = Some(PendingPlay { card: card.clone(), start_at: position, height, restore_pause, reopen: true });
         self.resolve(&card.id, height, stream::Intent::Play);
     }
 
@@ -5003,11 +5009,12 @@ impl App {
                         self.streams.store(&id, height, stream.clone());
                         if waiting {
                             if let Some(pending) = self.pending_play.take() {
-                                self.load_stream(
-                                    &pending.card.id,
-                                    &stream,
-                                    pending.start_at,
-                                );
+                                // A seek made while the new addresses were
+                                // fetched is kept.
+                                let snapshot = self.player.snapshot();
+                                let start_at =
+                                    if pending.reopen && snapshot.started { snapshot.position } else { pending.start_at };
+                                self.load_stream(&pending.card.id, &stream, start_at);
                                 if pending.restore_pause {
                                     self.player.set_paused(true);
                                 }
@@ -10290,10 +10297,12 @@ impl App {
                                 self.prefetch_hover(&next.id, next.live);
                             }
                             if button.clicked() {
-                                self.navigate(Route::Watch(next.id.clone()));
+                                // Started before the page is left, as in
+                                // open_without_motion.
                                 if self.attempted.as_deref() != Some(next.id.as_str()) {
                                     self.start_playback(next);
                                 }
+                                self.navigate(Route::Watch(next.id.clone()));
                             }
                         }
                     });
