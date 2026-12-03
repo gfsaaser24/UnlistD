@@ -114,3 +114,24 @@ sends its caption text, title and channel name to the provider you chose:
 OpenAI-compatible endpoint, a local server included. Each provider keeps its
 own key and model, so choosing another provider never sends it a key that is
 not its own. Keys stay in the local database and are never synced.
+
+Under **Summarize** is a field for anything else you want from the video: a
+checklist of the steps, every tool it mentions, a translation, an answer to a
+question. **Ask** (or Ctrl+Enter) sends your words with the transcript; the
+answer shows where the summary does, and only summaries are cached.
+
+**Browse models** in Settings lists what the provider offers, with a search.
+OpenRouter's list shows each model's context and price per million tokens and
+needs no key; OpenAI's, Groq's and a custom endpoint's need the key. A click
+puts the model in the Model field.
+
+| Provider | Starts with |
+| --- | --- |
+| OpenAI | `gpt-6-luna` |
+| OpenRouter | `openai/gpt-6-luna` |
+| Groq | `openai/gpt-oss-120b` (Groq shut `llama-3.3-70b-versatile` down in August 2026; a saved choice of it reads as this) |
+| Custom | `gpt-6-luna`, until you name the model your server runs |
+
+Current models think before they answer and refuse a `temperature`, so none is
+sent to OpenAI, OpenRouter or Groq, and each answer may use up to 8,000 tokens,
+thinking included. Up to 150,000 characters of transcript go with a request.

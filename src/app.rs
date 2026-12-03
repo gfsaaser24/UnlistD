@@ -134,6 +134,8 @@ enum Msg {
     Sponsor(String, Result<Vec<crate::sponsor::Segment>, String>),
     Recommendations(Vec<String>),
     AiTest(Result<String, String>),
+    /// The models a provider listed for the model picker.
+    AiModels(crate::summary::Provider, Result<Vec<crate::summary::ModelInfo>, String>),
     Stream(String, u32, Result<Resolved, stream::NoStream>),
     /// What some of the channels of a feed refresh answered.
     FeedBatch(Vec<(String, Result<ChannelFeed, String>)>),
@@ -1724,6 +1726,11 @@ pub struct App {
     summary: Load<String>,
     summary_for: String,
     summary_open: bool,
+    /// What the user asks of the video, typed under Summarize.
+    ai_prompt: String,
+    /// The text in the summary panel answers `ai_prompt`, not Summarize, so
+    /// it is not the cached summary.
+    summary_is_answer: bool,
     notes: Load<Vec<db::VideoNote>>,
     notes_for: String,
     note_draft: String,
@@ -1747,6 +1754,9 @@ pub struct App {
     recommended_pending: bool,
     gamepad: Option<gilrs::Gilrs>,
     ai_test: Load<String>,
+    /// The model picker: the provider's list and what filters it.
+    ai_models: Option<(crate::summary::Provider, Load<Vec<crate::summary::ModelInfo>>)>,
+    ai_model_search: String,
     /// Whose YouTube the app shows: what the session folder held at launch,
     /// as signing in and out changed it since.
     account: SessionState,
@@ -2086,6 +2096,8 @@ impl App {
             summary: Load::Idle,
             summary_for: String::new(),
             summary_open: false,
+            ai_prompt: String::new(),
+            summary_is_answer: false,
             notes: Load::Idle,
             notes_for: String::new(),
             note_draft: String::new(),
@@ -2106,6 +2118,8 @@ impl App {
             recommended_pending: false,
             gamepad,
             ai_test: Load::Idle,
+            ai_models: None,
+            ai_model_search: String::new(),
             account: SessionState::Private,
             session_folder: Err(String::new()),
             account_note: None,
@@ -2399,6 +2413,21 @@ impl App {
         settings.has_ai_key = has_key;
         settings.ai_key.clear();
         self.ai_test = Load::Idle;
+        self.ai_models = None;
+    }
+
+    /// Asks the provider in Settings for its models. OpenRouter answers without
+    /// a key; the others need the one typed in or stored.
+    fn browse_ai_models(&mut self) {
+        let provider = self.settings.ai_provider;
+        let config = self.ai_config().unwrap_or_else(|| crate::summary::SummaryConfig {
+            provider,
+            endpoint: self.settings.ai_endpoint.trim().to_string(),
+            model: String::new(),
+            key: String::new(),
+        });
+        self.ai_models = Some((provider, Load::Loading));
+        self.spawn(async move { Msg::AiModels(provider, crate::summary::list_models(&config).await) });
     }
 
     fn test_ai_connection(&mut self) {
@@ -4870,6 +4899,11 @@ impl App {
                 self.ctx.request_repaint();
             }
             Msg::AiTest(result) => self.ai_test = loaded(result),
+            Msg::AiModels(provider, result) => {
+                if matches!(self.ai_models, Some((asked, _)) if asked == provider) {
+                    self.ai_models = Some((provider, loaded(result)));
+                }
+            }
             Msg::Stream(id, height, result) => {
                 let waiting = self
                     .pending_play
@@ -9557,8 +9591,9 @@ impl App {
             None
         };
 
+        let mut ask = false;
         ui.horizontal_wrapped(|ui| {
-            let label = if ready.is_some() {
+            let label = if ready.is_some() && !self.summary_is_answer {
                 "Regenerate summary"
             } else {
                 "Summarize with AI"
@@ -9566,7 +9601,7 @@ impl App {
             if t::quiet_button(ui, label).clicked() {
                 // A cached summary from an earlier session should open without
                 // spending the user's credits again.
-                self.open_summary(card, ready.is_some());
+                self.open_summary(card, ready.is_some() && !self.summary_is_answer);
             }
             if loading {
                 t::spinner(ui);
@@ -9594,6 +9629,26 @@ impl App {
             }
         });
 
+        if self.settings.ai_enabled {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let field = ui.add(
+                    egui::TextEdit::multiline(&mut self.ai_prompt)
+                        .margin(t::FIELD_MARGIN)
+                        .desired_rows(1)
+                        .hint_text("Ask anything about this video: a list of the tools it uses, the steps as a checklist, a translation…")
+                        .desired_width((ui.available_width() - 64.0).max(160.0)),
+                );
+                let sent = field.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter) && input.modifiers.command);
+                if (t::quiet_button(ui, "Ask").clicked() || sent) && !loading {
+                    ask = true;
+                }
+            });
+        }
+        if ask {
+            self.ask_about(card);
+        }
+
         if let Some(err) = failed {
             ui.add_space(6.0);
             ui.label(RichText::new(err).size(12.0).color(t::DANGER));
@@ -9603,8 +9658,8 @@ impl App {
         }
 
         if self.summary_open && current {
-            if let Some(text) = ready
-                .or_else(|| self.with_db(|conn| db::load_summary(conn, &card.id)).flatten())
+            let cached = || self.with_db(|conn| db::load_summary(conn, &card.id)).flatten();
+            if let Some(text) = ready.or_else(|| if self.summary_is_answer { None } else { cached() })
             {
                 ui.add_space(6.0);
                 t::panel_frame()
@@ -9699,12 +9754,14 @@ impl App {
                 self.summary_for = card.id.clone();
                 self.summary = Load::Ready(cached);
                 self.summary_open = true;
+                self.summary_is_answer = false;
                 return;
             }
         }
         self.summary_for = card.id.clone();
         self.summary = Load::Loading;
         self.summary_open = true;
+        self.summary_is_answer = false;
         let youtube = self.youtube.clone();
         let db_handle = self.db.clone();
         let id = card.id.clone();
@@ -9717,6 +9774,32 @@ impl App {
                     let _ = db::save_summary(&conn, &id, text, &config.model);
                 }
             }
+            Msg::Summary(id, result)
+        });
+    }
+
+    /// Sends what the user typed under Summarize, with the transcript. The
+    /// answer shows where a summary does and is not cached: the same question
+    /// can be asked again.
+    fn ask_about(&mut self, card: &VideoCard) {
+        let request = self.ai_prompt.trim().to_string();
+        if request.is_empty() {
+            self.toast("Type what you want to know about this video first.");
+            return;
+        }
+        let Some(config) = self.ai_config() else {
+            self.toast("Add an API key in Settings → AI summaries.");
+            self.open_settings(SettingsLink::AiSummaries);
+            return;
+        };
+        self.summary_for = card.id.clone();
+        self.summary = Load::Loading;
+        self.summary_open = true;
+        self.summary_is_answer = true;
+        let youtube = self.youtube.clone();
+        let (id, title, channel) = (card.id.clone(), card.title.clone(), card.channel_name.clone());
+        self.spawn(async move {
+            let result = crate::summary::ask(&youtube, &config, &id, &title, &channel, &request).await;
             Msg::Summary(id, result)
         });
     }
@@ -11931,7 +12014,7 @@ impl App {
             ui.label(RichText::new("AI summaries").font(t::semibold(15.0)));
             ui.label(
                 RichText::new(
-                    "Off by default. When you press Summarize, UnlistD sends the video's caption text, title and channel name to the provider below. Nothing is sent automatically, and summaries are cached locally.",
+                    "Off by default. When you press Summarize or ask something about a video, UnlistD sends the video's caption text, title and channel name, with your request, to the provider below. Nothing is sent automatically, and summaries are cached locally.",
                 )
                 .size(12.0)
                 .color(t::dim_2()),
@@ -11997,6 +12080,8 @@ impl App {
             ui.add_space(2.0);
             ui.label(RichText::new(provider.key_note()).size(11.0).color(t::dim_2()));
             ui.add_space(8.0);
+            self.ai_model_picker(ui, provider);
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if t::quiet_button(ui, "Test connection").clicked() {
                     self.test_ai_connection();
@@ -12032,6 +12117,80 @@ impl App {
                 }
             });
         });
+    }
+
+    /// "Browse models": the provider's own list, searchable, and a click puts
+    /// the model in the Model field.
+    fn ai_model_picker(&mut self, ui: &mut Ui, provider: crate::summary::Provider) {
+        let shown = matches!(&self.ai_models, Some((listed, _)) if *listed == provider);
+        ui.horizontal(|ui| {
+            let label = if shown { "Refresh models" } else { "Browse models" };
+            if t::quiet_button(ui, label).clicked() {
+                self.browse_ai_models();
+            }
+            if shown && t::quiet_button(ui, "Close").clicked() {
+                self.ai_models = None;
+            }
+        });
+        let Some((_, list)) = self.ai_models.as_ref().filter(|_| shown) else { return };
+        let mut picked = None;
+        match list {
+            Load::Idle => {}
+            Load::Loading => {
+                ui.horizontal(|ui| {
+                    t::spinner(ui);
+                    ui.label(RichText::new("Asking for the list of models…").size(11.0).color(t::dim_2()));
+                });
+            }
+            Load::Failed(err) => {
+                ui.label(RichText::new(err).size(11.0).color(t::DANGER));
+            }
+            Load::Ready(models) => {
+                ui.add_space(6.0);
+                let width = ui.available_width();
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.ai_model_search)
+                        .margin(t::FIELD_MARGIN)
+                        .hint_text(format!("Search {} models", models.len()))
+                        .desired_width(width),
+                );
+                let search = self.ai_model_search.trim().to_ascii_lowercase();
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().id_salt("ai-models").max_height(280.0).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let matching = models.iter().filter(|model| {
+                        search.is_empty()
+                            || model.id.to_ascii_lowercase().contains(&search)
+                            || model.name.to_ascii_lowercase().contains(&search)
+                    });
+                    for model in matching {
+                        let chosen = self.settings.ai_model.trim() == model.id;
+                        let title = if model.name.is_empty() { model.id.clone() } else { format!("{}  ·  {}", model.name, model.id) };
+                        let mut facts = Vec::new();
+                        if let Some(context) = model.context {
+                            facts.push(format!("{} tokens of context", t::format_compact(context)));
+                        }
+                        if let Some((input, output)) = model.price {
+                            facts.push(format!("${input:.2} in, ${output:.2} out per million tokens"));
+                        }
+                        let response = t::menu_item(ui, &title);
+                        if !facts.is_empty() {
+                            ui.label(RichText::new(facts.join("  ·  ")).size(11.0).color(t::dim_2()));
+                        }
+                        if chosen {
+                            ui.label(RichText::new("In use").size(11.0).color(t::accent_soft()));
+                        }
+                        if response.clicked() {
+                            picked = Some(model.id.clone());
+                        }
+                        ui.add_space(4.0);
+                    }
+                });
+            }
+        }
+        if let Some(id) = picked {
+            self.settings.ai_model = id;
+        }
     }
 
     /// The Cross-device sync card.
