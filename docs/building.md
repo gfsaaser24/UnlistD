@@ -56,7 +56,7 @@ ships it, and the build puts a copy under
 `target\x86_64-pc-windows-gnu\<profile>\build`, where `run` finds it. A
 Windows release zip needs it beside the exe as well.
 Use `-Sandbox` for test launches: it points the app at a throwaway profile,
-because a launch on a machine with exactly one cloud client signed in, in a
+because a launch on a machine with exactly one cloud client's folder, in a
 profile that has no sync setting saved, turns on cloud sync and writes into
 that cloud folder.
 

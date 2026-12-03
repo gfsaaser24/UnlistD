@@ -16,7 +16,7 @@ cloud folder you already have, or any WebDAV collection. Your provider's own
 client moves the file; Unlisted only merges it. There is no Unlisted account and
 no server in between.
 
-Pick **Cloud account** and Unlisted lists the clients it finds signed in on this
+Pick **Cloud account** and Unlisted lists the clients whose folders it finds on this
 machine: **Google Drive, OneDrive, iCloud Drive, Dropbox, Box, pCloud, Proton
 Drive, Nextcloud, MEGA, Tresorit, Yandex Disk, Jottacloud and Koofr**. It
 never asks for a password — signing in to the provider's desktop app is the whole
@@ -29,8 +29,10 @@ drive letter on Windows). **Sync automatically** runs a merge on launch and
 every five minutes after that, always pull → merge → push.
 
 Sync can turn itself on. Until a sync setting has been saved on a device, every
-launch looks for cloud clients signed in on the machine, and if it finds exactly
-one it adopts that client and syncs at once. That is what lets a second machine
+launch looks for the folders cloud clients keep on the machine, and if it finds
+exactly one provider it adopts that one and syncs at once. It goes by the
+folder, not by whether the client is still signed in, so a folder left behind
+by a client you signed out of counts too. That is what lets a second machine
 pick up your library with no setup, and it also means a library you built up
 before signing in to a cloud client is copied there at the next launch. Choose
 **Off** under Cross-device sync and save, and the check never runs again on that
