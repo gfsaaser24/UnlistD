@@ -7868,9 +7868,8 @@ impl App {
             ui.label(RichText::new("No channel matches.").size(12.0).color(t::dim_2()));
         }
         let spacing = ui.spacing().item_spacing.y;
-        egui::ScrollArea::vertical()
+        tall_list(ui, 0.55)
             .id_salt(id_salt)
-            .max_height(320.0)
             .auto_shrink([false, true])
             .show_rows(ui, TAB_PICKER_ROW - spacing, shown.len(), |ui, range| {
                 for &row_index in &shown[range] {
@@ -8873,7 +8872,8 @@ impl App {
                             .color(t::dim_2()),
                     );
                 } else {
-                    egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                    // Clear queue and the autoplay switch sit under the list.
+                    menu_list(ui, QUEUE_MENU_AROUND).show(ui, |ui| {
                         for (index, queued) in self.queue.iter().enumerate() {
                             ui.horizontal(|ui| {
                                 let title = ui.add(
@@ -8992,7 +8992,7 @@ impl App {
                             .color(t::dim_2()),
                     );
                 } else {
-                    egui::ScrollArea::vertical().max_height(230.0).show(ui, |ui| {
+                    menu_list(ui, NOTES_MENU_AROUND).show(ui, |ui| {
                         for note in &notes {
                             ui.horizontal(|ui| {
                                 if ui.link(t::format_clock(note.seconds)).clicked() {
@@ -9635,7 +9635,7 @@ impl App {
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                egui::ScrollArea::vertical().max_height(190.0).show(ui, |ui| {
+                tall_list(ui, 0.4).show(ui, |ui| {
                     for chapter in &chapters {
                         ui.horizontal(|ui| {
                             // One column for the times, so the titles share
@@ -9743,7 +9743,7 @@ impl App {
                     .inner_margin(Margin::symmetric(14, 12))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                        tall_list(ui, 0.6).show(ui, |ui| {
                             ui.add(
                                 egui::Label::new(RichText::new(text).size(12.3)).wrap(),
                             );
@@ -9770,7 +9770,7 @@ impl App {
         if !self.chat.is_empty() {
             t::panel_frame().inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                egui::ScrollArea::vertical().id_salt("video-chat").max_height(420.0).stick_to_bottom(true).show(ui, |ui| {
+                tall_list(ui, 0.65).id_salt("video-chat").stick_to_bottom(true).show(ui, |ui| {
                     for turn in &self.chat {
                         let you = turn.role == "user";
                         ui.label(
@@ -12329,7 +12329,7 @@ impl App {
                 );
                 let search = self.ai_model_search.trim().to_ascii_lowercase();
                 ui.add_space(4.0);
-                egui::ScrollArea::vertical().id_salt("ai-models").max_height(280.0).show(ui, |ui| {
+                tall_list(ui, 0.65).id_salt("ai-models").show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let matching = models.iter().filter(|model| {
                         search.is_empty()
@@ -14289,6 +14289,46 @@ const SAVE_BUTTON_ROOM: f32 = 132.0;
 const SETTINGS_WIDTH: f32 = 820.0;
 /// The space between two cards of a Settings tab.
 const SETTINGS_GAP: f32 = 12.0;
+
+/// A list that scrolls inside a page that scrolls. A share of the window's
+/// height, and never less than a comfortable minimum: egui otherwise lets a
+/// nested list shrink to a sliver when the page around it is long. A short
+/// list still takes only the room its rows need.
+fn tall_list(ui: &Ui, share: f32) -> egui::ScrollArea {
+    let window = ui.ctx().screen_rect().height();
+    // The floor gives way in a short window, so a list in a menu never
+    // pushes the menu's own buttons off the screen.
+    let height = (window * share).max(TALL_LIST_MIN.min(window * 0.5));
+    egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height)
+}
+
+/// The rest of the Queue menu around its list: the title, Clear queue and
+/// the autoplay switch, with their spacing.
+const QUEUE_MENU_AROUND: f32 = 120.0;
+/// The rest of the Notes menu above its list: the title, the help line and
+/// the field with its Add button.
+const NOTES_MENU_AROUND: f32 = 140.0;
+
+/// The least a nested list is given, in points: about six rows, in a window
+/// at least 600 points tall.
+const TALL_LIST_MIN: f32 = 300.0;
+
+/// A list in a menu. Its height comes from the window's alone, less
+/// `around` for the rest of the menu (its title, fields and the controls
+/// under the list), so the whole menu fits in the window. It does not depend
+/// on where the menu opened: egui places a menu from its size, and a size
+/// that followed the place would move the menu every frame.
+fn menu_list(ui: &Ui, around: f32) -> egui::ScrollArea {
+    let height = (ui.ctx().screen_rect().height() - around - MENU_MARGIN).min(MENU_LIST_MAX).max(MENU_LIST_MIN);
+    egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height)
+}
+
+/// The menu's own frame and the gaps to the window's edges, in points.
+const MENU_MARGIN: f32 = 48.0;
+/// The most a menu's list is given, in points: about twelve rows.
+const MENU_LIST_MAX: f32 = 480.0;
+/// The least a menu's list is given, in points: about three rows.
+const MENU_LIST_MIN: f32 = 96.0;
 
 /// A Settings card. Every card fills the column, so the cards of a tab share
 /// one width and their help lines wrap inside them.
