@@ -1,0 +1,63 @@
+name: PR rules
+
+# Keeps pull requests small and explained. A pull request fails when it changes
+# more than 500 lines or has no description of its own.
+#
+# This runs on pull_request_target so that the rules come from main: a pull
+# request cannot loosen them by editing this file. It never checks out or runs
+# the pull request's code; it only reads the pull request through the API.
+
+on:
+  pull_request_target:
+    types: [opened, edited, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  pull-requests: read
+
+concurrency:
+  group: pr-rules-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-rules:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number }}
+      MAX_LINES: 500
+      # A maintainer adds this label to let one large pull request through
+      # (a rename, a vendored file). Only people with triage access can label.
+      EXEMPT_LABEL: large-change
+    steps:
+      - name: Check size and description
+        run: |
+          failed=0
+
+          # Added plus removed lines. Cargo.lock is generated, so it does not count.
+          lines=$(gh api --paginate "repos/$REPO/pulls/$PR/files" \
+            --jq '.[] | select(.filename != "Cargo.lock") | .additions + .deletions' \
+            | awk '{ total += $1 } END { print total + 0 }')
+          exempt=$(gh api "repos/$REPO/pulls/$PR" \
+            --jq "[.labels[].name] | index(\"$EXEMPT_LABEL\") != null")
+
+          if [ "$lines" -gt "$MAX_LINES" ] && [ "$exempt" != "true" ]; then
+            echo "::error::This pull request changes $lines lines; the limit is $MAX_LINES. Split it into smaller pull requests that each do one thing."
+            failed=1
+          else
+            echo "Size: $lines changed lines (limit $MAX_LINES, exempt: $exempt)."
+          fi
+
+          # The description without the template's own headings, comments and checkboxes.
+          written=$(gh api "repos/$REPO/pulls/$PR" --jq '.body // ""' \
+            | sed -e 's/<!--.*-->//g' -e '/^#/d' -e '/^- \[.\]/d' \
+            | tr -d '[:space:]' | wc -c)
+
+          if [ "$written" -lt 40 ]; then
+            echo "::error::Describe the change in your own words: what it does and how you tested it."
+            failed=1
+          else
+            echo "Description: $written characters."
+          fi
+
+          exit "$failed"
