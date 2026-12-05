@@ -142,7 +142,7 @@ details.
 
 ## Status
 
-Version 0.4.2. Windows is where UnlistD is developed and tested. The code
+Windows is where UnlistD is developed and tested. The code
 also builds for macOS, but the features that came with the direct YouTube core
 have not been run on a Mac, and signing in is Windows-only.
 

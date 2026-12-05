@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag: v and the version in Cargo.toml, for example v0.4.3. Run this from main: the tag is made on the commit that was built"
+        description: "Release tag: v and the version in Cargo.toml, for example v0.4.4. Run this from main: the tag is made on the commit that was built"
         required: true
-        default: "v0.4.3"
+        default: "v0.4.4"
       macos:
         description: "Also build the macOS app (macOS minutes cost ten times as much in a private repository)"
         type: boolean
