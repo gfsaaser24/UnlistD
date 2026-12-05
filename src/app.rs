@@ -1830,7 +1830,7 @@ pub struct App {
     chatgpt_session: Option<Arc<crate::summary_auth::ChatGptSession>>,
     chatgpt_model: String,
     prefer_chatgpt: bool,
-    router_reasoning_models: HashSet<String>,
+    router_model_efforts: HashMap<String, Vec<String>>,
     /// The model picker: the provider's list and what filters it.
     /// Keyed by the provider and, for a custom one, the address asked.
     ai_models: Option<ModelCatalog>,
@@ -1999,6 +1999,8 @@ impl App {
         );
         let preview = crate::embed::Player::new_preview(ctx.clone(), hardware_decoding);
 
+        let router_model_efforts = db::get_setting(&conn, "ai_router_model_efforts")
+            .and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
         let mut app = App {
             thumbs: Thumbs::new(rt.handle().clone()),
             rt,
@@ -2212,7 +2214,7 @@ impl App {
             chatgpt_session: None,
             chatgpt_model: String::new(),
             prefer_chatgpt: false,
-            router_reasoning_models: HashSet::new(),
+            router_model_efforts,
             ai_models: None,
             ai_model_search: String::new(),
             account: SessionState::Private,
@@ -2522,7 +2524,7 @@ impl App {
             model: self.effective_ai_model().to_string(),
             key,
             effort: self.settings.ai_effort.clone(),
-            router_reasoning: self.router_reasoning_models.contains(self.effective_ai_model()),
+            router_efforts: self.router_model_efforts.get(self.effective_ai_model()).cloned(),
             chatgpt,
         })
     }
@@ -2558,7 +2560,7 @@ impl App {
             model: String::new(),
             key: String::new(),
             effort: String::new(),
-            router_reasoning: false,
+            router_efforts: None,
             chatgpt: None,
         });
         let request = uuid::Uuid::new_v4();
@@ -5207,8 +5209,13 @@ impl App {
                 if let Some(catalog) = self.ai_models.as_mut().filter(|catalog| catalog.request == request) {
                     if catalog.provider == crate::summary::Provider::OpenRouter {
                         if let Ok(models) = &result {
-                            self.router_reasoning_models = models.iter().filter(|model| model.supports_reasoning)
-                                .map(|model| model.id.clone()).collect();
+                            self.router_model_efforts = models.iter()
+                                .map(|model| (model.id.clone(), model.reasoning_efforts.clone())).collect();
+                            if let Ok(raw) = serde_json::to_string(&self.router_model_efforts) {
+                                if let Ok(conn) = self.db.lock() {
+                                    let _ = db::set_setting(&conn, "ai_router_model_efforts", &raw);
+                                }
+                            }
                         }
                     }
                     catalog.models = loaded(result);
@@ -12532,7 +12539,11 @@ impl App {
             self.ai_model_picker(ui, provider);
             use crate::summary::Provider;
             let model = self.effective_ai_model();
-            let efforts = provider.efforts(model, self.router_reasoning_models.contains(model));
+            let efforts: Vec<&str> = if provider == Provider::OpenRouter {
+                self.router_model_efforts.get(model).into_iter().flatten().map(String::as_str).collect()
+            } else {
+                provider.efforts(model).to_vec()
+            };
             if !efforts.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Reasoning effort");
@@ -12542,7 +12553,7 @@ impl App {
                         .selected_text(label)
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut self.settings.ai_effort, String::new(), "Provider default");
-                            for &value in efforts {
+                            for value in efforts {
                                 ui.selectable_value(&mut self.settings.ai_effort, value.to_string(), value);
                             }
                         });
