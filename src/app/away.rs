@@ -998,6 +998,9 @@ impl PopOutView {
             (viewport.outer_rect, viewport.inner_rect, viewport.fullscreen.unwrap_or(false),
                 viewport.monitor_size, input.pointer.delta() != Vec2::ZERO)
         });
+        if fullscreen && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
         let recent = if let Ok(mut state) = self.state.lock() {
             if let (false, Some(outer), Some(inner)) = (fullscreen, outer, inner) {
                 state.seen = Some(Rect::from_min_size(outer.min, inner.size()));

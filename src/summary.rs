@@ -627,18 +627,7 @@ pub async fn list_models(config: &SummaryConfig) -> Result<Vec<ModelInfo>, Strin
     }
     let value: Value =
         serde_json::from_str(&text).map_err(|_| "The AI endpoint returned a non-JSON response.".to_string())?;
-    if config.chatgpt.is_some() {
-        return Ok(value["models"].as_array().into_iter().flatten().filter_map(|model| {
-            (model["visibility"] == "list").then_some(())?;
-            Some(ModelInfo {
-                id: model["slug"].as_str()?.to_string(),
-                name: model["display_name"].as_str().unwrap_or_default().to_string(),
-                context: None,
-                price: None,
-            })
-        }).collect());
-    }
-    Ok(parse_models(config.provider, &value))
+    Ok(parse_models(config.provider, &value, config.chatgpt.is_some()))
 }
 
 /// Words in the ids of models that do not write text: speech, transcription,
@@ -656,7 +645,21 @@ fn responses_only(id: &str) -> bool {
         || ["codex", "deep-research", "computer-use"].iter().any(|word| id.contains(word))
 }
 
-fn parse_models(provider: Provider, value: &Value) -> Vec<ModelInfo> {
+fn parse_models(provider: Provider, value: &Value, chatgpt: bool) -> Vec<ModelInfo> {
+    // ChatGPT plan catalogs can use the account-specific models array.
+    // The standard OpenAI endpoint also serves the public data-array format.
+    if let Some(models) = value["models"].as_array().filter(|_| chatgpt) {
+        return models.iter().filter_map(|model| {
+            (model["visibility"] == "list").then_some(())?;
+            Some(ModelInfo {
+                id: model["slug"].as_str()?.to_string(),
+                name: model["display_name"].as_str().unwrap_or_default().to_string(),
+                context: None,
+                price: None,
+            })
+        }).collect();
+    }
+
     let per_million = |price: &Value| price.as_str().and_then(|price| price.parse::<f64>().ok()).map(|price| price * 1e6);
     let mut models: Vec<ModelInfo> = value["data"]
         .as_array()
@@ -686,7 +689,7 @@ fn parse_models(provider: Provider, value: &Value) -> Vec<ModelInfo> {
                 if NOT_FOR_TEXT.iter().any(|word| lower.contains(word)) {
                     return None;
                 }
-                if provider == Provider::OpenAi && responses_only(&lower) {
+                if provider == Provider::OpenAi && !chatgpt && responses_only(&lower) {
                     return None;
                 }
             }
@@ -747,6 +750,20 @@ mod tests {
             effort: String::new(),
             chatgpt: None,
         }
+    }
+
+    #[test]
+    fn chatgpt_model_picker_accepts_both_catalog_formats() {
+        let catalog = serde_json::json!({"models": [
+            {"slug": "gpt-6.2-sol", "visibility": "list"},
+            {"slug": "hidden-model", "visibility": "hidden"}
+        ]});
+        assert_eq!(parse_models(Provider::OpenAi, &catalog, true)[0].id, "gpt-6.2-sol");
+        assert_eq!(parse_models(Provider::OpenAi, &catalog, true).len(), 1);
+
+        let standard = serde_json::json!({"data": [{"id": "gpt-6.2-pro"}]});
+        assert_eq!(parse_models(Provider::OpenAi, &standard, true)[0].id, "gpt-6.2-pro");
+        assert!(parse_models(Provider::OpenAi, &standard, false).is_empty());
     }
 
     #[test]
@@ -994,7 +1011,7 @@ mod tests {
             {"id": "deepseek/deepseek-v4.1-flash", "name": "DeepSeek: DeepSeek V4.1 Flash", "context_length": 1048576,
              "pricing": {"prompt": "0.0000000505", "completion": "0.00000048"}}
         ]});
-        let models = parse_models(Provider::OpenRouter, &value);
+        let models = parse_models(Provider::OpenRouter, &value, false);
         assert_eq!(models[0].id, "deepseek/deepseek-v4.1-flash", "sorted by name");
         assert_eq!(models[1].context, Some(1_050_000));
         let (input, output) = models[1].price.unwrap();
@@ -1010,9 +1027,9 @@ mod tests {
             {"id": "gpt-6-luna"},
             {"id": "text-embedding-3-small"}
         ]});
-        let ids: Vec<String> = parse_models(Provider::Groq, &value).into_iter().map(|model| model.id).collect();
+        let ids: Vec<String> = parse_models(Provider::Groq, &value, false).into_iter().map(|model| model.id).collect();
         assert_eq!(ids, ["gpt-6-luna", "openai/gpt-oss-120b"]);
-        assert_eq!(parse_models(Provider::Groq, &value)[1].context, Some(131_072));
+        assert_eq!(parse_models(Provider::Groq, &value, false)[1].context, Some(131_072));
     }
 
     #[test]
@@ -1029,7 +1046,7 @@ mod tests {
             {"id": "o3-pro"}, {"id": "gpt-6.2-pro-2026-11-01"}, {"id": "gpt-6-codex"},
             {"id": "o4-deep-research"}, {"id": "gpt-4o-search-preview"}, {"id": "gpt-6-luna"}
         ]});
-        let ids: Vec<String> = parse_models(Provider::OpenAi, &value).into_iter().map(|model| model.id).collect();
+        let ids: Vec<String> = parse_models(Provider::OpenAi, &value, false).into_iter().map(|model| model.id).collect();
         assert_eq!(ids, ["gpt-4o-search-preview", "gpt-6-luna"]);
     }
 
@@ -1040,10 +1057,10 @@ mod tests {
             {"id": "openai/gpt-6.2-astra", "name": "Astra", "endpoints": ["/api/v1/chat/completions", "/api/v1/responses"]},
             {"id": "google/gemma-2-27b-it", "name": "Gemma 2 27B"}
         ]});
-        let ids: Vec<String> = parse_models(Provider::OpenRouter, &openrouter).into_iter().map(|model| model.id).collect();
+        let ids: Vec<String> = parse_models(Provider::OpenRouter, &openrouter, false).into_iter().map(|model| model.id).collect();
         assert_eq!(ids, ["openai/gpt-6.2-astra", "google/gemma-2-27b-it"]);
         let groq = serde_json::json!({"data": [{"id": "canopylabs/orpheus-v1-english"}, {"id": "openai/gpt-oss-20b"}]});
-        let ids: Vec<String> = parse_models(Provider::Groq, &groq).into_iter().map(|model| model.id).collect();
+        let ids: Vec<String> = parse_models(Provider::Groq, &groq, false).into_iter().map(|model| model.id).collect();
         assert_eq!(ids, ["openai/gpt-oss-20b"]);
     }
 
