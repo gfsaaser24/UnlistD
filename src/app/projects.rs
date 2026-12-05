@@ -147,6 +147,34 @@ pub(super) async fn video_context(
         .map_err(|_| "Couldn’t search this transcript.".to_owned())
 }
 
+fn title_words(text: &str) -> String {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn named_sources(conn: &Connection, project: &str, request: &str) -> rusqlite::Result<String> {
+    let request = format!(" {} ", title_words(request));
+    let mut stmt =
+        conn.prepare("SELECT video, card FROM watch_project_videos WHERE project = ?1")?;
+    let rows = stmt.query_map([project], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut named = Vec::new();
+    for row in rows {
+        let (id, card) = row?;
+        if let Ok(card) = serde_json::from_str::<VideoCard>(&card) {
+            let title = title_words(&card.title);
+            if !title.is_empty() && request.contains(&format!(" {title} ")) {
+                named.push(id);
+            }
+        }
+    }
+    Ok(serde_json::Value::from(named).to_string())
+}
+
 fn excerpts(conn: &Connection, project: &str, request: &str) -> rusqlite::Result<String> {
     let terms = search_terms(request);
     let filter = if terms.is_empty() {
@@ -166,10 +194,11 @@ fn excerpts(conn: &Connection, project: &str, request: &str) -> rusqlite::Result
                 | "vs"
         )
     });
+    let named = named_sources(conn, project, request)?;
     let order = if comparison {
-        "slot, score IS NULL, score"
+        "slot, named DESC, score IS NULL, score"
     } else {
-        "score IS NULL, slot, score"
+        "score IS NULL, slot, named DESC, score"
     };
     let sql = format!(
         "WITH matches AS MATERIALIZED (
@@ -178,6 +207,7 @@ fn excerpts(conn: &Connection, project: &str, request: &str) -> rusqlite::Result
          ), ranked AS (
              SELECT s.video, s.body, v.card, v.rowid AS source_order, s.rowid AS chunk_order,
                  m.rank AS score,
+                 v.video IN (SELECT value FROM json_each(?3)) AS named,
                  row_number() OVER (PARTITION BY s.video ORDER BY m.rank IS NULL, m.rank, s.rowid) AS slot
              FROM watch_transcript_search s
              JOIN watch_project_videos v ON v.video = s.video AND v.project = ?1
@@ -187,13 +217,9 @@ fn excerpts(conn: &Connection, project: &str, request: &str) -> rusqlite::Result
          ORDER BY {order}, source_order, chunk_order LIMIT 8"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let hits = if terms.is_empty() {
-        stmt.query_map([project], read_excerpt)?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    } else {
-        stmt.query_map(params![project, terms], read_excerpt)?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
+    let hits = stmt
+        .query_map(params![project, terms, named], read_excerpt)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(hits.join("\n\n"))
 }
 
@@ -785,6 +811,36 @@ mod tests {
         }
         let context = excerpts(&conn, "project", "How do telescope optics work?").unwrap();
         assert_eq!(context.matches("Video video000000:").count(), 4);
+        assert_eq!(context.matches("Video ").count(), 8);
+    }
+
+    #[test]
+    fn comparison_keeps_named_videos_when_the_titles_are_missing_from_captions() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::init(&conn).unwrap();
+        for number in 0..10 {
+            let id = format!("video{number:06}");
+            let title = match number {
+                8 => "The Red Engine",
+                9 => "The Blue Engine",
+                _ => "Other video",
+            };
+            let card = App::stored_card(&id, title, "", "", 0);
+            conn.execute(
+                "INSERT INTO watch_project_videos VALUES ('project', ?1, ?2)",
+                params![id, serde_json::to_string(&card).unwrap()],
+            )
+            .unwrap();
+            replace_transcript(&conn, &id, "English", "[0:12] Start the motor").unwrap();
+        }
+        let context = excerpts(
+            &conn,
+            "project",
+            "Compare ‘The Blue Engine’ vs. THE RED ENGINE",
+        )
+        .unwrap();
+        assert!(context.contains("Video video000008: The Red Engine"));
+        assert!(context.contains("Video video000009: The Blue Engine"));
         assert_eq!(context.matches("Video ").count(), 8);
     }
 

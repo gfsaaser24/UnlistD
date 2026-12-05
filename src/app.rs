@@ -10119,7 +10119,7 @@ impl App {
         {
             t::panel_frame().inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let height = (ui.available_height() - 160.0).clamp(80.0, if project.is_some() && card.is_none() { 420.0 } else { f32::MAX });
+                let height = (ui.available_height() - 185.0).clamp(80.0, if project.is_some() && card.is_none() { 420.0 } else { f32::MAX });
                 egui::ScrollArea::vertical().max_height(height).auto_shrink([false, false])
                     .id_salt(("video-chat", &thread)).stick_to_bottom(true).show(ui, |ui| {
                     if self.chat.is_empty() {
@@ -10195,19 +10195,24 @@ impl App {
         }
         let mut send = false;
         ui.vertical(|ui| {
-            let field = ui.add(
-                egui::TextEdit::multiline(&mut self.ai_prompt)
-                    .id_salt(("chat-draft", &thread))
-                    .margin(t::FIELD_MARGIN)
-                    .desired_rows(3)
-                    .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter))
-                    .hint_text(if self.chat.is_empty() {
-                        if project.is_some() { "Ask about this project" } else { "Ask about this video" }
-                    } else {
-                        "Ask a follow-up"
-                    })
-                    .desired_width(ui.available_width()),
-            );
+            let field = egui::ScrollArea::vertical()
+                .id_salt(("chat-composer-scroll", &thread))
+                .max_height(78.0)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.ai_prompt)
+                            .id_salt(("chat-draft", &thread))
+                            .margin(t::FIELD_MARGIN)
+                            .desired_rows(3)
+                            .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter))
+                            .hint_text(if self.chat.is_empty() {
+                                if project.is_some() { "Ask about this project" } else { "Ask about this video" }
+                            } else {
+                                "Ask a follow-up"
+                            })
+                            .desired_width(ui.available_width()),
+                    )
+                }).inner;
             let enter = field.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter) && !input.modifiers.shift);
             let waiting = self.chat_waiting.contains_key(&thread);
             if (t::quiet_button(ui, "Send").clicked() || enter) && !waiting {
