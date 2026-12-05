@@ -100,7 +100,7 @@ extern "C" {
         mpv: Handle,
         params: *mut MpvRenderParam,
     ) -> c_int;
-    fn mpv_render_context_update(ctx: RenderCtx) -> c_int;
+    fn mpv_render_context_update(ctx: RenderCtx) -> u64;
     fn mpv_render_context_render(ctx: RenderCtx, params: *mut MpvRenderParam) -> c_int;
     fn mpv_render_context_report_swap(ctx: RenderCtx);
     fn mpv_render_context_set_update_callback(
@@ -338,6 +338,11 @@ struct RenderState {
     gl: GlState,
 }
 
+struct RenderUpdate {
+    ctx: egui::Context,
+    pending: AtomicBool,
+}
+
 unsafe impl Send for RenderState {}
 unsafe impl Sync for RenderState {}
 
@@ -350,7 +355,7 @@ struct Inner {
     resume: Mutex<Option<f64>>,
     fallback: Mutex<Option<String>>,
     error: Mutex<Option<String>>,
-    ctx: egui::Context,
+    render_update: Arc<RenderUpdate>,
     /// Debounce for the picture-stall detector, which mpv itself cannot report.
     paints: AtomicU64,
     frames: AtomicU64,
@@ -736,6 +741,9 @@ fn startup_options(
     let hwdec_value = hwdec(hardware_decoding, cfg!(target_os = "windows"));
     let mut options = vec![
         ("vo", "libmpv".to_string()),
+        // mpv paints inside egui's frame. Waiting here for the video's
+        // presentation time can make the whole window scroll at video FPS.
+        ("video-timing-offset", "0".to_string()),
         ("hwdec", hwdec_value.to_string()),
         ("idle", "yes".to_string()),
         ("keep-open", "no".to_string()),
@@ -751,7 +759,20 @@ fn startup_options(
         options.push(("mute", "yes".to_string()));
         options.push(("aid", "no".to_string()));
         options.push(("loop-file", "inf".to_string()));
-    } else if let Some(log) = std::env::var_os("UNLISTD_MPV_DEBUG") {
+        return options;
+    }
+
+    // Keep several HLS segments ahead of playback, even at high bitrates.
+    // Either limit can stop read-ahead. Start immediately, but rebuild a
+    // little headroom before resuming after a cache underrun.
+    options.extend([
+        ("cache", "yes".to_string()),
+        ("cache-secs", "45".to_string()),
+        ("demuxer-max-bytes", "256MiB".to_string()),
+        ("cache-pause-wait", "3".to_string()),
+    ]);
+
+    if let Some(log) = std::env::var_os("UNLISTD_MPV_DEBUG") {
         // Debug aid: UNLISTD_MPV_DEBUG=<file> writes mpv's log there and
         // keeps the decoder in use and the dropped frames on the picture,
         // where a UNLISTD_SHOT frame shows them.
@@ -789,7 +810,10 @@ impl Inner {
             resume: Mutex::new(None),
             fallback: Mutex::new(None),
             error: Mutex::new(None),
-            ctx,
+            render_update: Arc::new(RenderUpdate {
+                ctx,
+                pending: AtomicBool::new(false),
+            }),
             paints: AtomicU64::new(0),
             frames: AtomicU64::new(0),
             frame_floor: AtomicU64::new(0),
@@ -907,7 +931,7 @@ impl Inner {
             // drawing the window for each of those kept a still page
             // repainting forever.
             if event.event_id != MPV_EVENT_NONE {
-                self.ctx.request_repaint();
+                self.render_update.ctx.request_repaint();
             }
             // Once a second, not after every event: between two events the
             // clock has not moved and the window may not have drawn yet, and
@@ -950,7 +974,7 @@ impl Inner {
             if let Ok(mut slot) = self.stalled_at.lock() {
                 *slot = Some(snapshot.position);
             }
-            self.ctx.request_repaint();
+            self.render_update.ctx.request_repaint();
         }
         drop(watch);
     }
@@ -1022,6 +1046,7 @@ impl Inner {
         if width <= 0 || height <= 0 {
             return;
         }
+        let (target_width, target_height) = render_target_size(info.viewport, ppp);
         let clip_rect = info.clip_rect.intersect(info.viewport);
         let clip_left = (clip_rect.min.x * ppp).round() as i32;
         let clip_top = (clip_rect.min.y * ppp).round() as i32;
@@ -1052,25 +1077,28 @@ impl Inner {
         // black, which is what made hover previews flash black over the poster.
         // `update` also says whether this render consumes a new frame; the
         // stall detector counts those to tell a frozen picture from a live one.
+        // A clipped paint can miss the queued frame. mpv keeps it as its
+        // current frame after a timeout, even when update() no longer flags it.
+        // Clear before rendering so a concurrent notification stays pending.
+        let notified = self.render_update.pending.swap(false, Ordering::AcqRel);
         let fresh = unsafe { mpv_render_context_update(state.ctx) } & 1 != 0;
         if !fresh && !self.frame_ready.load(Ordering::Relaxed) {
             return;
         }
 
-        if !unsafe { prepare(gl, &mut state.gl, width, height) } {
-            return;
-        }
-        let (Some(fbo), Some(program), Some(vao), Some(tex)) =
-            (state.gl.fbo, state.gl.program, state.gl.vao, state.gl.tex)
-        else {
-            return;
-        };
-
-        unsafe {
+        // Reuse the last texture when egui repaints between video frames.
+        // A size change still needs a fresh render, including while paused.
+        let resized = state.gl.size != (target_width, target_height);
+        if fresh || resized || notified {
+            if !unsafe { prepare(gl, &mut state.gl, target_width, target_height) } {
+                self.render_update.pending.store(true, Ordering::Release);
+                return;
+            }
+            let Some(fbo) = state.gl.fbo else { return };
             let mut target = MpvOpenglFbo {
                 fbo: fbo.0.get() as c_int,
-                w: width,
-                h: height,
+                w: target_width,
+                h: target_height,
                 internal_format: 0,
             };
             let mut flip: c_int = 1;
@@ -1088,15 +1116,30 @@ impl Inner {
                     data: ptr::null_mut(),
                 },
             ];
-            let rc = mpv_render_context_render(state.ctx, params.as_mut_ptr());
+            // SAFETY: The render context is locked and the callback has its
+            // GL context current. Both parameter values live through the call.
+            let rc = unsafe { mpv_render_context_render(state.ctx, params.as_mut_ptr()) };
             if rc < 0 {
                 eprintln!("embed: mpv render failed ({rc})");
+                self.render_update.pending.store(true, Ordering::Release);
+                if resized {
+                    self.frame_ready.store(false, Ordering::Relaxed);
+                    return;
+                }
             } else {
                 self.frame_ready.store(true, Ordering::Relaxed);
                 if fresh {
                     self.frames.fetch_add(1, Ordering::Relaxed);
                 }
             }
+        }
+        let (Some(program), Some(vao), Some(tex)) =
+            (state.gl.program, state.gl.vao, state.gl.tex)
+        else {
+            return;
+        };
+
+        unsafe {
             mpv_render_context_report_swap(state.ctx);
 
             // mpv leaves its own viewport behind; put ours back or the frame
@@ -1143,19 +1186,30 @@ impl Inner {
     }
 
     fn set_update_callback(&self, ctx: RenderCtx) {
-        let userdata = Box::into_raw(Box::new(self.ctx.clone())) as *mut c_void;
+        let userdata = Arc::into_raw(Arc::clone(&self.render_update)).cast_mut().cast();
         unsafe {
             mpv_render_context_set_update_callback(ctx, Some(on_render_update), userdata);
         }
     }
 }
 
+fn render_target_size(viewport: egui::Rect, pixels_per_point: f32) -> (i32, i32) {
+    // Rounding both screen edges and subtracting can change the texture size
+    // by a pixel during a scroll, even when the video itself hasn't resized.
+    (
+        (viewport.width() * pixels_per_point).round().max(1.0) as i32,
+        (viewport.height() * pixels_per_point).round().max(1.0) as i32,
+    )
+}
+
 unsafe extern "C" fn on_render_update(data: *mut c_void) {
     if data.is_null() {
         return;
     }
-    let ctx = &*(data as *const egui::Context);
-    ctx.request_repaint();
+    // SAFETY: set_update_callback gives mpv a retained Arc to this state.
+    let update = unsafe { &*data.cast::<RenderUpdate>() };
+    update.pending.store(true, Ordering::Release);
+    update.ctx.request_repaint();
 }
 
 unsafe fn create_render_context(mpv: Handle) -> RenderCtx {
@@ -1366,6 +1420,29 @@ unsafe fn compile_program(gl: &glow::Context) -> Option<glow::Program> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrolling_keeps_the_same_video_render_target_size() {
+        let video = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(801.0, 450.25));
+        let shifted = video.translate(egui::vec2(0.25, -11.0));
+        assert_eq!(render_target_size(video, 1.25), (1001, 563));
+        assert_eq!(render_target_size(shifted, 1.25), (1001, 563));
+    }
+
+    #[test]
+    fn only_the_main_player_uses_the_larger_network_buffer() {
+        let main = startup_options(80, false, HardwareDecoding::Auto);
+        let preview = startup_options(0, true, HardwareDecoding::Auto);
+        for (key, value) in [
+            ("cache", "yes"),
+            ("cache-secs", "45"),
+            ("demuxer-max-bytes", "256MiB"),
+            ("cache-pause-wait", "3"),
+        ] {
+            assert!(main.contains(&(key, value.to_string())));
+            assert!(!preview.iter().any(|(option, _)| *option == key));
+        }
+    }
 
     fn sample(paints: u64, frames: u64, position: f64) -> PictureSample {
         PictureSample {
