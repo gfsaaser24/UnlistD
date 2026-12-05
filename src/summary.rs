@@ -469,6 +469,12 @@ fn clip_line(text: &str, max: usize) -> String {
     cut
 }
 
+/// Routing suffixes are request options, while catalog variants have their own metadata.
+pub fn router_catalog_id(model: &str) -> String {
+    model.split(':').filter(|part| !matches!(*part, "nitro" | "floor" | "exacto" | "online"))
+        .collect::<Vec<_>>().join(":")
+}
+
 async fn complete(
     config: &SummaryConfig,
     messages: Value,
@@ -506,8 +512,9 @@ async fn complete(
         && !config.effort.is_empty() && config.router_efforts.is_none()
     {
         let mut configured = config.clone();
+        let catalog_id = router_catalog_id(&config.model);
         configured.router_efforts = list_models(config).await.ok()
-            .and_then(|models| models.into_iter().find(|model| model.id == config.model))
+            .and_then(|models| models.into_iter().find(|model| model.id == catalog_id))
             .map(|model| model.reasoning_efforts);
         resolved = configured;
         &resolved
@@ -831,6 +838,19 @@ mod tests {
                 _ => unreachable!(),
             }
         }
+    }
+
+    #[test]
+    fn routing_suffixes_keep_catalog_effort_and_request_model() {
+        let mut settings = config(Provider::OpenRouter);
+        settings.model = "openai/gpt-5.4-mini:nitro".into();
+        settings.effort = "high".into();
+        assert_eq!(router_catalog_id(&settings.model), "openai/gpt-5.4-mini");
+        assert_eq!(router_catalog_id("vendor/model:nitro:free:exacto"), "vendor/model:free");
+        settings.router_efforts = Some(vec!["high".into()]);
+        let body = request_body(&settings, serde_json::json!([]), 1000);
+        assert_eq!(body["model"], "openai/gpt-5.4-mini:nitro");
+        assert_eq!(body["reasoning"]["effort"], "high");
     }
 
     #[test]

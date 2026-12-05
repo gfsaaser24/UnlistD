@@ -2526,7 +2526,7 @@ impl App {
             model: self.effective_ai_model().to_string(),
             key,
             effort: self.settings.ai_effort.clone(),
-            router_efforts: self.router_model_efforts.get(self.effective_ai_model()).cloned(),
+            router_efforts: self.router_model_efforts.get(&crate::summary::router_catalog_id(self.effective_ai_model())).cloned(),
             chatgpt,
         })
     }
@@ -12542,7 +12542,7 @@ impl App {
             use crate::summary::Provider;
             let model = self.effective_ai_model();
             let efforts: Vec<&str> = if provider == Provider::OpenRouter {
-                self.router_model_efforts.get(model).into_iter().flatten().map(String::as_str).collect()
+                self.router_model_efforts.get(&crate::summary::router_catalog_id(model)).into_iter().flatten().map(String::as_str).collect()
             } else {
                 provider.efforts(model).to_vec()
             };

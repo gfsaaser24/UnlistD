@@ -362,6 +362,7 @@ struct PendingStartup {
     loaded: bool,
     start: f64,
     target: Option<f64>,
+    seek_dispatched: Option<Instant>,
 }
 
 impl StartupSeek {
@@ -378,6 +379,7 @@ impl StartupSeek {
             loaded: false,
             start,
             target,
+            seek_dispatched: None,
         });
         self.next_request
     }
@@ -398,14 +400,26 @@ impl StartupSeek {
         }
     }
 
-    fn restart(&mut self) -> Option<(u64, f64)> {
+    fn restart(&mut self, now: Instant) -> Option<(u64, f64)> {
         let startup = self.pending.as_mut().filter(|startup| startup.loaded)?;
         if let Some(target) = startup.target.take() {
             // Keep automatic skipping suspended until this seek restarts too.
             startup.start = target;
+            startup.seek_dispatched = Some(now);
             Some((startup.request, target))
         } else {
             self.pending = None;
+            None
+        }
+    }
+
+    /// A command reply only confirms queueing. A demuxer can drop the seek
+    /// without emitting another playback restart, so the startup hold is bounded.
+    fn expire_seek(&mut self, now: Instant) -> Option<PendingStartup> {
+        let sent = self.pending.as_ref()?.seek_dispatched?;
+        if now.saturating_duration_since(sent) >= Duration::from_secs(5) {
+            self.pending.take()
+        } else {
             None
         }
     }
@@ -1080,7 +1094,7 @@ impl Inner {
                 }
                 MPV_EVENT_PLAYBACK_RESTART => {
                     if let Ok(mut seek) = self.startup_seek.lock() {
-                        if let Some((request, target)) = seek.restart() {
+                        if let Some((request, target)) = seek.restart(Instant::now()) {
                             if !self.queue_command(request, &["seek", &target.to_string(), "absolute"]) {
                                 seek.reply(request, false);
                             }
@@ -1121,6 +1135,14 @@ impl Inner {
                 }
                 MPV_EVENT_SHUTDOWN => return,
                 _ => {}
+            }
+            if let Ok(mut seek) = self.startup_seek.lock() {
+                if let Some(expired) = seek.expire_seek(Instant::now()) {
+                    if let Some(target) = expired.target {
+                        self.seek(target);
+                    }
+                    self.render_update.ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
             }
             // The wait times out five times a second with nothing to say;
             // drawing the window for each of those kept a still page
@@ -1651,6 +1673,23 @@ unsafe fn compile_program(gl: &glow::Context) -> Option<glow::Program> {
 mod tests {
 
     #[test]
+    fn a_deferred_seek_without_restart_releases_startup_and_keeps_a_later_target() {
+        let mut seek = StartupSeek::default();
+        let request = seek.begin(12.0, false);
+        seek.reply(request, true);
+        seek.loaded();
+        seek.pending.as_mut().unwrap().target = Some(40.0);
+        let now = Instant::now();
+        assert_eq!(seek.restart(now), Some((request, 40.0)));
+        seek.reply(request, true);
+        seek.pending.as_mut().unwrap().target = Some(15.0);
+
+        assert!(seek.expire_seek(now + Duration::from_secs(4)).is_none());
+        assert_eq!(seek.expire_seek(now + Duration::from_secs(5)).unwrap().target, Some(15.0));
+        assert!(seek.pending.is_none());
+    }
+
+    #[test]
     fn latest_chapter_seek_waits_for_the_active_load_to_restart() {
         let mut seek = StartupSeek::default();
         let previous = seek.begin(12.0, false);
@@ -1660,13 +1699,13 @@ mod tests {
 
         seek.reply(previous, true);
         seek.loaded();
-        assert_eq!(seek.restart(), None);
+        assert_eq!(seek.restart(Instant::now()), None);
         seek.reply(current, true);
-        assert_eq!(seek.restart(), None);
+        assert_eq!(seek.restart(Instant::now()), None);
         seek.loaded();
-        assert_eq!(seek.restart(), Some((current, 15.0)));
+        assert_eq!(seek.restart(Instant::now()), Some((current, 15.0)));
         assert!(seek.pending.is_some(), "automatic skips wait for the explicit seek");
-        assert_eq!(seek.restart(), None);
+        assert_eq!(seek.restart(Instant::now()), None);
     }
 
 
