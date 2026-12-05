@@ -11,9 +11,28 @@ pub(super) struct Projects {
     delete_armed: bool,
     watch_project: Option<String>,
     thread_lists: HashMap<String, Vec<(String, String)>>,
+    names: Option<Arc<Vec<(String, String)>>>,
+    memberships: HashMap<String, Arc<Vec<(String, String)>>>,
+    details: Option<(String, Arc<ProjectDetails>)>,
+}
+
+#[derive(Default)]
+struct ProjectDetails {
+    sources: Vec<(VideoCard, bool)>,
+    drafts: Vec<String>,
 }
 
 impl Projects {
+    pub(super) fn invalidate_details(&mut self) {
+        self.details = None;
+    }
+
+    fn invalidate_projects(&mut self) {
+        self.names = None;
+        self.memberships.clear();
+        self.invalidate_details();
+    }
+
     pub(super) fn selected_thread<'a>(&'a self, scope: &'a str) -> &'a str {
         self.chosen_threads.get(scope).map_or(scope, String::as_str)
     }
@@ -25,13 +44,24 @@ fn project_names(conn: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
         .collect()
 }
 
-fn source_cards(conn: &Connection, project: &str) -> rusqlite::Result<Vec<VideoCard>> {
-    let mut stmt =
-        conn.prepare("SELECT card FROM watch_project_videos WHERE project = ?1 ORDER BY rowid")?;
-    let rows = stmt.query_map([project], |row| row.get::<_, String>(0))?;
-    Ok(rows
-        .filter_map(|row| row.ok().and_then(|card| serde_json::from_str(&card).ok()))
-        .collect())
+fn project_details(conn: &Connection, project: &str) -> rusqlite::Result<ProjectDetails> {
+    let mut stmt = conn.prepare(
+        "SELECT v.card, t.video IS NOT NULL FROM watch_project_videos v
+         LEFT JOIN watch_transcripts t ON t.video = v.video
+         WHERE v.project = ?1 ORDER BY v.rowid",
+    )?;
+    let rows = stmt.query_map([project], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))?;
+    let sources = rows
+        .filter_map(|row| {
+            let (card, indexed) = row.ok()?;
+            Some((serde_json::from_str(&card).ok()?, indexed))
+        })
+        .collect();
+    let drafts = conn
+        .prepare("SELECT body FROM watch_project_drafts WHERE project = ?1 ORDER BY id")?
+        .query_map([project], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(ProjectDetails { sources, drafts })
 }
 
 fn replace_transcript(
@@ -119,25 +149,34 @@ pub(super) async fn video_context(
 
 fn excerpts(conn: &Connection, project: &str, request: &str) -> rusqlite::Result<String> {
     let terms = search_terms(request);
-    let select = "SELECT s.video, s.body, v.card
-        FROM watch_transcript_search s
-        JOIN watch_project_videos v ON v.video = s.video
-        WHERE v.project = ?1";
-    let mut hits = Vec::new();
-    if !terms.is_empty() {
-        let sql = format!("{select} AND watch_transcript_search MATCH ?2 ORDER BY rank LIMIT 8");
-        let mut stmt = conn.prepare(&sql)?;
-        hits = stmt
-            .query_map(params![project, terms], read_excerpt)?
-            .collect::<rusqlite::Result<_>>()?;
-    }
-    if hits.is_empty() {
-        let sql = format!("{select} ORDER BY s.rowid LIMIT 8");
-        let mut stmt = conn.prepare(&sql)?;
-        hits = stmt
-            .query_map([project], read_excerpt)?
-            .collect::<rusqlite::Result<_>>()?;
-    }
+    let filter = if terms.is_empty() {
+        ""
+    } else {
+        "AND watch_transcript_search MATCH ?2"
+    };
+    let sql = format!(
+        "WITH matches AS MATERIALIZED (
+             SELECT rowid, rank FROM watch_transcript_search
+             WHERE video IN (SELECT video FROM watch_project_videos WHERE project = ?1) {filter}
+         ), ranked AS (
+             SELECT s.video, s.body, v.card, v.rowid AS source_order, s.rowid AS chunk_order,
+                 m.rank AS score,
+                 row_number() OVER (PARTITION BY s.video ORDER BY m.rank IS NULL, m.rank, s.rowid) AS slot
+             FROM watch_transcript_search s
+             JOIN watch_project_videos v ON v.video = s.video AND v.project = ?1
+             LEFT JOIN matches m ON m.rowid = s.rowid
+         )
+         SELECT video, body, card FROM ranked
+         ORDER BY slot, score IS NULL, score, source_order, chunk_order LIMIT 8"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let hits = if terms.is_empty() {
+        stmt.query_map([project], read_excerpt)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        stmt.query_map(params![project, terms], read_excerpt)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
     Ok(hits.join("\n\n"))
 }
 
@@ -299,23 +338,54 @@ impl App {
         .and_then(|card| serde_json::from_str(&card).ok())
     }
 
-    fn watch_chat_memberships(&self, video: &str) -> Vec<(String, String)> {
-        self.with_db(|conn| -> rusqlite::Result<Vec<(String, String)>> {
-            conn.prepare("SELECT p.id, p.name FROM watch_projects p JOIN watch_project_videos v ON p.id = v.project WHERE v.video = ?1 ORDER BY p.name")?
-                .query_map([video], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
-        }).and_then(Result::ok).unwrap_or_default()
+    fn cached_project_names(&mut self) -> Arc<Vec<(String, String)>> {
+        if self.projects.names.is_none() {
+            let names = self
+                .with_db(project_names)
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            self.projects.names = Some(Arc::new(names));
+        }
+        self.projects.names.clone().unwrap_or_default()
     }
 
-    pub(super) fn watch_chat_scope<'a>(&'a self, video: &'a str) -> &'a str {
+    fn cached_project_details(&mut self, project: &str) -> Arc<ProjectDetails> {
+        if let Some((id, details)) = &self.projects.details {
+            if id == project {
+                return details.clone();
+            }
+        }
+        let details = Arc::new(
+            self.with_db(|conn| project_details(conn, project))
+                .and_then(Result::ok)
+                .unwrap_or_default(),
+        );
+        self.projects.details = Some((project.to_owned(), details.clone()));
+        details
+    }
+
+    fn watch_chat_memberships(&mut self, video: &str) -> Arc<Vec<(String, String)>> {
+        if let Some(memberships) = self.projects.memberships.get(video) {
+            return memberships.clone();
+        }
+        let memberships = Arc::new(self.with_db(|conn| -> rusqlite::Result<Vec<(String, String)>> {
+            conn.prepare("SELECT p.id, p.name FROM watch_projects p JOIN watch_project_videos v ON p.id = v.project WHERE v.video = ?1 ORDER BY p.name")?
+                .query_map([video], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
+        }).and_then(Result::ok).unwrap_or_default());
+        self.projects
+            .memberships
+            .insert(video.to_owned(), memberships.clone());
+        memberships
+    }
+
+    pub(super) fn watch_chat_scope(&mut self, video: &str) -> String {
+        let memberships = self.watch_chat_memberships(video);
         self.projects
             .watch_project
             .as_deref()
-            .filter(|project| {
-                self.watch_chat_memberships(video)
-                    .iter()
-                    .any(|(id, _)| id == project)
-            })
+            .filter(|project| memberships.iter().any(|(id, _)| id == project))
             .unwrap_or(video)
+            .to_owned()
     }
 
     pub(super) fn watch_chat_project(&mut self, ui: &mut Ui, video: &str) -> Option<String> {
@@ -335,7 +405,7 @@ impl App {
                 .selected_text(current)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.projects.watch_project, None, "This video");
-                    for (id, name) in &memberships {
+                    for (id, name) in memberships.iter() {
                         ui.selectable_value(
                             &mut self.projects.watch_project,
                             Some(id.clone()),
@@ -350,13 +420,10 @@ impl App {
     pub(super) fn add_video_to_project(&mut self, ui: &mut Ui, card: &VideoCard) {
         let mut project = None;
         ui.menu_button("Add to project", |ui| {
-            let names = self
-                .with_db(project_names)
-                .and_then(Result::ok)
-                .unwrap_or_default();
-            for (id, name) in names {
+            let names = self.cached_project_names();
+            for (id, name) in names.iter() {
                 if ui.button(name).clicked() {
-                    project = Some(id);
+                    project = Some(id.clone());
                     ui.close();
                 }
             }
@@ -374,6 +441,7 @@ impl App {
                     )),
                     Some(Ok(_))
                 ) {
+                    self.projects.invalidate_projects();
                     self.request_transcript(&card.id, true);
                     self.toast("Video added to project");
                 }
@@ -383,18 +451,15 @@ impl App {
 
     pub(super) fn view_projects(&mut self, ui: &mut Ui) {
         t::h1(ui, "Projects");
-        let names = self
-            .with_db(project_names)
-            .and_then(Result::ok)
-            .unwrap_or_default();
+        let names = self.cached_project_names();
         ui.horizontal_wrapped(|ui| {
-            for (id, name) in names {
+            for (id, name) in names.iter() {
                 if ui
-                    .selectable_label(self.projects.active.as_ref() == Some(&id), &name)
+                    .selectable_label(self.projects.active.as_ref() == Some(id), name)
                     .clicked()
                 {
-                    self.projects.active = Some(id);
-                    self.projects.name = name;
+                    self.projects.active = Some(id.clone());
+                    self.projects.name = name.clone();
                     self.projects.delete_armed = false;
                 }
             }
@@ -426,6 +491,7 @@ impl App {
                         Some(Ok(_))
                     ) {
                         self.projects.active = Some(id);
+                        self.projects.invalidate_projects();
                     }
                 }
             }
@@ -433,25 +499,13 @@ impl App {
         let Some(project) = active else { return };
         ui.separator();
         ui.heading("Sources");
-        let cards = self
-            .with_db(|conn| source_cards(conn, &project))
-            .and_then(Result::ok)
-            .unwrap_or_default();
-        for card in &cards {
+        let details = self.cached_project_details(&project);
+        for (card, indexed) in &details.sources {
+            let indexed = *indexed;
             ui.horizontal_wrapped(|ui| {
                 if ui.link(&card.title).clicked() {
                     self.open_video_at(card, None);
                 }
-                let indexed = self
-                    .with_db(|conn| {
-                        conn.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM watch_transcripts WHERE video = ?1)",
-                            [&card.id],
-                            |row| row.get::<_, bool>(0),
-                        )
-                    })
-                    .and_then(Result::ok)
-                    .unwrap_or(false);
                 match self.transcripts.get(&card.id) {
                     Some(Load::Loading) => {
                         ui.label("Loading captions…");
@@ -482,12 +536,15 @@ impl App {
                     }
                 }
                 if ui.button("Remove").clicked() {
-                    self.with_db(|conn| {
-                        conn.execute(
+                    if matches!(
+                        self.with_db(|conn| conn.execute(
                             "DELETE FROM watch_project_videos WHERE project = ?1 AND video = ?2",
                             params![project, card.id],
-                        )
-                    });
+                        )),
+                        Some(Ok(_))
+                    ) {
+                        self.projects.invalidate_projects();
+                    }
                 }
             });
         }
@@ -496,17 +553,7 @@ impl App {
         self.watch_chat(ui, None, Some(&project));
         ui.separator();
         ui.heading("Saved drafts");
-        let drafts = self
-            .with_db(|conn| -> rusqlite::Result<Vec<String>> {
-                conn.prepare(
-                    "SELECT body FROM watch_project_drafts WHERE project = ?1 ORDER BY id",
-                )?
-                .query_map([&project], |row| row.get(0))?
-                .collect()
-            })
-            .and_then(Result::ok)
-            .unwrap_or_default();
-        for (index, draft) in drafts.iter().enumerate() {
+        for (index, draft) in details.drafts.iter().enumerate() {
             ui.collapsing(format!("Draft {}", index + 1), |ui| {
                 ui.add(egui::Label::new(draft).selectable(true));
                 if ui.button("Copy draft").clicked() {
@@ -559,6 +606,7 @@ impl App {
                 self.chat_failed.remove(&id);
                 self.chat_partial.remove(&id);
             }
+            self.projects.invalidate_projects();
             self.projects.active = None;
             self.projects.delete_armed = false;
             self.projects.name.clear();
@@ -664,6 +712,33 @@ mod tests {
         conn.execute("DELETE FROM watch_project_videos WHERE project = 'one'", [])
             .unwrap();
         assert!(excerpts(&conn, "one", "telescope").unwrap().is_empty());
+    }
+
+    #[test]
+    fn project_context_includes_both_videos_with_or_without_keyword_hits() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::init(&conn).unwrap();
+        for id in ["abcdefghijk", "ABCDEFGHIJK"] {
+            let card = App::stored_card(id, id, "", "", 0);
+            conn.execute(
+                "INSERT INTO watch_project_videos VALUES ('project', ?1, ?2)",
+                params![id, serde_json::to_string(&card).unwrap()],
+            )
+            .unwrap();
+        }
+        let long = (0..160)
+            .map(|i| format!("[0:12] Telescope example {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        replace_transcript(&conn, "abcdefghijk", "English", &long).unwrap();
+        replace_transcript(&conn, "ABCDEFGHIJK", "English", "[0:34] Microscope").unwrap();
+
+        for request in ["Compare these two videos", "telescope"] {
+            let context = excerpts(&conn, "project", request).unwrap();
+            assert!(context.contains("[0:12] Telescope"));
+            assert!(context.contains("[0:34] Microscope"));
+            assert_eq!(context.matches("Video ").count(), 8);
+        }
     }
 
     #[test]

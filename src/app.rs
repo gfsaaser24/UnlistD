@@ -5188,6 +5188,7 @@ impl App {
             }
             Msg::TranscriptIndexed(id, result) => {
                 self.projects.indexing.remove(&id);
+                self.projects.invalidate_details();
                 if let Err(error) = result {
                     self.toast(error);
                 }
@@ -10114,6 +10115,7 @@ impl App {
         ui.label(self.effective_ai_model());
         ui.add_space(10.0);
         let mut jump = None;
+        let mut saved_draft = false;
         {
             t::panel_frame().inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -10138,14 +10140,18 @@ impl App {
                                 }
                                 if let Some(project) = project {
                                     if ui.link("Save draft").clicked() {
-                                        self.with_db(|conn| conn.execute(
+                                        saved_draft |= matches!(self.with_db(|conn| conn.execute(
                                             "INSERT INTO watch_project_drafts(project, body) VALUES (?1, ?2)",
                                             rusqlite::params![project, turn.content],
-                                        ));
+                                        )), Some(Ok(_)));
                                     }
                                 }
                             });
-                            if let Some(target) = self.chat_source_links(ui, &turn.content, card, project) { jump = Some(target); }
+                            if turn.role == "assistant" {
+                                if let Some(target) = self.chat_source_links(ui, &turn.content, card, project) {
+                                    jump = Some(target);
+                                }
+                            }
                         }
                         ui.add_space(8.0);
                     }
@@ -10155,6 +10161,10 @@ impl App {
                 });
             });
             ui.add_space(6.0);
+        }
+        if saved_draft {
+            self.projects.invalidate_details();
+            ui.ctx().request_repaint();
         }
         if let Some((source, seconds)) = jump {
             let source_card = self.find_card(&source)
@@ -10527,7 +10537,8 @@ impl App {
             }
         }
         if let Some(quote) = quote {
-            let thread = self.projects.selected_thread(self.watch_chat_scope(id)).to_owned();
+            let scope = self.watch_chat_scope(id);
+            let thread = self.projects.selected_thread(&scope).to_owned();
             let draft = if self.chat_for == thread {
                 &mut self.ai_prompt
             } else {
