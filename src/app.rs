@@ -4860,7 +4860,7 @@ impl App {
         }
         let snapshot = self.player.snapshot();
         let delta = snapshot.position - self.last_pos;
-        if !snapshot.paused && delta > 0.0 && delta < 2.5 {
+        if snapshot.started && !snapshot.paused && delta > 0.0 && delta < 2.5 {
             self.watch_acc += delta;
         }
         self.last_pos = snapshot.position;
@@ -4878,7 +4878,7 @@ impl App {
             }
         }
 
-        if self.settings.sponsor_enabled && !snapshot.paused {
+        if self.settings.sponsor_enabled && snapshot.started && !snapshot.paused {
             // Segments can have arrived before the video was found to be live.
             let recorded = self.player.now().map(|now| now.video_id.clone()).filter(|id| !self.is_live(id));
             if let Some(id) = recorded {

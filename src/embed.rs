@@ -355,10 +355,7 @@ struct Inner {
     frame_ready: AtomicBool,
     snapshot: Mutex<Snapshot>,
     active_decoder: Mutex<Option<&'static str>>,
-    pending_audio: Mutex<Option<String>>,
-    resume: Mutex<Option<f64>>,
-    position_generation: AtomicU64,
-    fallback: Mutex<Option<String>>,
+    fallback: Mutex<Option<(String, f64)>>,
     error: Mutex<Option<String>>,
     render_update: Arc<RenderUpdate>,
     /// Debounce for the picture-stall detector, which mpv itself cannot report.
@@ -380,29 +377,33 @@ unsafe impl Sync for Inner {}
 
 impl Inner {
     fn command(&self, args: &[&str]) {
-        self.queue_command(0, args);
-    }
-
-    fn queue_command(&self, reply_id: u64, args: &[&str]) -> bool {
         let cstrings: Vec<CString> = args
             .iter()
             .filter_map(|a| CString::new(*a).ok())
             .collect();
         if cstrings.len() != args.len() {
-            return false;
+            return;
         }
         let mut pointers: Vec<*const c_char> = cstrings.iter().map(|c| c.as_ptr()).collect();
         pointers.push(ptr::null());
         // SAFETY: mpv copies the arguments before returning. Queueing the
         // command avoids waiting for playback on the egui/render thread.
-        let status = unsafe { mpv_command_async(self.mpv, reply_id, pointers.as_mut_ptr()) };
+        let status = unsafe { mpv_command_async(self.mpv, 0, pointers.as_mut_ptr()) };
         if status < 0 {
             if let Ok(mut error) = self.error.lock() {
                 *error = Some("Could not queue a player command.".into());
             }
             self.render_update.ctx.request_repaint();
         }
-        status >= 0
+    }
+
+    fn load_file(&self, video: &str, audio: Option<&str>, start: f64) {
+        let options = file_options(audio, start);
+        if options.is_empty() {
+            self.command(&["loadfile", video, "replace"]);
+        } else {
+            self.command(&["loadfile", video, "replace", "-1", &options]);
+        }
     }
 
     fn seek(&self, target: f64) {
@@ -417,6 +418,20 @@ impl Inner {
             mpv_set_option_string(self.mpv, name.as_ptr(), value.as_ptr());
         }
     }
+}
+
+/// Apply startup options before demuxing or starting the playback clock.
+fn file_options(audio: Option<&str>, start: f64) -> String {
+    let mut options = Vec::with_capacity(2);
+    if start.is_finite() && start > 0.0 {
+        options.push(format!("start={start}"));
+    }
+    if let Some(audio) = audio {
+        // mpv's length-prefixed syntax keeps commas in URLs out of the
+        // per-file option separator. The append form accepts one URL.
+        options.push(format!("audio-files-append=%{}%{audio}", audio.len()));
+    }
+    options.join(",")
 }
 
 // ------------------------------------------------------------------ player
@@ -520,7 +535,6 @@ impl Player {
 
     pub fn load(&mut self, video: &str, audio: Option<&str>, video_id: &str, start_at: f64) {
         let Some(inner) = &self.inner else { return };
-        inner.position_generation.fetch_add(1, Ordering::AcqRel);
         inner.frame_ready.store(false, Ordering::Relaxed);
         if let Ok(mut snapshot) = inner.snapshot.lock() {
             *snapshot = Snapshot::default();
@@ -550,22 +564,13 @@ impl Player {
         if let Ok(mut stalled) = inner.stalled_at.lock() {
             *stalled = None;
         }
-        if let Ok(mut resume) = inner.resume.lock() {
-            // Any point past the start: the app has already decided whether a
-            // stored resume point is worth using, and a seek or timestamp in
-            // the first seconds is meant exactly.
-            *resume = if start_at > 0.0 { Some(start_at) } else { None };
-        }
-        if let Ok(mut pending) = inner.pending_audio.lock() {
-            *pending = audio.map(str::to_string);
-        }
         if let Ok(mut fallback) = inner.fallback.lock() {
-            *fallback = Some(format!("https://www.youtube.com/watch?v={video_id}"));
+            *fallback = Some((format!("https://www.youtube.com/watch?v={video_id}"), start_at));
         }
         let speed = self.speed.to_string();
         inner.command(&["set", "speed", &speed]);
         inner.command(&["set", "mute", if self.muted { "yes" } else { "no" }]);
-        inner.command(&["loadfile", video, "replace"]);
+        inner.load_file(video, audio, start_at);
     }
 
     pub fn toggle_pause(&mut self) {
@@ -590,7 +595,6 @@ impl Player {
 
     pub fn seek_to(&mut self, seconds: f64) {
         if let Some(inner) = &self.inner {
-            inner.position_generation.fetch_add(1, Ordering::AcqRel);
             inner.seek(seconds);
         }
     }
@@ -634,7 +638,9 @@ impl Player {
     pub fn stop(&mut self) {
         self.now = None;
         if let Some(inner) = &self.inner {
-            inner.position_generation.fetch_add(1, Ordering::AcqRel);
+            if let Ok(mut fallback) = inner.fallback.lock() {
+                *fallback = None;
+            }
             inner.command(&["stop"]);
             inner.frame_ready.store(false, Ordering::Relaxed);
             if let Ok(mut snapshot) = inner.snapshot.lock() {
@@ -903,9 +909,6 @@ impl Inner {
             frame_ready: AtomicBool::new(false),
             snapshot: Mutex::new(Snapshot::default()),
             active_decoder: Mutex::new(None),
-            pending_audio: Mutex::new(None),
-            resume: Mutex::new(None),
-            position_generation: AtomicU64::new(0),
             fallback: Mutex::new(None),
             error: Mutex::new(None),
             render_update: Arc::new(RenderUpdate {
@@ -961,8 +964,6 @@ impl Inner {
 
     fn event_loop(self: Arc<Self>) {
         let mut last_stall_check = Instant::now();
-        let mut next_audio_reply = 1;
-        let mut seek_after_audio = None;
         loop {
             let event = unsafe { mpv_wait_event(self.mpv, 0.2) };
             if event.is_null() {
@@ -987,44 +988,11 @@ impl Inner {
                     if let Ok(mut snapshot) = self.snapshot.lock() {
                         snapshot.started = false;
                     }
-                    let audio = self
-                        .pending_audio
-                        .lock()
-                        .ok()
-                        .and_then(|mut slot| slot.take());
-                    let resume = self.resume.lock().ok().and_then(|mut slot| slot.take());
-                    seek_after_audio = None;
-                    match (audio, resume) {
-                        (Some(audio), Some(target)) => {
-                            let reply_id = next_audio_reply;
-                            next_audio_reply += 1;
-                            let generation = self.position_generation.load(Ordering::Acquire);
-                            if self.queue_command(reply_id, &["audio-add", &audio, "select"]) {
-                                seek_after_audio = Some((reply_id, generation, target));
-                            } else {
-                                self.seek(target);
-                            }
-                        }
-                        (Some(audio), None) => self.command(&["audio-add", &audio, "select"]),
-                        (None, Some(target)) => self.seek(target),
-                        (None, None) => {}
-                    }
                     if let Ok(mut slot) = self.fallback.lock() {
                         *slot = None;
                     }
                 }
-                MPV_EVENT_COMMAND_REPLY => {
-                    if let Some((reply_id, generation, target)) = seek_after_audio {
-                        if event.reply_userdata == reply_id {
-                            seek_after_audio = None;
-                            if generation == self.position_generation.load(Ordering::Acquire) {
-                                self.seek(target);
-                            }
-                        }
-                    }
-                }
                 MPV_EVENT_END_FILE => {
-                    seek_after_audio = None;
                     let reason = if event.data.is_null() {
                         -1
                     } else {
@@ -1033,10 +1001,9 @@ impl Inner {
                     // 4 = error. Only then fall back to letting mpv resolve the
                     // watch URL itself; a normal EOF must not restart the video.
                     if reason == 4 {
-                        let _ = self.pending_audio.lock().map(|mut slot| slot.take());
                         let fallback = self.fallback.lock().ok().and_then(|mut slot| slot.take());
-                        if let Some(url) = fallback {
-                            self.command(&["loadfile", &url, "replace"]);
+                        if let Some((url, start)) = fallback {
+                            self.load_file(&url, None, start);
                         } else if let Ok(mut snapshot) = self.snapshot.lock() {
                             snapshot.ended = true;
                         }
@@ -1120,19 +1087,10 @@ impl Inner {
             return;
         };
         eprintln!("embed: reopening the same stream at {position:.1}s");
-        if let Ok(mut resume) = self.resume.lock() {
-            *resume = Some(position.max(0.0));
-        }
-        if let Ok(mut audio) = self.pending_audio.lock() {
-            *audio = media.audio.clone();
-        }
         if let Ok(mut fallback) = self.fallback.lock() {
-            *fallback = Some(format!(
-                "https://www.youtube.com/watch?v={}",
-                media.video_id
-            ));
+            *fallback = Some((format!("https://www.youtube.com/watch?v={}", media.video_id), position));
         }
-        self.command(&["loadfile", &media.video, "replace"]);
+        self.load_file(&media.video, media.audio.as_deref(), position);
     }
 
     fn on_property(&self, name: &str, property: &MpvEventProperty) {
@@ -1585,6 +1543,18 @@ unsafe fn compile_program(gl: &glow::Context) -> Option<glow::Program> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn separate_audio_and_resume_are_options_on_the_same_load() {
+        let audio = "https://example.test/audio?tag=a,b";
+        assert_eq!(
+            file_options(Some(audio), 12.0),
+            format!("start=12,audio-files-append=%{}%{audio}", audio.len())
+        );
+        assert_eq!(file_options(None, 12.0), "start=12");
+        assert!(file_options(None, 0.0).is_empty());
+    }
+
     use super::*;
 
     #[test]
