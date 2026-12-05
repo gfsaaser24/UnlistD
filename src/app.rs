@@ -1829,6 +1829,8 @@ pub struct App {
     openrouter_session_key: Option<String>,
     chatgpt_session: Option<Arc<crate::summary_auth::ChatGptSession>>,
     chatgpt_model: String,
+    prefer_chatgpt: bool,
+    router_reasoning_models: HashSet<String>,
     /// The model picker: the provider's list and what filters it.
     /// Keyed by the provider and, for a custom one, the address asked.
     ai_models: Option<ModelCatalog>,
@@ -2209,6 +2211,8 @@ impl App {
             openrouter_session_key: None,
             chatgpt_session: None,
             chatgpt_model: String::new(),
+            prefer_chatgpt: false,
+            router_reasoning_models: HashSet::new(),
             ai_models: None,
             ai_model_search: String::new(),
             account: SessionState::Private,
@@ -2475,6 +2479,7 @@ impl App {
     /// stored for that provider. `None` when there is no key.
     fn using_chatgpt(&self) -> bool {
         self.settings.ai_provider == crate::summary::Provider::OpenAi
+            && self.prefer_chatgpt
             && self.chatgpt_session.is_some()
             && self.settings.ai_key.trim().is_empty()
     }
@@ -2517,6 +2522,7 @@ impl App {
             model: self.effective_ai_model().to_string(),
             key,
             effort: self.settings.ai_effort.clone(),
+            router_reasoning: self.router_reasoning_models.contains(self.effective_ai_model()),
             chatgpt,
         })
     }
@@ -2552,6 +2558,7 @@ impl App {
             model: String::new(),
             key: String::new(),
             effort: String::new(),
+            router_reasoning: false,
             chatgpt: None,
         });
         let request = uuid::Uuid::new_v4();
@@ -3865,6 +3872,7 @@ impl App {
         // holds the new values, so comparing it with itself never applies them.
         let mode_changed = new_mode != self.player.mode;
         let path_changed = new_path != self.player.mpv;
+        let mut saved_openai_key = false;
         let saved = self.with_db(|conn| {
             let _ = db::set_setting(conn, "playback", new_mode.setting());
             let _ = db::set_setting(
@@ -3922,7 +3930,8 @@ impl App {
             let _ = db::set_setting(conn, provider.model_setting(), draft.ai_model.trim());
             let _ = db::set_setting(conn, provider.effort_setting(), &draft.ai_effort);
             if !draft.ai_key.trim().is_empty() {
-                let _ = db::set_setting(conn, provider.key_setting(), draft.ai_key.trim());
+                let key_saved = db::set_setting(conn, provider.key_setting(), draft.ai_key.trim()).is_ok();
+                saved_openai_key = key_saved && provider == crate::summary::Provider::OpenAi;
             }
             let _ = db::set_setting(
                 conn,
@@ -3960,6 +3969,10 @@ impl App {
             self.player.configure(new_mode, new_path);
             self.attempted = None;
             self.pending_play = None;
+        }
+        if saved_openai_key {
+            self.prefer_chatgpt = false;
+            self.ai_models = None;
         }
         self.load_settings_draft();
         self.autoplay_next = self.settings.autoplay_next;
@@ -5174,6 +5187,7 @@ impl App {
                 match result {
                     Ok(session) => {
                         self.chatgpt_session = Some(Arc::new(session));
+                        self.prefer_chatgpt = true;
                         if self.settings.ai_provider == crate::summary::Provider::OpenAi {
                             self.settings.ai_key.clear();
                             self.chatgpt_model.clear();
@@ -5191,6 +5205,12 @@ impl App {
             }
             Msg::AiModels(request, result) => {
                 if let Some(catalog) = self.ai_models.as_mut().filter(|catalog| catalog.request == request) {
+                    if catalog.provider == crate::summary::Provider::OpenRouter {
+                        if let Ok(models) = &result {
+                            self.router_reasoning_models = models.iter().filter(|model| model.supports_reasoning)
+                                .map(|model| model.id.clone()).collect();
+                        }
+                    }
                     catalog.models = loaded(result);
                 }
             }
@@ -12511,7 +12531,8 @@ impl App {
             ui.add_space(8.0);
             self.ai_model_picker(ui, provider);
             use crate::summary::Provider;
-            let efforts = provider.efforts(self.effective_ai_model());
+            let model = self.effective_ai_model();
+            let efforts = provider.efforts(model, self.router_reasoning_models.contains(model));
             if !efforts.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Reasoning effort");
@@ -12531,6 +12552,16 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     if let Some(session) = &self.chatgpt_session {
                         ui.label(format!("ChatGPT connected as {}", session.email));
+                        if self.using_chatgpt() {
+                            if self.settings.has_ai_key && t::quiet_button(ui, "Use saved API key").clicked() {
+                                self.prefer_chatgpt = false;
+                                self.ai_models = None;
+                            }
+                        } else if t::quiet_button(ui, "Use ChatGPT").clicked() {
+                            self.prefer_chatgpt = true;
+                            self.settings.ai_key.clear();
+                            self.ai_models = None;
+                        }
                         if t::quiet_button(ui, "Disconnect").clicked() {
                             let session = Arc::clone(session);
                             self.chatgpt_session = None;

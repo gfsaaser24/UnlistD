@@ -157,14 +157,16 @@ impl Provider {
     }
 
     /// Accepted wire values for a provider, with model-specific limits for Groq.
-    pub fn efforts(self, model: &str) -> &'static [&'static str] {
+    pub fn efforts(self, model: &str, router_reasoning: bool) -> &'static [&'static str] {
         match self {
             Self::OpenAi if ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol"]
                 .iter().any(|family| model == *family || model.strip_prefix(family).is_some_and(|suffix| suffix.starts_with('-'))) =>
                 &["low", "medium", "high", "xhigh"],
-            Self::OpenAi if model == "gpt-6-luna" || model.starts_with("gpt-6-luna-") =>
+            Self::OpenAi if ["gpt-6-luna", "gpt-6.1-terra", "gpt-6-sol"]
+                .iter().any(|family| model == *family || model.strip_prefix(family).is_some_and(|suffix| suffix.starts_with('-'))) =>
                 &["none", "low", "medium", "high", "xhigh", "max"],
-            Self::OpenAi | Self::OpenRouter => &["none", "minimal", "low", "medium", "high", "xhigh"],
+            Self::OpenRouter if router_reasoning => &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+            Self::OpenAi | Self::OpenRouter => &[],
             Self::Groq => match model {
                 "openai/gpt-oss-20b" | "openai/gpt-oss-120b" => &["low", "medium", "high"],
                 "qwen/qwen3.8-27b" => &["none", "low", "medium", "high"],
@@ -247,6 +249,7 @@ pub struct SummaryConfig {
     pub model: String,
     pub key: String,
     pub effort: String,
+    pub router_reasoning: bool,
     pub chatgpt: Option<std::sync::Arc<crate::summary_auth::ChatGptSession>>,
 }
 
@@ -407,7 +410,7 @@ fn request_body(config: &SummaryConfig, messages: Value, max_tokens: u32) -> Val
     if config.provider == Provider::Custom {
         body["temperature"] = 0.3.into();
     }
-    if config.provider.efforts(&config.model).contains(&config.effort.as_str()) {
+    if config.provider.efforts(&config.model, config.router_reasoning).contains(&config.effort.as_str()) {
         match config.provider {
             Provider::OpenAi | Provider::Groq => body["reasoning_effort"] = config.effort.as_str().into(),
             Provider::OpenRouter => {
@@ -534,7 +537,7 @@ fn chatgpt_request(config: &SummaryConfig, mut messages: Value) -> Value {
         "stream": true,
         "store": false,
     });
-    if config.provider.efforts(&config.model).contains(&config.effort.as_str()) {
+    if config.provider.efforts(&config.model, config.router_reasoning).contains(&config.effort.as_str()) {
         body["reasoning"] = serde_json::json!({ "effort": config.effort });
     }
     body
@@ -592,6 +595,7 @@ pub struct ModelInfo {
     /// The provider's display name, when it has one apart from the id.
     pub name: String,
     pub context: Option<u64>,
+    pub supports_reasoning: bool,
     /// US dollars per million tokens in and out, when the provider says.
     pub price: Option<(f64, f64)>,
 }
@@ -660,6 +664,7 @@ fn parse_models(provider: Provider, value: &Value, chatgpt: bool) -> Vec<ModelIn
                 id: model["slug"].as_str()?.to_string(),
                 name: model["display_name"].as_str().unwrap_or_default().to_string(),
                 context: None,
+                supports_reasoning: false,
                 price: None,
             })
         }).collect();
@@ -705,6 +710,8 @@ fn parse_models(provider: Provider, value: &Value, chatgpt: bool) -> Vec<ModelIn
             Some(ModelInfo {
                 name: model["name"].as_str().filter(|name| *name != id).unwrap_or_default().to_string(),
                 context: model["context_length"].as_u64().or_else(|| model["context_window"].as_u64()),
+                supports_reasoning: model["supported_parameters"].as_array()
+                    .is_some_and(|parameters| parameters.iter().any(|parameter| parameter == "reasoning")),
                 price,
                 id,
             })
@@ -753,6 +760,7 @@ mod tests {
             model: provider.default_model().into(),
             key: "key".into(),
             effort: String::new(),
+            router_reasoning: false,
             chatgpt: None,
         }
     }
@@ -775,7 +783,12 @@ mod tests {
     fn selected_model_and_effort_follow_the_provider_request_format() {
         for provider in [Provider::OpenAi, Provider::OpenRouter, Provider::Groq] {
             let mut settings = config(provider);
-            settings.model = if provider == Provider::Groq { "openai/gpt-oss-20b" } else { "chosen-model" }.into();
+            settings.model = match provider {
+                Provider::Groq => "openai/gpt-oss-20b",
+                Provider::OpenAi => "gpt-6-luna",
+                _ => "chosen-model",
+            }.into();
+            settings.router_reasoning = provider == Provider::OpenRouter;
             settings.effort = "high".into();
             let request = request_body(&settings, serde_json::json!([]), 1_000);
             assert_eq!(request["model"], settings.model);
@@ -788,11 +801,26 @@ mod tests {
     }
 
     #[test]
+    fn effort_and_routing_are_omitted_for_models_without_confirmed_support() {
+        let mut router = config(Provider::OpenRouter);
+        router.model = "google/gemma-3-27b-it".into();
+        router.effort = "high".into();
+        let body = request_body(&router, serde_json::json!([]), 1000);
+        assert!(body.get("reasoning").is_none());
+        assert!(body.get("provider").is_none());
+
+        let mut terra = config(Provider::OpenAi);
+        terra.model = "gpt-6.1-terra".into();
+        terra.effort = "minimal".into();
+        assert!(request_body(&terra, serde_json::json!([]), 1000).get("reasoning_effort").is_none());
+    }
+
+    #[test]
     fn default_openai_model_omits_minimal_effort() {
         let mut settings = config(Provider::OpenAi);
         settings.effort = "minimal".into();
         assert_eq!(settings.model, "gpt-6-luna");
-        assert!(!settings.provider.efforts(&settings.model).contains(&"minimal"));
+        assert!(!settings.provider.efforts(&settings.model, settings.router_reasoning).contains(&"minimal"));
         assert!(request_body(&settings, serde_json::json!([]), 1000).get("reasoning_effort").is_none());
     }
 
@@ -801,7 +829,7 @@ mod tests {
         let mut settings = config(Provider::OpenAi);
         settings.model = "gpt-6.2-sol".into();
         settings.effort = "none".into();
-        assert!(!settings.provider.efforts(&settings.model).contains(&"none"));
+        assert!(!settings.provider.efforts(&settings.model, settings.router_reasoning).contains(&"none"));
         let body = chatgpt_request(&settings, serde_json::json!([]));
         assert!(body.get("reasoning").is_none());
     }
