@@ -142,7 +142,7 @@ enum Msg {
     PopOutAction(Arc<str>, away::Action),
     SyncOptions(Vec<sync::CloudMount>, PathBuf, bool, Vec<String>),
     /// The models a provider listed for the model picker.
-    AiModels(crate::summary::Provider, String, Result<Vec<crate::summary::ModelInfo>, String>),
+    AiModels(uuid::Uuid, Result<Vec<crate::summary::ModelInfo>, String>),
     /// The answer in a video's chat; it is already stored when it arrives.
     /// The video, the conversation that asked, who answered (as
     /// `summary::SummaryConfig::chat_owner` names it), and the answer.
@@ -1471,6 +1471,14 @@ impl Backend {
     }
 }
 
+struct ModelCatalog {
+    request: uuid::Uuid,
+    provider: crate::summary::Provider,
+    endpoint: String,
+    chatgpt: bool,
+    models: Load<Vec<crate::summary::ModelInfo>>,
+}
+
 pub struct App {
     rt: tokio::runtime::Runtime,
     tx: Sender<Msg>,
@@ -1823,7 +1831,7 @@ pub struct App {
     chatgpt_model: String,
     /// The model picker: the provider's list and what filters it.
     /// Keyed by the provider and, for a custom one, the address asked.
-    ai_models: Option<(crate::summary::Provider, String, Load<Vec<crate::summary::ModelInfo>>)>,
+    ai_models: Option<ModelCatalog>,
     ai_model_search: String,
     /// Whose YouTube the app shows: what the session folder held at launch,
     /// as signing in and out changed it since.
@@ -2546,9 +2554,15 @@ impl App {
             effort: String::new(),
             chatgpt: None,
         });
-        let endpoint = config.endpoint.clone();
-        self.ai_models = Some((provider, endpoint.clone(), Load::Loading));
-        self.spawn(async move { Msg::AiModels(provider, endpoint, crate::summary::list_models(&config).await) });
+        let request = uuid::Uuid::new_v4();
+        self.ai_models = Some(ModelCatalog {
+            request,
+            provider,
+            endpoint: config.endpoint.clone(),
+            chatgpt: config.chatgpt.is_some(),
+            models: Load::Loading,
+        });
+        self.spawn(async move { Msg::AiModels(request, crate::summary::list_models(&config).await) });
     }
 
     fn test_ai_connection(&mut self) {
@@ -5175,9 +5189,9 @@ impl App {
                     self.toast(error);
                 }
             }
-            Msg::AiModels(provider, endpoint, result) => {
-                if matches!(&self.ai_models, Some((asked, at, _)) if *asked == provider && *at == endpoint) {
-                    self.ai_models = Some((provider, endpoint, loaded(result)));
+            Msg::AiModels(request, result) => {
+                if let Some(catalog) = self.ai_models.as_mut().filter(|catalog| catalog.request == request) {
+                    catalog.models = loaded(result);
                 }
             }
             Msg::Stream(id, height, result) => {
@@ -12477,7 +12491,7 @@ impl App {
                 });
                 ui.vertical(|ui| {
                     ui.label(RichText::new("API key").size(12.0).color(t::dim()));
-                    ui.add(
+                    let key = ui.add(
                         egui::TextEdit::singleline(&mut self.settings.ai_key).margin(t::FIELD_MARGIN)
                             .password(true)
                             .hint_text(if self.settings.has_ai_key {
@@ -12487,6 +12501,9 @@ impl App {
                             })
                             .desired_width(280.0),
                     );
+                    if key.changed() {
+                        self.ai_models = None;
+                    }
                 });
             });
             ui.add_space(2.0);
@@ -12601,8 +12618,12 @@ impl App {
     /// "Browse models": the provider's own list, searchable, and a click puts
     /// the model in the Model field.
     fn ai_model_picker(&mut self, ui: &mut Ui, provider: crate::summary::Provider) {
-        let shown = matches!(&self.ai_models, Some((listed, at, _)) if *listed == provider
-            && (provider.endpoint().is_some() || at == self.settings.ai_endpoint.trim()));
+        let chatgpt = self.using_chatgpt();
+        let shown = self.ai_models.as_ref().is_some_and(|catalog| {
+            catalog.provider == provider
+                && catalog.chatgpt == chatgpt
+                && (provider.endpoint().is_some() || catalog.endpoint == self.settings.ai_endpoint.trim())
+        });
         ui.horizontal(|ui| {
             let label = if shown { "Refresh models" } else { "Browse models" };
             if t::quiet_button(ui, label).clicked() {
@@ -12612,9 +12633,9 @@ impl App {
                 self.ai_models = None;
             }
         });
-        let Some((_, _, list)) = self.ai_models.as_ref().filter(|_| shown) else { return };
+        let Some(catalog) = self.ai_models.as_ref().filter(|_| shown) else { return };
         let mut picked = None;
-        match list {
+        match &catalog.models {
             Load::Idle => {}
             Load::Loading => {
                 ui.horizontal(|ui| {
