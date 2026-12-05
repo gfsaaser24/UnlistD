@@ -10497,7 +10497,8 @@ impl App {
                                 .id_salt(("transcript-text", id))
                                 .desired_width(ui.available_width())
                                 .show(ui);
-                            selected = output.cursor_range
+                            // Stored selection survives focus moving to the button.
+                            selected = output.state.cursor.char_range()
                                 .map(|range| range.as_sorted_char_range())
                                 .filter(|range| !range.is_empty());
                             let low = output.galley.cursor_from_pos(Vec2::new(0.0, ui.clip_rect().min.y - output.galley_pos.y)).index;

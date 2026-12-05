@@ -154,6 +154,23 @@ fn excerpts(conn: &Connection, project: &str, request: &str) -> rusqlite::Result
     } else {
         "AND watch_transcript_search MATCH ?2"
     };
+    let comparison = request.split(|c: char| !c.is_alphanumeric()).any(|word| {
+        matches!(
+            word.to_ascii_lowercase().as_str(),
+            "compare"
+                | "comparison"
+                | "contrast"
+                | "differences"
+                | "similarities"
+                | "versus"
+                | "vs"
+        )
+    });
+    let order = if comparison {
+        "slot, score IS NULL, score"
+    } else {
+        "score IS NULL, slot, score"
+    };
     let sql = format!(
         "WITH matches AS MATERIALIZED (
              SELECT rowid, rank FROM watch_transcript_search
@@ -167,7 +184,7 @@ fn excerpts(conn: &Connection, project: &str, request: &str) -> rusqlite::Result
              LEFT JOIN matches m ON m.rowid = s.rowid
          )
          SELECT video, body, card FROM ranked
-         ORDER BY slot, score IS NULL, score, source_order, chunk_order LIMIT 8"
+         ORDER BY {order}, source_order, chunk_order LIMIT 8"
     );
     let mut stmt = conn.prepare(&sql)?;
     let hits = if terms.is_empty() {
@@ -733,12 +750,42 @@ mod tests {
         replace_transcript(&conn, "abcdefghijk", "English", &long).unwrap();
         replace_transcript(&conn, "ABCDEFGHIJK", "English", "[0:34] Microscope").unwrap();
 
-        for request in ["Compare these two videos", "telescope"] {
+        for request in [
+            "Compare these two videos",
+            "Compare telescope and microscope",
+        ] {
             let context = excerpts(&conn, "project", request).unwrap();
             assert!(context.contains("[0:12] Telescope"));
             assert!(context.contains("[0:34] Microscope"));
             assert_eq!(context.matches("Video ").count(), 8);
         }
+    }
+
+    #[test]
+    fn focused_project_question_keeps_matches_before_unrelated_sources() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::init(&conn).unwrap();
+        for number in 0..8 {
+            let id = format!("video{number:06}");
+            let card = App::stored_card(&id, &id, "", "", 0);
+            conn.execute(
+                "INSERT INTO watch_project_videos VALUES ('project', ?1, ?2)",
+                params![id, serde_json::to_string(&card).unwrap()],
+            )
+            .unwrap();
+            let transcript = if number == 0 {
+                (0..64)
+                    .map(|line| format!("[0:12] Telescope optics {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                "[0:20] Unrelated microscope".to_owned()
+            };
+            replace_transcript(&conn, &id, "English", &transcript).unwrap();
+        }
+        let context = excerpts(&conn, "project", "How do telescope optics work?").unwrap();
+        assert_eq!(context.matches("Video video000000:").count(), 4);
+        assert_eq!(context.matches("Video ").count(), 8);
     }
 
     #[test]
