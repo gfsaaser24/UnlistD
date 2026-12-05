@@ -162,6 +162,8 @@ impl Provider {
             Self::OpenAi if ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol"]
                 .iter().any(|family| model == *family || model.strip_prefix(family).is_some_and(|suffix| suffix.starts_with('-'))) =>
                 &["low", "medium", "high", "xhigh"],
+            Self::OpenAi if model == "gpt-6-luna" || model.starts_with("gpt-6-luna-") =>
+                &["none", "low", "medium", "high", "xhigh", "max"],
             Self::OpenAi | Self::OpenRouter => &["none", "minimal", "low", "medium", "high", "xhigh"],
             Self::Groq => match model {
                 "openai/gpt-oss-20b" | "openai/gpt-oss-120b" => &["low", "medium", "high"],
@@ -783,6 +785,15 @@ mod tests {
                 _ => unreachable!(),
             }
         }
+    }
+
+    #[test]
+    fn default_openai_model_omits_minimal_effort() {
+        let mut settings = config(Provider::OpenAi);
+        settings.effort = "minimal".into();
+        assert_eq!(settings.model, "gpt-6-luna");
+        assert!(!settings.provider.efforts(&settings.model).contains(&"minimal"));
+        assert!(request_body(&settings, serde_json::json!([]), 1000).get("reasoning_effort").is_none());
     }
 
     #[test]

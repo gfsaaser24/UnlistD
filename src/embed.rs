@@ -357,6 +357,7 @@ struct Inner {
     active_decoder: Mutex<Option<&'static str>>,
     pending_audio: Mutex<Option<String>>,
     resume: Mutex<Option<f64>>,
+    position_generation: AtomicU64,
     fallback: Mutex<Option<String>>,
     error: Mutex<Option<String>>,
     render_update: Arc<RenderUpdate>,
@@ -379,24 +380,33 @@ unsafe impl Sync for Inner {}
 
 impl Inner {
     fn command(&self, args: &[&str]) {
+        self.queue_command(0, args);
+    }
+
+    fn queue_command(&self, reply_id: u64, args: &[&str]) -> bool {
         let cstrings: Vec<CString> = args
             .iter()
             .filter_map(|a| CString::new(*a).ok())
             .collect();
         if cstrings.len() != args.len() {
-            return;
+            return false;
         }
         let mut pointers: Vec<*const c_char> = cstrings.iter().map(|c| c.as_ptr()).collect();
         pointers.push(ptr::null());
         // SAFETY: mpv copies the arguments before returning. Queueing the
         // command avoids waiting for playback on the egui/render thread.
-        let status = unsafe { mpv_command_async(self.mpv, 0, pointers.as_mut_ptr()) };
+        let status = unsafe { mpv_command_async(self.mpv, reply_id, pointers.as_mut_ptr()) };
         if status < 0 {
             if let Ok(mut error) = self.error.lock() {
                 *error = Some("Could not queue a player command.".into());
             }
             self.render_update.ctx.request_repaint();
         }
+        status >= 0
+    }
+
+    fn seek(&self, target: f64) {
+        self.command(&["seek", &target.to_string(), "absolute"]);
     }
 
     fn set_option(&self, name: &str, value: &str) {
@@ -510,6 +520,7 @@ impl Player {
 
     pub fn load(&mut self, video: &str, audio: Option<&str>, video_id: &str, start_at: f64) {
         let Some(inner) = &self.inner else { return };
+        inner.position_generation.fetch_add(1, Ordering::AcqRel);
         inner.frame_ready.store(false, Ordering::Relaxed);
         if let Ok(mut snapshot) = inner.snapshot.lock() {
             *snapshot = Snapshot::default();
@@ -579,8 +590,8 @@ impl Player {
 
     pub fn seek_to(&mut self, seconds: f64) {
         if let Some(inner) = &self.inner {
-            let target = format!("{seconds}");
-            inner.command(&["seek", &target, "absolute"]);
+            inner.position_generation.fetch_add(1, Ordering::AcqRel);
+            inner.seek(seconds);
         }
     }
 
@@ -623,6 +634,7 @@ impl Player {
     pub fn stop(&mut self) {
         self.now = None;
         if let Some(inner) = &self.inner {
+            inner.position_generation.fetch_add(1, Ordering::AcqRel);
             inner.command(&["stop"]);
             inner.frame_ready.store(false, Ordering::Relaxed);
             if let Ok(mut snapshot) = inner.snapshot.lock() {
@@ -893,6 +905,7 @@ impl Inner {
             active_decoder: Mutex::new(None),
             pending_audio: Mutex::new(None),
             resume: Mutex::new(None),
+            position_generation: AtomicU64::new(0),
             fallback: Mutex::new(None),
             error: Mutex::new(None),
             render_update: Arc::new(RenderUpdate {
@@ -948,6 +961,8 @@ impl Inner {
 
     fn event_loop(self: Arc<Self>) {
         let mut last_stall_check = Instant::now();
+        let mut next_audio_reply = 1;
+        let mut seek_after_audio = None;
         loop {
             let event = unsafe { mpv_wait_event(self.mpv, 0.2) };
             if event.is_null() {
@@ -977,19 +992,39 @@ impl Inner {
                         .lock()
                         .ok()
                         .and_then(|mut slot| slot.take());
-                    if let Some(audio) = audio {
-                        self.command(&["audio-add", &audio, "select"]);
-                    }
-                    if let Some(target) = self.resume.lock().ok().and_then(|mut slot| slot.take())
-                    {
-                        let value = format!("{target}");
-                        self.command(&["seek", &value, "absolute"]);
+                    let resume = self.resume.lock().ok().and_then(|mut slot| slot.take());
+                    seek_after_audio = None;
+                    match (audio, resume) {
+                        (Some(audio), Some(target)) => {
+                            let reply_id = next_audio_reply;
+                            next_audio_reply += 1;
+                            let generation = self.position_generation.load(Ordering::Acquire);
+                            if self.queue_command(reply_id, &["audio-add", &audio, "select"]) {
+                                seek_after_audio = Some((reply_id, generation, target));
+                            } else {
+                                self.seek(target);
+                            }
+                        }
+                        (Some(audio), None) => self.command(&["audio-add", &audio, "select"]),
+                        (None, Some(target)) => self.seek(target),
+                        (None, None) => {}
                     }
                     if let Ok(mut slot) = self.fallback.lock() {
                         *slot = None;
                     }
                 }
+                MPV_EVENT_COMMAND_REPLY => {
+                    if let Some((reply_id, generation, target)) = seek_after_audio {
+                        if event.reply_userdata == reply_id {
+                            seek_after_audio = None;
+                            if generation == self.position_generation.load(Ordering::Acquire) {
+                                self.seek(target);
+                            }
+                        }
+                    }
+                }
                 MPV_EVENT_END_FILE => {
+                    seek_after_audio = None;
                     let reason = if event.data.is_null() {
                         -1
                     } else {

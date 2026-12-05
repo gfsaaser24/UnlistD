@@ -988,7 +988,7 @@ fn resize_corner(ui: &Ui, rect: Rect, cursor: egui::CursorIcon) -> Option<f32> {
     let center = rect.center();
     ui.painter().line_segment([center + Vec2::new(-2.0, 2.0), center + Vec2::new(2.0, -2.0)], Stroke::new(1.5_f32, color));
     let slope = 9.0 / 16.0;
-    let delta = grip.drag_motion();
+    let delta = grip.drag_delta();
     grip.dragged().then_some((delta.x + slope * delta.y) / (1.0 + slope * slope))
 }
 
