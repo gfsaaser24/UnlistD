@@ -10397,10 +10397,7 @@ impl App {
                 ui.add_space(18.0);
                 ui.vertical(|ui| {
                     t::section(ui, "Up next");
-                    let related = detail
-                        .as_ref()
-                        .map(|d| d.related.clone())
-                        .unwrap_or_default();
+                    let related = detail.as_ref().map_or(&[][..], |d| d.related.as_slice());
                     if related.is_empty() {
                         ui.label(
                             RichText::new("Nothing to recommend.")
@@ -12779,6 +12776,8 @@ impl App {
     // ------------------------------------------------------------------ shared
 
     fn video_grid(&mut self, ui: &mut Ui, cards: &[VideoCard], grid: Grid) {
+        use egui::emath::GuiRounding;
+
         if cards.is_empty() {
             return;
         }
@@ -12801,24 +12800,44 @@ impl App {
         let min_width = 232.0;
         let columns = (((available + gap) / (min_width + gap)).floor() as usize).max(1);
         let card_width = (available - gap * (columns.saturating_sub(1)) as f32) / columns as f32;
-        // The title line is 22 points of the 58 under the picture.
-        let row_height = card_width * 0.5625 + if titled { 58.0 } else { 36.0 };
+        // Match the thumbnail, gap, and single-line labels laid out by card().
+        let spacing = ui.spacing().item_spacing.y;
+        let pixels_per_point = ui.pixels_per_point();
+        let line_height = |font| {
+            ui.fonts(|fonts| fonts.row_height(&font)).round_to_pixels(pixels_per_point)
+        };
+        let mut text_height = line_height(t::regular(13.0));
+        if titled {
+            text_height += spacing + line_height(t::medium(14.0));
+        }
+        let row_height = (card_width * 0.5625).round() + 8.0 + spacing + text_height;
 
-        let mut index = 0;
-        while index < cards.len() {
+        for row in cards.chunks(columns) {
+            let row_width = card_width * row.len() as f32 + gap * (row.len() - 1) as f32;
+            let row_rect = Rect::from_min_size(
+                ui.next_widget_position(),
+                Vec2::new(row_width, row_height),
+            );
+            let menu_open = self
+                .card_picker
+                .as_ref()
+                .is_some_and(|id| row.iter().any(|card| &card.id == id));
+            if !ui.is_rect_visible(row_rect) && !menu_open {
+                // Keep the scroll extent and subsequent widget IDs stable
+                // without laying out or fetching images for offscreen cards.
+                ui.advance_cursor_after_rect(row_rect);
+                ui.add_space(14.0);
+                continue;
+            }
             ui.horizontal_top(|ui| {
+                ui.set_min_height(row_height);
                 ui.spacing_mut().item_spacing.x = gap;
-                for _ in 0..columns {
-                    if index >= cards.len() {
-                        break;
-                    }
-                    let card = cards[index].clone();
-                    index += 1;
+                for card in row {
                     ui.allocate_ui_with_layout(
                         Vec2::new(card_width, row_height),
                         Layout::top_down(Align::Min),
                         |ui| {
-                            if let Some(thumb) = self.card(ui, &card, card_width, titled) {
+                            if let Some(thumb) = self.card(ui, card, card_width, titled) {
                                 self.begin_open(card.clone(), thumb);
                             }
                         },

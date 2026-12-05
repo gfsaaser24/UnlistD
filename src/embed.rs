@@ -100,7 +100,7 @@ extern "C" {
         mpv: Handle,
         params: *mut MpvRenderParam,
     ) -> c_int;
-    fn mpv_render_context_update(ctx: RenderCtx) -> c_int;
+    fn mpv_render_context_update(ctx: RenderCtx) -> u64;
     fn mpv_render_context_render(ctx: RenderCtx, params: *mut MpvRenderParam) -> c_int;
     fn mpv_render_context_report_swap(ctx: RenderCtx);
     fn mpv_render_context_set_update_callback(
@@ -736,6 +736,9 @@ fn startup_options(
     let hwdec_value = hwdec(hardware_decoding, cfg!(target_os = "windows"));
     let mut options = vec![
         ("vo", "libmpv".to_string()),
+        // mpv paints inside egui's frame. Waiting here for the video's
+        // presentation time can make the whole window scroll at video FPS.
+        ("video-timing-offset", "0".to_string()),
         ("hwdec", hwdec_value.to_string()),
         ("idle", "yes".to_string()),
         ("keep-open", "no".to_string()),
@@ -751,7 +754,20 @@ fn startup_options(
         options.push(("mute", "yes".to_string()));
         options.push(("aid", "no".to_string()));
         options.push(("loop-file", "inf".to_string()));
-    } else if let Some(log) = std::env::var_os("UNLISTD_MPV_DEBUG") {
+        return options;
+    }
+
+    // Keep several HLS segments ahead of playback, even at high bitrates.
+    // Either limit can stop read-ahead. Start immediately, but rebuild a
+    // little headroom before resuming after a cache underrun.
+    options.extend([
+        ("cache", "yes".to_string()),
+        ("cache-secs", "45".to_string()),
+        ("demuxer-max-bytes", "256MiB".to_string()),
+        ("cache-pause-wait", "3".to_string()),
+    ]);
+
+    if let Some(log) = std::env::var_os("UNLISTD_MPV_DEBUG") {
         // Debug aid: UNLISTD_MPV_DEBUG=<file> writes mpv's log there and
         // keeps the decoder in use and the dropped frames on the picture,
         // where a UNLISTD_SHOT frame shows them.
@@ -1022,6 +1038,7 @@ impl Inner {
         if width <= 0 || height <= 0 {
             return;
         }
+        let (target_width, target_height) = render_target_size(info.viewport, ppp);
         let clip_rect = info.clip_rect.intersect(info.viewport);
         let clip_left = (clip_rect.min.x * ppp).round() as i32;
         let clip_top = (clip_rect.min.y * ppp).round() as i32;
@@ -1057,20 +1074,18 @@ impl Inner {
             return;
         }
 
-        if !unsafe { prepare(gl, &mut state.gl, width, height) } {
-            return;
-        }
-        let (Some(fbo), Some(program), Some(vao), Some(tex)) =
-            (state.gl.fbo, state.gl.program, state.gl.vao, state.gl.tex)
-        else {
-            return;
-        };
-
-        unsafe {
+        // Reuse the last texture when egui repaints between video frames.
+        // A size change still needs a fresh render, including while paused.
+        let resized = state.gl.size != (target_width, target_height);
+        if fresh || resized {
+            if !unsafe { prepare(gl, &mut state.gl, target_width, target_height) } {
+                return;
+            }
+            let Some(fbo) = state.gl.fbo else { return };
             let mut target = MpvOpenglFbo {
                 fbo: fbo.0.get() as c_int,
-                w: width,
-                h: height,
+                w: target_width,
+                h: target_height,
                 internal_format: 0,
             };
             let mut flip: c_int = 1;
@@ -1088,15 +1103,29 @@ impl Inner {
                     data: ptr::null_mut(),
                 },
             ];
-            let rc = mpv_render_context_render(state.ctx, params.as_mut_ptr());
+            // SAFETY: The render context is locked and the callback has its
+            // GL context current. Both parameter values live through the call.
+            let rc = unsafe { mpv_render_context_render(state.ctx, params.as_mut_ptr()) };
             if rc < 0 {
                 eprintln!("embed: mpv render failed ({rc})");
+                if resized {
+                    self.frame_ready.store(false, Ordering::Relaxed);
+                    return;
+                }
             } else {
                 self.frame_ready.store(true, Ordering::Relaxed);
                 if fresh {
                     self.frames.fetch_add(1, Ordering::Relaxed);
                 }
             }
+        }
+        let (Some(program), Some(vao), Some(tex)) =
+            (state.gl.program, state.gl.vao, state.gl.tex)
+        else {
+            return;
+        };
+
+        unsafe {
             mpv_render_context_report_swap(state.ctx);
 
             // mpv leaves its own viewport behind; put ours back or the frame
@@ -1148,6 +1177,15 @@ impl Inner {
             mpv_render_context_set_update_callback(ctx, Some(on_render_update), userdata);
         }
     }
+}
+
+fn render_target_size(viewport: egui::Rect, pixels_per_point: f32) -> (i32, i32) {
+    // Rounding both screen edges and subtracting can change the texture size
+    // by a pixel during a scroll, even when the video itself hasn't resized.
+    (
+        (viewport.width() * pixels_per_point).round().max(1.0) as i32,
+        (viewport.height() * pixels_per_point).round().max(1.0) as i32,
+    )
 }
 
 unsafe extern "C" fn on_render_update(data: *mut c_void) {
@@ -1366,6 +1404,14 @@ unsafe fn compile_program(gl: &glow::Context) -> Option<glow::Program> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrolling_keeps_the_same_video_render_target_size() {
+        let video = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(801.0, 450.25));
+        let shifted = video.translate(egui::vec2(0.25, -11.0));
+        assert_eq!(render_target_size(video, 1.25), (1001, 563));
+        assert_eq!(render_target_size(shifted, 1.25), (1001, 563));
+    }
 
     fn sample(paints: u64, frames: u64, position: f64) -> PictureSample {
         PictureSample {
