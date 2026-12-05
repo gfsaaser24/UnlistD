@@ -4861,10 +4861,11 @@ impl App {
     }
 
     fn seek_by(&mut self, delta: f64) {
-        let snapshot = self.player.snapshot();
         let start = self.pending_play.as_ref().filter(|pending| !pending.reopen)
             .map(|pending| self.player.last_seek.unwrap_or(pending.start_at))
             .or_else(|| (!self.player.is_external()).then(|| self.player.embedded.startup_position()).flatten());
+        // Startup completion publishes the new clock before clearing its queued target.
+        let snapshot = self.player.snapshot();
         let limit = if snapshot.duration > 0.0 { snapshot.duration } else { f64::MAX };
         self.player.seek_to(relative_seek_target(snapshot.position, start, delta, limit));
     }
