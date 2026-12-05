@@ -34,6 +34,7 @@ pub(super) struct AwayState {
     pub(super) detached: Detached,
     /// Where the mini player sits, from the window's bottom-right corner.
     mini_offset: Vec2,
+    mini_width: Option<f32>,
     /// The mini player's rect this frame, so cards under it start no preview.
     /// None while it leaves: it no longer stands in the way.
     mini_rect: Option<Rect>,
@@ -57,18 +58,39 @@ struct MiniLast {
 struct PopOutWindow {
     /// It was shown in the last frame.
     shown: bool,
+    audio_controls: Option<(i32, bool)>,
     /// Where it opens: where it was when it last closed. It does not change
     /// while the window is open, because egui moves a window back to a
     /// builder position that changed.
     opens_at: Option<Rect>,
-    /// Where it is now: outer position and inner size.
-    seen: Option<Rect>,
-    /// When the pointer last moved over it.
-    pointer_moved: Option<Instant>,
+    view_state: Arc<Mutex<PopOutViewState>>,
     /// The main window's icon, decoded once.
     icon: Option<Arc<egui::IconData>>,
     /// The capture aid's frame, read back from the window's own drawing,
     /// since eframe takes screenshots of the main window only.
+    capture: Option<Arc<Mutex<Option<egui::ColorImage>>>>,
+}
+
+#[derive(Default)]
+struct PopOutViewState {
+    seen: Option<Rect>,
+    pointer_moved: Option<Instant>,
+    resize_width: Option<f32>,
+}
+
+struct PopOutView {
+    video_id: Arc<str>,
+    title: String,
+    poster: Option<egui::TextureHandle>,
+    surface: Option<crate::embed::Surface>,
+    volume: i32,
+    muted: bool,
+    live: bool,
+    pinned: bool,
+    borderless: bool,
+    force_controls: bool,
+    state: Arc<Mutex<PopOutViewState>>,
+    tx: Sender<Msg>,
     capture: Option<Arc<Mutex<Option<egui::ColorImage>>>>,
 }
 
@@ -150,6 +172,7 @@ impl AwayState {
             borderless: on("popout_borderless"),
             detached: Detached::Follow,
             mini_offset: Vec2::splat(pip::MINI_MARGIN),
+            mini_width: None,
             mini_rect: None,
             mini_travel: 0.0,
             mini_last: None,
@@ -162,9 +185,10 @@ impl AwayState {
 /// What a click on one of the away surfaces asks for. Collected while the
 /// surface is drawn and done after, when the player can be borrowed again.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Action {
+pub(super) enum Action {
     TogglePause,
     SeekTo(f64),
+    SeekBy(f64),
     ToggleMute,
     Volume(i32),
     OpenPage,
@@ -173,18 +197,23 @@ enum Action {
     Stop,
     TogglePin,
     MoveMini(Vec2),
+    ResizeMini(f32),
 }
 
 impl App {
-    /// The playing video's page is shown, or a card is flying to or from it.
+    /// The visible watch route belongs to the active video.
+    pub(super) fn on_playing_page(&self) -> bool {
+        self.player.now().is_some_and(|now| {
+            matches!(&self.route, Route::Watch(id) if *id == now.video_id)
+        })
+    }
+
+    /// The playing video's route or its transition owns the picture.
     pub(super) fn page_shown(&self) -> bool {
-        if self.opening.is_some() || self.closing.is_some() {
-            return true;
-        }
-        let Some(now) = self.player.now() else {
-            return false;
-        };
-        matches!(&self.route, Route::Watch(id) if *id == now.video_id)
+        self.on_playing_page() || self.player.now().is_some_and(|now| {
+            self.opening.as_ref().is_some_and(|open| open.card.id == now.video_id)
+                || self.closing.as_ref().is_some_and(|close| close.id == now.video_id)
+        })
     }
 
     /// Where the playing video's picture goes in this frame.
@@ -229,12 +258,14 @@ impl App {
             self.toggle_fullscreen(&ctx);
         }
         self.away.detached = Detached::PopOut;
+        self.ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 
     /// "Back to the app", or the pop-out window closed any way at all. It
     /// never stops playback.
     fn bring_back(&mut self, focus_app: bool) {
-        self.away.detached = pip::bring_back(self.page_shown());
+        self.away.detached = pip::bring_back(self.on_playing_page());
+        self.ctx.request_repaint_of(egui::ViewportId::ROOT);
         if focus_app {
             self.ctx
                 .send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
@@ -246,10 +277,11 @@ impl App {
         self.away.detached = pip::after_leaving_page(self.away.detached);
     }
 
-    fn act(&mut self, action: Action) {
+    pub(super) fn act(&mut self, action: Action) {
         match action {
             Action::TogglePause => self.player.toggle_pause(),
             Action::SeekTo(seconds) => self.player.seek_to(seconds),
+            Action::SeekBy(delta) => self.seek_by(delta),
             Action::ToggleMute => self.set_muted(!self.player.muted),
             Action::Volume(volume) => self.set_volume(volume),
             Action::OpenPage => {
@@ -267,6 +299,7 @@ impl App {
                 }
             }
             Action::MoveMini(offset) => self.away.mini_offset = offset,
+            Action::ResizeMini(width) => self.away.mini_width = Some(width),
         }
     }
 
@@ -281,7 +314,7 @@ impl App {
 
     /// Draw the picture wherever it goes this frame, outside the watch page.
     /// Called once a frame after the page, so it floats over it.
-    pub(super) fn show_away_picture(&mut self, ctx: &egui::Context) {
+    pub(super) fn show_away_picture(&mut self, ctx: &egui::Context, watch_picture_before: bool) {
         if !self.player.is_active() {
             // Nothing plays: the next video starts by following the setting.
             self.away.detached = Detached::Follow;
@@ -289,6 +322,17 @@ impl App {
         self.run_away_aids();
         self.away.mini_rect = None;
         let picture = self.picture();
+        self.player.embedded.set_video_viewport(if picture == Picture::PopOut {
+            popout_id()
+        } else {
+            egui::ViewportId::ROOT
+        });
+        if watch_picture_before && matches!(picture, Picture::MiniPlayer | Picture::PopOut) {
+            // A control on the watch page can change the destination after it
+            // queued its paint callback. The next pass owns the new surface.
+            ctx.request_repaint();
+            return;
+        }
         let wanted = picture == Picture::MiniPlayer;
         let dt = ctx.input(|input| input.stable_dt).min(MAX_MINI_STEP);
         let travel = mini_step(self.away.mini_travel, wanted, dt, self.anim_scale());
@@ -304,16 +348,20 @@ impl App {
             Picture::PopOut => self.pop_out_window(ctx),
             Picture::Nowhere | Picture::WatchPage | Picture::SoundOnly => {}
         }
-        if !wanted {
+        if matches!(picture, Picture::WatchPage | Picture::PopOut | Picture::SoundOnly) {
+            // A transfer has one surface, even during the mini player's exit.
+            self.away.mini_travel = 0.0;
+            self.away.mini_last = None;
+        } else if !wanted {
             if self.away.mini_travel > 0.0 {
-                self.mini_leaving(ctx, picture);
+                self.mini_leaving(ctx);
             } else {
                 self.away.mini_last = None;
             }
         }
         if picture != Picture::PopOut && self.away.popout.shown {
             self.away.popout.shown = false;
-            self.away.popout.opens_at = self.away.popout.seen;
+            self.away.popout.opens_at = self.away.popout.view_state.lock().ok().and_then(|state| state.seen);
         }
         // The mini player floats over cards; the one under it must not start
         // a preview.
@@ -376,7 +424,10 @@ impl App {
 
     fn mini_player(&mut self, ctx: &egui::Context) {
         let screen = ctx.screen_rect();
-        let rect = pip::mini_rect(screen, t::TOP_BAR_HEIGHT, self.away.mini_offset);
+        let rect = match self.away.mini_width {
+            Some(width) => pip::mini_rect_with_width(screen, t::TOP_BAR_HEIGHT, self.away.mini_offset, width),
+            None => pip::mini_rect(screen, t::TOP_BAR_HEIGHT, self.away.mini_offset),
+        };
         self.away.mini_rect = Some(rect);
         if let Some(now) = self.player.now() {
             // The id is copied only when another video comes to the mini
@@ -408,18 +459,11 @@ impl App {
     /// does not keep the cards under it from starting a preview, since it is
     /// going. Whatever sent it away has already happened: a Close has
     /// stopped playback, a pop-out shows the picture in its window.
-    fn mini_leaving(&self, ctx: &egui::Context, picture: Picture) {
+    fn mini_leaving(&self, ctx: &egui::Context) {
         let Some(last) = self.away.mini_last.as_ref() else {
             return;
         };
         let shown = t::ease_drawer(self.away.mini_travel);
-        // The live picture while the same video still plays in this window,
-        // as on its way in; once it has stopped, or moved to the pop-out
-        // window or back to its page, each with its own drawing, the poster
-        // stands in for it, so one video never shows in two places.
-        let live = !matches!(picture, Picture::PopOut | Picture::WatchPage)
-            && self.player.snapshot().started
-            && self.player.now().is_some_and(|now| now.video_id == last.video_id);
         egui::Area::new(egui::Id::new("mini-player-leaving"))
             .order(egui::Order::Middle)
             .interactable(false)
@@ -432,9 +476,6 @@ impl App {
                 ui.painter().add(t::float_shadow().as_shape(rect, radius));
                 ui.painter().rect_filled(rect, radius, t::scrim(255));
                 self.paint_poster(ui, rect, &last.video_id);
-                if live {
-                    self.player.paint_with_radius(ui, rect, f32::from(t::RADIUS_FLOAT));
-                }
                 ui.painter().rect_stroke(
                     rect,
                     radius,
@@ -459,7 +500,7 @@ impl App {
         ui.painter().rect_filled(rect, radius, t::scrim(255));
         self.paint_poster(ui, rect, id);
         if snapshot.started {
-            self.player.paint_with_radius(ui, rect, f32::from(t::RADIUS_FLOAT));
+            self.player.paint_surface(ui, rect, f32::from(t::RADIUS_FLOAT), is_resizing(ui));
         }
         // A letterboxed picture is black at its sides, like the page under it;
         // the edge keeps the player's outline.
@@ -472,10 +513,11 @@ impl App {
 
         let mut action = None;
         if surface.dragged() {
-            let moved = pip::mini_rect(
+            let moved = pip::mini_rect_with_width(
                 screen,
                 t::TOP_BAR_HEIGHT,
                 pip::mini_offset(screen, rect.translate(surface.drag_delta())),
+                rect.width(),
             );
             action = Some(Action::MoveMini(pip::mini_offset(screen, moved)));
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -488,6 +530,10 @@ impl App {
         let alpha = ui
             .ctx()
             .animate_bool_with_time(egui::Id::new("mini-player-controls"), show, 0.15);
+        let grip = Rect::from_min_size(rect.min, Vec2::splat(8.0));
+        if let Some(delta) = resize_corner(ui, grip, egui::CursorIcon::ResizeNorthWest) {
+            return Some(Action::ResizeMini(rect.width() - delta));
+        }
         if alpha <= 0.004 {
             if surface.clicked() {
                 action = Some(Action::OpenPage);
@@ -561,7 +607,7 @@ impl App {
                         POPOUT_SIZE,
                     )
                 });
-            self.away.popout.opens_at = self.away.popout.seen.or(fallback);
+            self.away.popout.opens_at = self.away.popout.view_state.lock().ok().and_then(|state| state.seen).or(fallback);
         }
         let icon = self
             .away
@@ -577,6 +623,7 @@ impl App {
             .with_app_id("unlistd")
             .with_icon(icon)
             .with_min_inner_size([240.0, 135.0])
+            .with_resizable(false)
             .with_decorations(!self.away.borderless)
             .with_window_level(if self.away.on_top {
                 egui::WindowLevel::AlwaysOnTop
@@ -587,197 +634,41 @@ impl App {
             Some(place) => builder.with_position(place.min).with_inner_size(place.size()),
             None => builder.with_inner_size(POPOUT_SIZE),
         };
-        let mut actions: Vec<Action> = Vec::new();
-        ctx.show_viewport_immediate(popout_id(), builder, |ctx, _class| {
-            self.pop_out_ui(ctx, &mut actions);
-        });
-        for action in actions {
-            self.act(action);
-        }
-    }
-
-    fn pop_out_ui(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
-        if ctx.input(|input| input.viewport().close_requested()) {
-            actions.push(Action::BringBack { focus_app: false });
-            return;
-        }
-        let (outer, inner) = ctx.input(|input| (input.viewport().outer_rect, input.viewport().inner_rect));
-        if let (Some(outer), Some(inner)) = (outer, inner) {
-            self.away.popout.seen = Some(Rect::from_min_size(outer.min, inner.size()));
-        }
-        if ctx.input(|input| input.pointer.delta() != Vec2::ZERO) {
-            self.away.popout.pointer_moved = Some(Instant::now());
-        }
-        if !ctx.wants_keyboard_input() {
-            self.transport_keys(ctx);
-        }
+        let Some(now) = self.player.now() else { return };
         let snapshot = self.player.snapshot();
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(t::scrim(255)))
-            .show(ctx, |ui| {
-                let rect = ui.max_rect();
-                let surface = ui.interact(rect, egui::Id::new("popout-surface"), Sense::click_and_drag());
-                if snapshot.started {
-                    self.player.paint_with_radius(ui, rect, 0.0);
-                } else if let Some(now) = self.player.now() {
-                    let width = rect.width().min(rect.height() * 16.0 / 9.0);
-                    let poster = Rect::from_center_size(rect.center(), Vec2::new(width, width * 9.0 / 16.0));
-                    self.paint_poster(ui, poster, &now.video_id);
-                }
-                if self.away.borderless && surface.drag_started_by(egui::PointerButton::Primary) {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
-                if surface.double_clicked() {
-                    let full = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
-                }
-                self.pop_out_controls(ui, rect, snapshot, actions);
-            });
-        if self.away.borderless {
-            App::resize_edges(ctx);
-        }
-        self.capture_pop_out(ctx);
-        // The picture changes every frame; mpv's update callback asks the main
-        // window for a repaint, which draws this window with it.
-        if self.away.popout.pointer_moved.is_some_and(|at| at.elapsed() < CONTROLS_LINGER) {
-            ctx.request_repaint_after(Duration::from_millis(250));
-        }
-    }
-
-    fn pop_out_controls(
-        &self,
-        ui: &mut Ui,
-        rect: Rect,
-        snapshot: crate::embed::Snapshot,
-        actions: &mut Vec<Action>,
-    ) {
-        let pointer_in = ui.rect_contains_pointer(rect);
-        let recent = self
-            .away
-            .popout
-            .pointer_moved
-            .is_some_and(|at| at.elapsed() < CONTROLS_LINGER);
-        let show = self.away.aids.hover == Some(HoverAid::PopOut)
-            || snapshot.paused
-            || !snapshot.started
-            || (pointer_in && recent);
-        let alpha = ui
-            .ctx()
-            .animate_bool_with_time(egui::Id::new("popout-controls"), show, 0.15);
-        if alpha <= 0.004 {
-            return;
-        }
-        let top_band = Rect::from_min_max(rect.min, egui::pos2(rect.right(), rect.top() + 64.0));
-        let bottom_band = Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 84.0), rect.max);
-        scrim(ui.painter(), top_band, true, (170.0 * alpha) as u8);
-        scrim(ui.painter(), bottom_band, false, (190.0 * alpha) as u8);
-        let mut controls = ui.new_child(egui::UiBuilder::new().id_salt("popout-controls").max_rect(rect));
-        controls.set_opacity(alpha);
-
-        // Top right: pin, back to the app, close.
-        let size = 30.0;
-        let inset = 10.0;
-        let close = Rect::from_min_size(
-            egui::pos2(rect.right() - inset - size, rect.top() + inset),
-            Vec2::splat(size),
-        );
-        let back = close.translate(Vec2::new(-(size + 6.0), 0.0));
-        let pin = back.translate(Vec2::new(-(size + 6.0), 0.0));
-        if overlay_button(&controls, close, "popout-close", t::Icon::Close, "Close the pop-out window").clicked() {
-            actions.push(Action::BringBack { focus_app: false });
-        }
-        if overlay_button(&controls, back, "popout-back", t::Icon::PopIn, "Back to the app").clicked() {
-            actions.push(Action::BringBack { focus_app: true });
-        }
-        let pin_hint = if self.away.on_top { "Kept on top. Click to stop" } else { "Keep on top" };
-        if toggle_button(&controls, pin, "popout-pin", t::Icon::Pin, self.away.on_top, pin_hint).clicked() {
-            actions.push(Action::TogglePin);
-        }
-
-        // Top left: the title, up to the buttons.
-        if let Some(now) = self.player.now() {
-            let width = (pin.left() - rect.left() - 2.0 * inset).max(0.0);
-            if width > 40.0 {
-                let galley = elided(controls.painter(), &now.title, t::semibold(13.0), t::text(), width);
-                let top = rect.top() + inset + (size - galley.size().y) * 0.5;
-                controls.painter().galley(egui::pos2(rect.left() + 14.0, top), galley, t::text());
-            }
-        }
-
-        // Middle: play and pause.
-        if rect.height() >= 150.0 {
-            let play = Rect::from_center_size(rect.center(), Vec2::splat(48.0));
-            let mut center = controls.new_child(egui::UiBuilder::new().max_rect(play));
-            let (icon, hint) = transport_icon(snapshot.paused);
-            if t::player_primary_button(&mut center, icon, 48.0).on_hover_text(hint).clicked() {
-                actions.push(Action::TogglePause);
-            }
-        }
-
-        // Bottom: the seek bar, then the time and the volume.
-        let duration = if self.player.now().is_some_and(|now| self.is_live(&now.video_id)) {
-            0.0
-        } else {
-            snapshot.duration.max(0.0)
+        let poster = (!snapshot.started).then(|| {
+            self.thumbs.get(ctx, &format!("{}-maxres", now.video_id),
+                format!("https://i.ytimg.com/vi/{}/maxresdefault.jpg", now.video_id))
+                .or_else(|| self.thumbs.get(ctx, &format!("{}-mq", now.video_id),
+                    format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", now.video_id)))
+        }).flatten();
+        self.finish_pop_out_capture(ctx);
+        let Some(now) = self.player.now() else { return };
+        let view = PopOutView {
+            video_id: Arc::from(now.video_id.as_str()),
+            title: now.title.clone(),
+            poster,
+            surface: self.player.embedded.surface(),
+            volume: self.player.volume(),
+            muted: self.player.muted,
+            live: self.is_live(&now.video_id),
+            pinned: self.away.on_top,
+            borderless: self.away.borderless,
+            force_controls: self.away.aids.hover == Some(HoverAid::PopOut),
+            state: Arc::clone(&self.away.popout.view_state),
+            tx: self.tx.clone(),
+            capture: self.away.popout.capture.clone(),
         };
-        let bar = Rect::from_min_max(
-            egui::pos2(rect.left() + 14.0, rect.bottom() - 66.0),
-            egui::pos2(rect.right() - 14.0, rect.bottom() - 42.0),
-        );
-        let mut seek = controls.new_child(egui::UiBuilder::new().max_rect(bar));
-        let fraction = if duration > 0.0 { (snapshot.position / duration) as f32 } else { 0.0 };
-        let (_, _, target) = t::progress(&mut seek, bar.width(), fraction, 4.0, t::accent());
-        if let (Some(target), true) = (target, duration > 0.0) {
-            actions.push(Action::SeekTo(target as f64 * duration));
+        let audio_controls = (view.volume, view.muted);
+        ctx.show_viewport_deferred(popout_id(), builder, move |ctx, _| view.show(ctx));
+        if self.away.popout.audio_controls.replace(audio_controls) != Some(audio_controls) {
+            ctx.request_repaint_of(popout_id());
         }
-
-        let row = Rect::from_min_max(
-            egui::pos2(rect.left() + 10.0, rect.bottom() - 44.0),
-            egui::pos2(rect.right() - 10.0, rect.bottom() - 8.0),
-        );
-        let mut bottom = controls.new_child(
-            egui::UiBuilder::new()
-                .max_rect(row)
-                .layout(Layout::left_to_right(Align::Center)),
-        );
-        bottom.spacing_mut().item_spacing.x = 4.0;
-        let (icon, hint) = transport_icon(snapshot.paused);
-        if rect.height() < 150.0 && t::player_icon_button(&mut bottom, icon, 32.0).on_hover_text(hint).clicked() {
-            actions.push(Action::TogglePause);
-        }
-        bottom.add_space(4.0);
-        let clock = if duration > 0.0 {
-            format!("{} / {}", t::format_clock(snapshot.position), t::format_clock(duration))
-        } else {
-            t::format_clock(snapshot.position)
-        };
-        t::steady_text(&mut bottom, &clock, t::medium(12.0), t::ON_MEDIA);
-        bottom.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            let volume = self.player.volume();
-            let muted = self.player.muted;
-            if rect.width() >= 320.0 {
-                let shown = if muted { 0.0 } else { volume as f32 / 130.0 };
-                let (slider, _, target) = t::progress(ui, 72.0, shown, 3.0, t::ON_MEDIA);
-                slider.on_hover_text(format!("Volume {volume}% (Up / Down)"));
-                if let Some(target) = target {
-                    actions.push(Action::Volume((target * 130.0).round() as i32));
-                }
-            }
-            let (icon, hint) = if muted {
-                (t::Icon::VolumeMuted, "Unmute (M)")
-            } else {
-                (t::Icon::Volume, "Mute (M)")
-            };
-            if t::player_icon_button(ui, icon, 32.0).on_hover_text(hint).clicked() {
-                actions.push(Action::ToggleMute);
-            }
-        });
     }
 
     /// UNLISTD_SHOT for the pop-out window: read its picture back from its
     /// own drawing, then close the app the way the main capture does.
-    fn capture_pop_out(&mut self, ctx: &egui::Context) {
+    fn finish_pop_out_capture(&mut self, ctx: &egui::Context) {
         let Some(slot) = self.away.popout.capture.clone() else {
             return;
         };
@@ -793,21 +684,7 @@ impl App {
             eprintln!("saved pop-out screenshot to {}", path.display());
             self.away.popout.capture = None;
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
-            return;
         }
-        // Drawn last, in the top layer, so the read-back holds everything else.
-        let callback = egui_glow::CallbackFn::new(move |info, painter| {
-            let image = painter.read_screen_rgba(info.screen_size_px);
-            if let Ok(mut slot) = slot.lock() {
-                *slot = Some(image);
-            }
-        });
-        ctx.layer_painter(egui::LayerId::new(egui::Order::Debug, egui::Id::new("popout-capture")))
-            .add(egui::PaintCallback {
-                rect: ctx.screen_rect(),
-                callback: Arc::new(callback),
-            });
-        ctx.request_repaint();
     }
 
     /// Ask for a capture of the pop-out window once it is open. Returns
@@ -825,44 +702,8 @@ impl App {
     /// Space or K, J, L, the arrows and M, as on the watch page. The pop-out
     /// window takes them too, with its own keyboard input.
     pub(super) fn transport_keys(&mut self, ctx: &egui::Context) {
-        let (toggle, j, l, left, right, up, down, m) = ctx.input(|input| {
-            (
-                input.key_pressed(egui::Key::Space) || input.key_pressed(egui::Key::K),
-                input.key_pressed(egui::Key::J),
-                input.key_pressed(egui::Key::L),
-                input.key_pressed(egui::Key::ArrowLeft),
-                input.key_pressed(egui::Key::ArrowRight),
-                input.key_pressed(egui::Key::ArrowUp),
-                input.key_pressed(egui::Key::ArrowDown),
-                input.key_pressed(egui::Key::M),
-            )
-        });
-        if toggle {
-            self.player.toggle_pause();
-        }
-        let snapshot = self.player.snapshot();
-        let duration = snapshot.duration.max(0.0);
-        let limit = if duration > 0.0 { duration } else { f64::MAX };
-        if j {
-            self.player.seek_to((snapshot.position - 10.0).max(0.0));
-        }
-        if l {
-            self.player.seek_to((snapshot.position + 10.0).min(limit));
-        }
-        if left {
-            self.player.seek_to((snapshot.position - 5.0).max(0.0));
-        }
-        if right {
-            self.player.seek_to((snapshot.position + 5.0).min(limit));
-        }
-        if up {
-            self.set_volume(self.player.volume() + 5);
-        }
-        if down {
-            self.set_volume(self.player.volume() - 5);
-        }
-        if m {
-            self.set_muted(!self.player.muted);
+        for action in transport_actions(ctx, self.player.volume()) {
+            self.act(action);
         }
     }
 
@@ -892,7 +733,7 @@ impl App {
         // A child, so the button does not move the page's own layout.
         let clicked = t::button_at(ui, button, t::Kind::Accent, "Bring it back", 13.0).clicked();
         if clicked {
-            self.away.detached = Detached::Follow;
+            self.bring_back(false);
         }
     }
 
@@ -1002,12 +843,9 @@ impl App {
             return;
         }
         let mut choice = self.away.picture;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = t::SPACE_1;
+        ui.horizontal_wrapped(|ui| {
             for option in AwayPicture::ALL {
-                if t::chip(ui, choice == option, option.label(), 13.0, 30.0).clicked() {
-                    choice = option;
-                }
+                ui.radio_value(&mut choice, option, option.label());
             }
         });
         if choice != self.away.picture {
@@ -1133,6 +971,281 @@ fn scrim(painter: &egui::Painter, rect: Rect, from_top: bool, alpha: u8) {
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(0, 2, 3);
     painter.add(mesh);
+}
+
+fn resize_id(ui: &Ui) -> egui::Id {
+    ui.id().with("video-resize-corner")
+}
+
+fn is_resizing(ui: &Ui) -> bool {
+    ui.ctx().is_being_dragged(resize_id(ui))
+}
+
+/// Project a pointer move onto the 16:9 diagonal so both axes resize together.
+fn resize_corner(ui: &Ui, rect: Rect, cursor: egui::CursorIcon) -> Option<f32> {
+    let grip = ui.interact(rect, resize_id(ui), Sense::drag())
+        .on_hover_cursor(cursor);
+    let color = if grip.hovered() || grip.dragged() { t::ON_MEDIA } else { t::media_line() };
+    let center = rect.center();
+    ui.painter().line_segment([center + Vec2::new(-2.0, 2.0), center + Vec2::new(2.0, -2.0)], Stroke::new(1.5_f32, color));
+    let slope = 9.0 / 16.0;
+    let delta = grip.drag_delta();
+    grip.dragged().then_some((delta.x + slope * delta.y) / (1.0 + slope * slope))
+}
+
+impl PopOutView {
+    fn show(&self, ctx: &egui::Context) {
+        if ctx.input(|input| input.viewport().close_requested()) {
+            self.send(ctx, Action::BringBack { focus_app: false });
+            return;
+        }
+        let (outer, inner, fullscreen, monitor, moved) = ctx.input(|input| {
+            let viewport = input.viewport();
+            (viewport.outer_rect, viewport.inner_rect, viewport.fullscreen.unwrap_or(false),
+                viewport.monitor_size, input.pointer.delta() != Vec2::ZERO)
+        });
+        if fullscreen && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+        let recent = if let Ok(mut state) = self.state.lock() {
+            if let (false, Some(outer), Some(inner)) = (fullscreen, outer, inner) {
+                state.seen = Some(Rect::from_min_size(outer.min, inner.size()));
+            }
+            if moved {
+                state.pointer_moved = Some(Instant::now());
+            }
+            state.pointer_moved.is_some_and(|at| at.elapsed() < CONTROLS_LINGER)
+        } else {
+            false
+        };
+        let snapshot = self.surface.as_ref().map_or_else(Default::default, crate::embed::Surface::snapshot);
+        let mut actions = if ctx.wants_keyboard_input() {
+            Vec::new()
+        } else {
+            transport_actions(ctx, self.volume)
+        };
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(t::scrim(255)))
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let surface = ui.interact(rect, egui::Id::new("popout-surface"), Sense::click_and_drag());
+                if snapshot.started {
+                    if let Some(video) = &self.surface {
+                        video.paint(ui, rect, 0.0, is_resizing(ui));
+                    }
+                } else {
+                    let width = rect.width().min(rect.height() * 16.0 / 9.0);
+                    let poster = Rect::from_center_size(rect.center(), Vec2::new(width, width * 9.0 / 16.0));
+                    if let Some(texture) = &self.poster {
+                        egui::Image::from_texture(egui::load::SizedTexture::from_handle(texture))
+                            .corner_radius(CornerRadius::same(t::RADIUS_CARD))
+                            .paint_at(ui, poster);
+                    } else {
+                        t::placeholder_thumbnail(ui.painter(), poster);
+                    }
+                }
+                if self.borderless && surface.drag_started_by(egui::PointerButton::Primary) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if surface.double_clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
+                }
+                self.pop_out_controls(ui, rect, snapshot, &mut actions, recent);
+                if !fullscreen {
+                    let grip = Rect::from_min_max(rect.max - Vec2::splat(16.0), rect.max);
+                    let delta = resize_corner(ui, grip, egui::CursorIcon::ResizeSouthEast);
+                    let width = self.state.lock().ok().and_then(|mut state| {
+                        state.resize_width = delta.map(|delta| {
+                            let limit = monitor.map_or(1920.0, |size| size.x.min(size.y * 16.0 / 9.0)).max(240.0);
+                            (state.resize_width.unwrap_or(rect.width()) + delta).clamp(240.0, limit)
+                        });
+                        state.resize_width
+                    });
+                    if let Some(width) = width {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(width, width * 9.0 / 16.0)));
+                    }
+                }
+            });
+        for action in actions {
+            self.send(ctx, action);
+        }
+        if recent {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        if let Some(slot) = &self.capture {
+            let slot = Arc::clone(slot);
+            let repaint = ctx.clone();
+            let callback = egui_glow::CallbackFn::new(move |info, painter| {
+                if let Ok(mut slot) = slot.lock() {
+                    *slot = Some(painter.read_screen_rgba(info.screen_size_px));
+                }
+                repaint.request_repaint_of(egui::ViewportId::ROOT);
+            });
+            ctx.layer_painter(egui::LayerId::new(egui::Order::Debug, egui::Id::new("popout-capture")))
+                .add(egui::PaintCallback { rect: ctx.screen_rect(), callback: Arc::new(callback) });
+        }
+    }
+
+    fn send(&self, ctx: &egui::Context, action: Action) {
+        if self.tx.send(Msg::PopOutAction(Arc::clone(&self.video_id), action)).is_ok() {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
+
+    fn pop_out_controls(
+        &self,
+        ui: &mut Ui,
+        rect: Rect,
+        snapshot: crate::embed::Snapshot,
+        actions: &mut Vec<Action>,
+        recent: bool,
+    ) {
+        let pointer_in = ui.rect_contains_pointer(rect);
+        let show = self.force_controls
+            || snapshot.paused
+            || !snapshot.started
+            || (pointer_in && recent);
+        let alpha = ui
+            .ctx()
+            .animate_bool_with_time(egui::Id::new("popout-controls"), show, 0.15);
+        if alpha <= 0.004 {
+            return;
+        }
+        let top_band = Rect::from_min_max(rect.min, egui::pos2(rect.right(), rect.top() + 64.0));
+        let bottom_band = Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 84.0), rect.max);
+        scrim(ui.painter(), top_band, true, (170.0 * alpha) as u8);
+        scrim(ui.painter(), bottom_band, false, (190.0 * alpha) as u8);
+        let mut controls = ui.new_child(egui::UiBuilder::new().id_salt("popout-controls").max_rect(rect));
+        controls.set_opacity(alpha);
+
+        // Top right: pin, back to the app, close.
+        let size = 30.0;
+        let inset = 10.0;
+        let close = Rect::from_min_size(
+            egui::pos2(rect.right() - inset - size, rect.top() + inset),
+            Vec2::splat(size),
+        );
+        let back = close.translate(Vec2::new(-(size + 6.0), 0.0));
+        let pin = back.translate(Vec2::new(-(size + 6.0), 0.0));
+        if overlay_button(&controls, close, "popout-close", t::Icon::Close, "Close the pop-out window").clicked() {
+            actions.push(Action::BringBack { focus_app: false });
+        }
+        if overlay_button(&controls, back, "popout-back", t::Icon::PopIn, "Back to the app").clicked() {
+            actions.push(Action::BringBack { focus_app: true });
+        }
+        let pin_hint = if self.pinned { "Kept on top. Click to stop" } else { "Keep on top" };
+        if toggle_button(&controls, pin, "popout-pin", t::Icon::Pin, self.pinned, pin_hint).clicked() {
+            actions.push(Action::TogglePin);
+        }
+
+        // Top left: the title, up to the buttons.
+        {
+            let width = (pin.left() - rect.left() - 2.0 * inset).max(0.0);
+            if width > 40.0 {
+                let galley = elided(controls.painter(), &self.title, t::semibold(13.0), t::ON_MEDIA, width);
+                let top = rect.top() + inset + (size - galley.size().y) * 0.5;
+                controls.painter().galley(egui::pos2(rect.left() + 14.0, top), galley, t::ON_MEDIA);
+            }
+        }
+
+        // Middle: play and pause.
+        if rect.height() >= 150.0 {
+            let play = Rect::from_center_size(rect.center(), Vec2::splat(48.0));
+            let mut center = controls.new_child(egui::UiBuilder::new().max_rect(play));
+            let (icon, hint) = transport_icon(snapshot.paused);
+            if t::player_primary_button(&mut center, icon, 48.0).on_hover_text(hint).clicked() {
+                actions.push(Action::TogglePause);
+            }
+        }
+
+        // Bottom: the seek bar, then the time and the volume.
+        let duration = if self.live {
+            0.0
+        } else {
+            snapshot.duration.max(0.0)
+        };
+        let bar = Rect::from_min_max(
+            egui::pos2(rect.left() + 14.0, rect.bottom() - 66.0),
+            egui::pos2(rect.right() - 14.0, rect.bottom() - 42.0),
+        );
+        let mut seek = controls.new_child(egui::UiBuilder::new().max_rect(bar));
+        let fraction = if duration > 0.0 { (snapshot.position / duration) as f32 } else { 0.0 };
+        let (_, _, target) = t::progress(&mut seek, bar.width(), fraction, 4.0, t::accent());
+        if let (Some(target), true) = (target, duration > 0.0) {
+            actions.push(Action::SeekTo(target as f64 * duration));
+        }
+
+        let row = Rect::from_min_max(
+            egui::pos2(rect.left() + 10.0, rect.bottom() - 44.0),
+            egui::pos2(rect.right() - 10.0, rect.bottom() - 8.0),
+        );
+        let mut bottom = controls.new_child(
+            egui::UiBuilder::new()
+                .max_rect(row)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        bottom.spacing_mut().item_spacing.x = 4.0;
+        let (icon, hint) = transport_icon(snapshot.paused);
+        if rect.height() < 150.0 && t::player_icon_button(&mut bottom, icon, 32.0).on_hover_text(hint).clicked() {
+            actions.push(Action::TogglePause);
+        }
+        bottom.add_space(4.0);
+        let clock = if duration > 0.0 {
+            format!("{} / {}", t::format_clock(snapshot.position), t::format_clock(duration))
+        } else {
+            t::format_clock(snapshot.position)
+        };
+        t::steady_text(&mut bottom, &clock, t::medium(12.0), t::ON_MEDIA);
+        bottom.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let volume = self.volume;
+            let muted = self.muted;
+            if rect.width() >= 320.0 {
+                let shown = if muted { 0.0 } else { volume as f32 / 130.0 };
+                let (slider, _, target) = t::progress(ui, 72.0, shown, 3.0, t::ON_MEDIA);
+                slider.on_hover_text(format!("Volume {volume}% (Up / Down)"));
+                if let Some(target) = target {
+                    actions.push(Action::Volume((target * 130.0).round() as i32));
+                }
+            }
+            let (icon, hint) = if muted {
+                (t::Icon::VolumeMuted, "Unmute (M)")
+            } else {
+                (t::Icon::Volume, "Mute (M)")
+            };
+            if t::player_icon_button(ui, icon, 32.0).on_hover_text(hint).clicked() {
+                actions.push(Action::ToggleMute);
+            }
+        });
+    }
+
+}
+
+fn transport_actions(ctx: &egui::Context, volume: i32) -> Vec<Action> {
+    ctx.input(|input| {
+        let mut actions = Vec::new();
+        if input.key_pressed(egui::Key::Space) || input.key_pressed(egui::Key::K) {
+            actions.push(Action::TogglePause);
+        }
+        for (key, change) in [
+            (egui::Key::J, -10.0), (egui::Key::L, 10.0),
+            (egui::Key::ArrowLeft, -5.0), (egui::Key::ArrowRight, 5.0),
+        ] {
+            if input.key_pressed(key) {
+                actions.push(Action::SeekBy(change));
+            }
+        }
+        if input.key_pressed(egui::Key::ArrowUp) {
+            actions.push(Action::Volume(volume + 5));
+        }
+        if input.key_pressed(egui::Key::ArrowDown) {
+            actions.push(Action::Volume(volume - 5));
+        }
+        if input.key_pressed(egui::Key::M) {
+            actions.push(Action::ToggleMute);
+        }
+        actions
+    })
 }
 
 #[cfg(test)]

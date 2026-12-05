@@ -142,3 +142,11 @@ puts the model in the Model field.
 Current models think before they answer and refuse a `temperature`, so none is
 sent to OpenAI, OpenRouter or Groq, and each answer may use up to 8,000 tokens,
 thinking included. Up to 150,000 characters of transcript go with a request.
+
+
+## Light appearance and video windows
+
+Choose **UnlistD Light** under **Settings → Interface → Color theme**.
+Playback uses the single surface selected under **When you browse away from a
+playing video**. Drag the mini player's top-left corner or the pop-out's
+bottom-right corner to resize it at 16:9.

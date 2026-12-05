@@ -13,6 +13,7 @@ mod signin;
 mod sponsor;
 mod stream;
 mod summary;
+mod summary_auth;
 mod sync;
 mod theme;
 mod tools;

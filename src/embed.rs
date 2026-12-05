@@ -66,11 +66,15 @@ struct MpvRenderParam {
     data: *mut c_void,
 }
 
+const MPV_FORMAT_STRING: c_int = 1;
 const MPV_FORMAT_FLAG: c_int = 3;
 const MPV_FORMAT_DOUBLE: c_int = 5;
 
 const MPV_EVENT_END_FILE: c_int = 7;
 const MPV_EVENT_FILE_LOADED: c_int = 8;
+const MPV_EVENT_COMMAND_REPLY: c_int = 5;
+const MPV_EVENT_GET_PROPERTY_REPLY: c_int = 3;
+const MPV_EVENT_PLAYBACK_RESTART: c_int = 21;
 /// What `mpv_wait_event` returns when its wait ran out with nothing to report.
 const MPV_EVENT_NONE: c_int = 0;
 const MPV_EVENT_SHUTDOWN: c_int = 1;
@@ -81,12 +85,13 @@ const RENDER_PARAM_API_TYPE: c_int = 1;
 const RENDER_PARAM_OPENGL_INIT_PARAMS: c_int = 2;
 const RENDER_PARAM_OPENGL_FBO: c_int = 3;
 const RENDER_PARAM_FLIP_Y: c_int = 4;
+const RENDER_PARAM_BLOCK_FOR_TARGET_TIME: c_int = 12;
 
 extern "C" {
     fn mpv_create() -> Handle;
     fn mpv_initialize(ctx: Handle) -> c_int;
     fn mpv_set_option_string(ctx: Handle, name: *const c_char, value: *const c_char) -> c_int;
-    fn mpv_command(ctx: Handle, args: *mut *const c_char) -> c_int;
+    fn mpv_command_async(ctx: Handle, reply_userdata: u64, args: *mut *const c_char) -> c_int;
     fn mpv_observe_property(
         ctx: Handle,
         reply_userdata: u64,
@@ -94,6 +99,12 @@ extern "C" {
         format: c_int,
     ) -> c_int;
     fn mpv_wait_event(ctx: Handle, timeout: f64) -> *mut MpvEvent;
+    fn mpv_get_property_async(
+        ctx: Handle,
+        reply_userdata: u64,
+        name: *const c_char,
+        format: c_int,
+    ) -> c_int;
 
     fn mpv_render_context_create(
         res: *mut RenderCtx,
@@ -102,7 +113,6 @@ extern "C" {
     ) -> c_int;
     fn mpv_render_context_update(ctx: RenderCtx) -> u64;
     fn mpv_render_context_render(ctx: RenderCtx, params: *mut MpvRenderParam) -> c_int;
-    fn mpv_render_context_report_swap(ctx: RenderCtx);
     fn mpv_render_context_set_update_callback(
         ctx: RenderCtx,
         callback: Option<unsafe extern "C" fn(*mut c_void)>,
@@ -341,19 +351,96 @@ struct RenderState {
 struct RenderUpdate {
     ctx: egui::Context,
     pending: AtomicBool,
+    viewport: Mutex<egui::ViewportId>,
 }
 
 unsafe impl Send for RenderState {}
 unsafe impl Sync for RenderState {}
+
+#[derive(Default)]
+struct StartupSeek {
+    next_request: u64,
+    pending: Option<PendingStartup>,
+}
+
+struct PendingStartup {
+    request: u64,
+    accepted: bool,
+    loaded: bool,
+    start: f64,
+    target: Option<f64>,
+    seek_dispatched: Option<Instant>,
+}
+
+impl StartupSeek {
+    fn begin(&mut self, start: f64, preserve_target: bool) -> u64 {
+        let target = if preserve_target {
+            self.pending.take().and_then(|startup| startup.target)
+        } else {
+            None
+        };
+        self.next_request += 1;
+        self.pending = Some(PendingStartup {
+            request: self.next_request,
+            accepted: false,
+            loaded: false,
+            start,
+            target,
+            seek_dispatched: None,
+        });
+        self.next_request
+    }
+
+    fn reply(&mut self, request: u64, succeeded: bool) {
+        if let Some(startup) = self.pending.as_mut().filter(|startup| startup.request == request) {
+            if succeeded {
+                startup.accepted = true;
+            } else {
+                self.pending = None;
+            }
+        }
+    }
+
+    fn loaded(&mut self) {
+        if let Some(startup) = self.pending.as_mut().filter(|startup| startup.accepted) {
+            startup.loaded = true;
+        }
+    }
+
+    fn restart(&mut self, now: Instant) -> Option<(u64, f64)> {
+        let startup = self.pending.as_mut().filter(|startup| startup.loaded)?;
+        if let Some(target) = startup.target.take() {
+            // Keep automatic skipping suspended until this seek restarts too.
+            startup.start = target;
+            startup.seek_dispatched = Some(now);
+            Some((startup.request, target))
+        } else {
+            self.pending = None;
+            None
+        }
+    }
+
+    /// A command reply only confirms queueing. A demuxer can drop the seek
+    /// without emitting another playback restart, so the startup hold is bounded.
+    fn expire_seek(&mut self, now: Instant) -> Option<PendingStartup> {
+        let sent = self.pending.as_ref()?.seek_dispatched?;
+        if now.saturating_duration_since(sent) >= Duration::from_secs(5) {
+            self.pending.take()
+        } else {
+            None
+        }
+    }
+
+}
 
 struct Inner {
     mpv: Handle,
     render: Mutex<RenderState>,
     frame_ready: AtomicBool,
     snapshot: Mutex<Snapshot>,
-    pending_audio: Mutex<Option<String>>,
-    resume: Mutex<Option<f64>>,
-    fallback: Mutex<Option<String>>,
+    active_decoder: Mutex<Option<&'static str>>,
+    fallback: Mutex<Option<(String, f64)>>,
+    startup_seek: Mutex<StartupSeek>,
     error: Mutex<Option<String>>,
     render_update: Arc<RenderUpdate>,
     /// Debounce for the picture-stall detector, which mpv itself cannot report.
@@ -375,18 +462,47 @@ unsafe impl Sync for Inner {}
 
 impl Inner {
     fn command(&self, args: &[&str]) {
+        self.queue_command(0, args);
+    }
+
+    fn queue_command(&self, request: u64, args: &[&str]) -> bool {
         let cstrings: Vec<CString> = args
             .iter()
             .filter_map(|a| CString::new(*a).ok())
             .collect();
         if cstrings.len() != args.len() {
-            return;
+            return false;
         }
         let mut pointers: Vec<*const c_char> = cstrings.iter().map(|c| c.as_ptr()).collect();
         pointers.push(ptr::null());
-        unsafe {
-            mpv_command(self.mpv, pointers.as_mut_ptr());
+        // SAFETY: mpv copies the arguments before returning. Queueing the
+        // command avoids waiting for playback on the egui/render thread.
+        let status = unsafe { mpv_command_async(self.mpv, request, pointers.as_mut_ptr()) };
+        if status < 0 {
+            if let Ok(mut error) = self.error.lock() {
+                *error = Some("Could not queue a player command.".into());
+            }
+            self.render_update.ctx.request_repaint();
         }
+        status >= 0
+    }
+
+    fn load_file(&self, video: &str, audio: Option<&str>, start: f64, preserve_seek: bool) {
+        let options = file_options(audio, start);
+        let Ok(mut seek) = self.startup_seek.lock() else { return };
+        let request = seek.begin(start, preserve_seek);
+        let queued = if options.is_empty() {
+            self.queue_command(request, &["loadfile", video, "replace"])
+        } else {
+            self.queue_command(request, &["loadfile", video, "replace", "-1", &options])
+        };
+        if !queued {
+            seek.reply(request, false);
+        }
+    }
+
+    fn seek(&self, target: f64) {
+        self.command(&["seek", &target.to_string(), "absolute"]);
     }
 
     fn set_option(&self, name: &str, value: &str) {
@@ -397,6 +513,20 @@ impl Inner {
             mpv_set_option_string(self.mpv, name.as_ptr(), value.as_ptr());
         }
     }
+}
+
+/// Apply startup options before demuxing or starting the playback clock.
+fn file_options(audio: Option<&str>, start: f64) -> String {
+    let mut options = Vec::with_capacity(2);
+    if start.is_finite() && start > 0.0 {
+        options.push(format!("start={start}"));
+    }
+    if let Some(audio) = audio {
+        // mpv's length-prefixed syntax keeps commas in URLs out of the
+        // per-file option separator. The append form accepts one URL.
+        options.push(format!("audio-files-append=%{}%{audio}", audio.len()));
+    }
+    options.join(",")
 }
 
 // ------------------------------------------------------------------ player
@@ -529,22 +659,13 @@ impl Player {
         if let Ok(mut stalled) = inner.stalled_at.lock() {
             *stalled = None;
         }
-        if let Ok(mut resume) = inner.resume.lock() {
-            // Any point past the start: the app has already decided whether a
-            // stored resume point is worth using, and a seek or timestamp in
-            // the first seconds is meant exactly.
-            *resume = if start_at > 0.0 { Some(start_at) } else { None };
-        }
-        if let Ok(mut pending) = inner.pending_audio.lock() {
-            *pending = audio.map(str::to_string);
-        }
         if let Ok(mut fallback) = inner.fallback.lock() {
-            *fallback = Some(format!("https://www.youtube.com/watch?v={video_id}"));
+            *fallback = Some((format!("https://www.youtube.com/watch?v={video_id}"), start_at));
         }
         let speed = self.speed.to_string();
         inner.command(&["set", "speed", &speed]);
         inner.command(&["set", "mute", if self.muted { "yes" } else { "no" }]);
-        inner.command(&["loadfile", video, "replace"]);
+        inner.load_file(video, audio, start_at, false);
     }
 
     pub fn toggle_pause(&mut self) {
@@ -567,10 +688,20 @@ impl Player {
         }
     }
 
+    pub fn startup_position(&self) -> Option<f64> {
+        let startup = self.inner.as_ref()?.startup_seek.lock().ok()?;
+        startup.pending.as_ref().map(|pending| pending.target.unwrap_or(pending.start))
+    }
+
     pub fn seek_to(&mut self, seconds: f64) {
         if let Some(inner) = &self.inner {
-            let target = format!("{seconds}");
-            inner.command(&["seek", &target, "absolute"]);
+            if let Ok(mut seek) = inner.startup_seek.lock() {
+                if let Some(startup) = seek.pending.as_mut() {
+                    startup.target = Some(seconds);
+                } else {
+                    inner.seek(seconds);
+                }
+            }
         }
     }
 
@@ -597,6 +728,11 @@ impl Player {
         }
     }
 
+    /// The decoder libmpv actually chose for the current stream.
+    pub fn active_decoder(&self) -> Option<&'static str> {
+        self.inner.as_ref()?.active_decoder.lock().ok().and_then(|decoder| *decoder)
+    }
+
     /// Writing `hwdec` while a video plays makes mpv reopen its decoder, so
     /// the setting applies at once.
     pub fn set_hardware_decoding(&mut self, setting: HardwareDecoding) {
@@ -608,7 +744,13 @@ impl Player {
     pub fn stop(&mut self) {
         self.now = None;
         if let Some(inner) = &self.inner {
-            inner.command(&["stop"]);
+            if let Ok(mut fallback) = inner.fallback.lock() {
+                *fallback = None;
+            }
+            if let Ok(mut seek) = inner.startup_seek.lock() {
+                seek.pending = None;
+                inner.command(&["stop"]);
+            }
             inner.frame_ready.store(false, Ordering::Relaxed);
             if let Ok(mut snapshot) = inner.snapshot.lock() {
                 *snapshot = Snapshot::default();
@@ -642,18 +784,45 @@ impl Player {
     /// picture. Must be called from the UI thread; the GL work happens in
     /// egui's paint callback.
     pub fn paint(&self, ui: &egui::Ui, rect: egui::Rect) {
-        self.paint_with_radius(ui, rect, f32::from(crate::theme::RADIUS_CARD));
+        self.paint_surface(ui, rect, f32::from(crate::theme::RADIUS_CARD), false);
     }
 
-    /// Paint the frame with corners of `radius` points. Any window's painter
-    /// can take it: eframe draws every viewport with one OpenGL context, so
-    /// the same frame shows in the pop-out window as in the main one.
-    pub fn paint_with_radius(&self, ui: &egui::Ui, rect: egui::Rect, radius: f32) {
-        let Some(inner) = self.inner.clone() else {
-            return;
-        };
+    pub fn set_video_viewport(&self, viewport: egui::ViewportId) {
+        if let Some(inner) = &self.inner {
+            if let Ok(mut current) = inner.render_update.viewport.lock() {
+                if *current != viewport {
+                    *current = viewport;
+                    drop(current);
+                    inner.render_update.ctx.request_repaint_of(viewport);
+                }
+            }
+        }
+    }
+
+    pub fn surface(&self) -> Option<Surface> {
+        self.inner.as_ref().map(|inner| Surface(Arc::clone(inner)))
+    }
+
+    pub fn paint_surface(&self, ui: &egui::Ui, rect: egui::Rect, radius: f32, resizing: bool) {
+        if let Some(surface) = self.surface() {
+            surface.paint(ui, rect, radius, resizing);
+        }
+    }
+}
+
+/// The render handle used by a deferred egui viewport. Controls stay in App.
+pub struct Surface(Arc<Inner>);
+
+impl Surface {
+    pub fn snapshot(&self) -> Snapshot {
+        self.0.snapshot.lock().map(|state| *state).unwrap_or_default()
+    }
+
+    /// Reuse the current framebuffer while the diagonal resize is in flight.
+    pub fn paint(&self, ui: &egui::Ui, rect: egui::Rect, radius: f32, resizing: bool) {
+        let inner = Arc::clone(&self.0);
         let callback = CallbackFn::new(move |info, painter| {
-            inner.draw(painter.gl(), info, radius);
+            inner.draw(painter.gl(), info, radius, resizing);
         });
         ui.painter().add(egui::PaintCallback {
             rect,
@@ -675,6 +844,8 @@ impl Drop for Player {
 pub enum HardwareDecoding {
     /// The graphics card decodes when it can.
     Auto,
+    Nvidia,
+    Direct3d11,
     /// The processor decodes.
     Off,
 }
@@ -686,6 +857,14 @@ pub enum HardwareDecoding {
 const WINDOWS_DEFAULT: HardwareDecoding = HardwareDecoding::Auto;
 
 impl HardwareDecoding {
+    pub fn choices() -> &'static [Self] {
+        if cfg!(windows) {
+            &[Self::Auto, Self::Nvidia, Self::Direct3d11, Self::Off]
+        } else {
+            &[Self::Auto, Self::Off]
+        }
+    }
+
     /// What a device starts with until the user chooses.
     pub fn platform_default() -> Self {
         if cfg!(target_os = "windows") {
@@ -699,6 +878,8 @@ impl HardwareDecoding {
     pub fn from_setting(value: &str) -> Self {
         match value {
             "auto" => HardwareDecoding::Auto,
+            "nvidia" if cfg!(windows) => HardwareDecoding::Nvidia,
+            "d3d11" if cfg!(windows) => HardwareDecoding::Direct3d11,
             "off" => HardwareDecoding::Off,
             _ => Self::platform_default(),
         }
@@ -707,6 +888,8 @@ impl HardwareDecoding {
     pub fn setting(self) -> &'static str {
         match self {
             HardwareDecoding::Auto => "auto",
+            HardwareDecoding::Nvidia => "nvidia",
+            HardwareDecoding::Direct3d11 => "d3d11",
             HardwareDecoding::Off => "off",
         }
     }
@@ -714,15 +897,43 @@ impl HardwareDecoding {
     pub fn label(self) -> &'static str {
         match self {
             HardwareDecoding::Auto => "Auto",
+            HardwareDecoding::Nvidia => "NVIDIA NVDEC",
+            HardwareDecoding::Direct3d11 => "Direct3D 11",
             HardwareDecoding::Off => "Off",
         }
     }
+}
+
+/// Enumerate GPU brands once. Codec support is negotiated by libmpv per stream.
+pub fn gpu_vendors() -> (bool, bool) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+
+        // SAFETY: DXGI returns owned COM interfaces. Adapter indices are
+        // checked by EnumAdapters1, and enumeration ends at its first error.
+        if let Ok(factory) = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() } {
+            let mut amd = false;
+            let mut nvidia = false;
+            for index in 0.. {
+                let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else { break };
+                if let Ok(description) = unsafe { adapter.GetDesc1() } {
+                    amd |= description.VendorId == 0x1002;
+                    nvidia |= description.VendorId == 0x10de;
+                }
+            }
+            return (amd, nvidia);
+        }
+    }
+    (false, false)
 }
 
 /// mpv's `hwdec` value for a setting on a platform.
 fn hwdec(setting: HardwareDecoding, windows: bool) -> &'static str {
     match setting {
         HardwareDecoding::Off => "no",
+        HardwareDecoding::Nvidia => "nvdec-copy",
+        HardwareDecoding::Direct3d11 => "d3d11va-copy",
         // D3D11VA output into an OpenGL FBO occasionally hands back a black
         // frame, so on Windows the decoded frame is copied back to memory
         // instead of being handed over on the graphics card.
@@ -806,13 +1017,14 @@ impl Inner {
             }),
             frame_ready: AtomicBool::new(false),
             snapshot: Mutex::new(Snapshot::default()),
-            pending_audio: Mutex::new(None),
-            resume: Mutex::new(None),
+            active_decoder: Mutex::new(None),
             fallback: Mutex::new(None),
+            startup_seek: Mutex::new(StartupSeek::default()),
             error: Mutex::new(None),
             render_update: Arc::new(RenderUpdate {
                 ctx,
                 pending: AtomicBool::new(false),
+                viewport: Mutex::new(egui::ViewportId::ROOT),
             }),
             paints: AtomicU64::new(0),
             frames: AtomicU64::new(0),
@@ -843,12 +1055,13 @@ impl Inner {
             (2, "duration"),
             (3, "pause"),
             (4, "eof-reached"),
+            (5, "hwdec-current"),
         ] {
             let Ok(name) = CString::new(name) else { continue };
-            let format = if id == 3 || id == 4 {
-                MPV_FORMAT_FLAG
-            } else {
-                MPV_FORMAT_DOUBLE
+            let format = match id {
+                3 | 4 => MPV_FORMAT_FLAG,
+                5 => MPV_FORMAT_STRING,
+                _ => MPV_FORMAT_DOUBLE,
             };
             unsafe {
                 mpv_observe_property(mpv, id, name.as_ptr(), format);
@@ -857,6 +1070,14 @@ impl Inner {
         let events = Arc::clone(&inner);
         std::thread::spawn(move || events.event_loop());
         Some(inner)
+    }
+
+    fn apply_startup_seek(&self, seek: &mut StartupSeek) {
+        if let Some((request, target)) = seek.restart(Instant::now()) {
+            if !self.queue_command(request, &["seek", &target.to_string(), "absolute"]) {
+                seek.reply(request, false);
+            }
+        }
     }
 
     fn event_loop(self: Arc<Self>) {
@@ -881,22 +1102,49 @@ impl Inner {
                         .to_string();
                     self.on_property(&name, property);
                 }
+                MPV_EVENT_COMMAND_REPLY if event.reply_userdata != 0 => {
+                    if let Ok(mut seek) = self.startup_seek.lock() {
+                        seek.reply(event.reply_userdata, event.error >= 0);
+                    }
+                }
+                MPV_EVENT_PLAYBACK_RESTART => {
+                    if let Ok(mut seek) = self.startup_seek.lock() {
+                        let completed = seek.pending.as_ref().filter(|startup| {
+                            startup.seek_dispatched.is_some() && startup.target.is_none()
+                        });
+                        if let Some(startup) = completed {
+                            let request = startup.request;
+                            // SAFETY: mpv receives a valid handle and static property name.
+                            // Query after restart so the UI never skips using the old clock.
+                            let queued = unsafe {
+                                mpv_get_property_async(self.mpv, request, c"time-pos".as_ptr(), MPV_FORMAT_DOUBLE)
+                            };
+                            if queued < 0 {
+                                seek.reply(request, false);
+                            }
+                        } else {
+                            self.apply_startup_seek(&mut seek);
+                        }
+                    }
+                }
+                MPV_EVENT_GET_PROPERTY_REPLY if event.reply_userdata != 0 => {
+                    if let Ok(mut seek) = self.startup_seek.lock() {
+                        if seek.pending.as_ref().is_some_and(|startup| startup.request == event.reply_userdata) {
+                            if event.error >= 0 && !event.data.is_null() {
+                                // SAFETY: libmpv supplies an event property until the next wait.
+                                let property = unsafe { &*event.data.cast::<MpvEventProperty>() };
+                                self.on_property("time-pos", property);
+                            }
+                            self.apply_startup_seek(&mut seek);
+                        }
+                    }
+                }
                 MPV_EVENT_FILE_LOADED => {
+                    if let Ok(mut seek) = self.startup_seek.lock() {
+                        seek.loaded();
+                    }
                     if let Ok(mut snapshot) = self.snapshot.lock() {
                         snapshot.started = false;
-                    }
-                    let audio = self
-                        .pending_audio
-                        .lock()
-                        .ok()
-                        .and_then(|mut slot| slot.take());
-                    if let Some(audio) = audio {
-                        self.command(&["audio-add", &audio, "select"]);
-                    }
-                    if let Some(target) = self.resume.lock().ok().and_then(|mut slot| slot.take())
-                    {
-                        let value = format!("{target}");
-                        self.command(&["seek", &value, "absolute"]);
                     }
                     if let Ok(mut slot) = self.fallback.lock() {
                         *slot = None;
@@ -911,10 +1159,9 @@ impl Inner {
                     // 4 = error. Only then fall back to letting mpv resolve the
                     // watch URL itself; a normal EOF must not restart the video.
                     if reason == 4 {
-                        let _ = self.pending_audio.lock().map(|mut slot| slot.take());
                         let fallback = self.fallback.lock().ok().and_then(|mut slot| slot.take());
-                        if let Some(url) = fallback {
-                            self.command(&["loadfile", &url, "replace"]);
+                        if let Some((url, start)) = fallback {
+                            self.load_file(&url, None, start, true);
                         } else if let Ok(mut snapshot) = self.snapshot.lock() {
                             snapshot.ended = true;
                         }
@@ -927,11 +1174,30 @@ impl Inner {
                 MPV_EVENT_SHUTDOWN => return,
                 _ => {}
             }
+            if let Ok(mut seek) = self.startup_seek.lock() {
+                if let Some(expired) = seek.expire_seek(Instant::now()) {
+                    if let Some(target) = expired.target {
+                        self.seek(target);
+                    }
+                    self.render_update.ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
+            }
             // The wait times out five times a second with nothing to say;
             // drawing the window for each of those kept a still page
             // repainting forever.
-            if event.event_id != MPV_EVENT_NONE {
-                self.render_update.ctx.request_repaint();
+            if !matches!(event.event_id, MPV_EVENT_NONE | MPV_EVENT_COMMAND_REPLY) {
+                let viewport = self.render_update.viewport.lock().map(|id| *id).unwrap_or(egui::ViewportId::ROOT);
+                let ctx = &self.render_update.ctx;
+                ctx.request_repaint_of(viewport);
+                if viewport != egui::ViewportId::ROOT {
+                    // Video frames wake the pop-out. The main window only
+                    // needs occasional progress ticks and immediate lifecycle updates.
+                    if event.event_id == MPV_EVENT_PROPERTY_CHANGE {
+                        ctx.request_repaint_after_for(Duration::from_millis(100), egui::ViewportId::ROOT);
+                    } else {
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                }
             }
             // Once a second, not after every event: between two events the
             // clock has not moved and the window may not have drawn yet, and
@@ -987,23 +1253,35 @@ impl Inner {
             return;
         };
         eprintln!("embed: reopening the same stream at {position:.1}s");
-        if let Ok(mut resume) = self.resume.lock() {
-            *resume = Some(position.max(0.0));
-        }
-        if let Ok(mut audio) = self.pending_audio.lock() {
-            *audio = media.audio.clone();
-        }
         if let Ok(mut fallback) = self.fallback.lock() {
-            *fallback = Some(format!(
-                "https://www.youtube.com/watch?v={}",
-                media.video_id
-            ));
+            *fallback = Some((format!("https://www.youtube.com/watch?v={}", media.video_id), position));
         }
-        self.command(&["loadfile", &media.video, "replace"]);
+        self.load_file(&media.video, media.audio.as_deref(), position, false);
     }
 
     fn on_property(&self, name: &str, property: &MpvEventProperty) {
         if property.data.is_null() {
+            return;
+        }
+        if name == "hwdec-current" && property.format == MPV_FORMAT_STRING {
+            // SAFETY: A non-null MPV_FORMAT_STRING property points to a
+            // C-string pointer owned by this event until the next wait.
+            let value = unsafe { *property.data.cast::<*const c_char>() };
+            if let Ok(mut decoder) = self.active_decoder.lock() {
+                *decoder = if value.is_null() {
+                    None
+                } else {
+                    // SAFETY: The string is NUL-terminated by libmpv.
+                    let value = unsafe { CStr::from_ptr(value) }.to_bytes();
+                    match value {
+                        b"no" => Some("Software"),
+                        b"nvdec" | b"nvdec-copy" => Some("NVIDIA NVDEC"),
+                        b"d3d11va" | b"d3d11va-copy" => Some("Direct3D 11"),
+                        b"videotoolbox" | b"videotoolbox-copy" => Some("VideoToolbox"),
+                        _ => None,
+                    }
+                };
+            }
             return;
         }
         let Ok(mut snapshot) = self.snapshot.lock() else {
@@ -1032,7 +1310,7 @@ impl Inner {
         }
     }
 
-    fn draw(&self, gl: &Arc<glow::Context>, info: egui::PaintCallbackInfo, radius: f32) {
+    fn draw(&self, gl: &Arc<glow::Context>, info: egui::PaintCallbackInfo, radius: f32, resizing: bool) {
         // Render the whole video even when scrolling clips part of it. Using
         // the clipped viewport here shrank the render target and made the
         // picture look cut off as it moved behind the scroll edge.
@@ -1046,7 +1324,6 @@ impl Inner {
         if width <= 0 || height <= 0 {
             return;
         }
-        let (target_width, target_height) = render_target_size(info.viewport, ppp);
         let clip_rect = info.clip_rect.intersect(info.viewport);
         let clip_left = (clip_rect.min.x * ppp).round() as i32;
         let clip_top = (clip_rect.min.y * ppp).round() as i32;
@@ -1088,6 +1365,11 @@ impl Inner {
 
         // Reuse the last texture when egui repaints between video frames.
         // A size change still needs a fresh render, including while paused.
+        let (target_width, target_height) = if resizing && state.gl.fbo.is_some() {
+            state.gl.size
+        } else {
+            render_target_size(info.viewport, ppp)
+        };
         let resized = state.gl.size != (target_width, target_height);
         if fresh || resized || notified {
             if !unsafe { prepare(gl, &mut state.gl, target_width, target_height) } {
@@ -1102,6 +1384,7 @@ impl Inner {
                 internal_format: 0,
             };
             let mut flip: c_int = 1;
+            let mut block_for_target_time: c_int = 0;
             let mut params = [
                 MpvRenderParam {
                     type_: RENDER_PARAM_OPENGL_FBO,
@@ -1110,6 +1393,12 @@ impl Inner {
                 MpvRenderParam {
                     type_: RENDER_PARAM_FLIP_Y,
                     data: &mut flip as *mut _ as *mut c_void,
+                },
+                // egui presents this texture itself. Waiting for mpv's target
+                // time here would block input and every other viewport.
+                MpvRenderParam {
+                    type_: RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                    data: (&mut block_for_target_time as *mut c_int).cast(),
                 },
                 MpvRenderParam {
                     type_: RENDER_PARAM_INVALID,
@@ -1140,8 +1429,8 @@ impl Inner {
         };
 
         unsafe {
-            mpv_render_context_report_swap(state.ctx);
-
+            // eframe owns presentation. The paint callback has no actual
+            // swap time to report to mpv.
             // mpv leaves its own viewport behind; put ours back or the frame
             // gets composited in the bottom-left corner of the window.
             gl.viewport(
@@ -1209,7 +1498,8 @@ unsafe extern "C" fn on_render_update(data: *mut c_void) {
     // SAFETY: set_update_callback gives mpv a retained Arc to this state.
     let update = unsafe { &*data.cast::<RenderUpdate>() };
     update.pending.store(true, Ordering::Release);
-    update.ctx.request_repaint();
+    let viewport = update.viewport.lock().map(|id| *id).unwrap_or(egui::ViewportId::ROOT);
+    update.ctx.request_repaint_of(viewport);
 }
 
 unsafe fn create_render_context(mpv: Handle) -> RenderCtx {
@@ -1419,6 +1709,55 @@ unsafe fn compile_program(gl: &glow::Context) -> Option<glow::Program> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_deferred_seek_without_restart_releases_startup_and_keeps_a_later_target() {
+        let mut seek = StartupSeek::default();
+        let request = seek.begin(12.0, false);
+        seek.reply(request, true);
+        seek.loaded();
+        seek.pending.as_mut().unwrap().target = Some(40.0);
+        let now = Instant::now();
+        assert_eq!(seek.restart(now), Some((request, 40.0)));
+        seek.reply(request, true);
+        seek.pending.as_mut().unwrap().target = Some(15.0);
+
+        assert!(seek.expire_seek(now + Duration::from_secs(4)).is_none());
+        assert_eq!(seek.expire_seek(now + Duration::from_secs(5)).unwrap().target, Some(15.0));
+        assert!(seek.pending.is_none());
+    }
+
+    #[test]
+    fn latest_chapter_seek_waits_for_the_active_load_to_restart() {
+        let mut seek = StartupSeek::default();
+        let previous = seek.begin(12.0, false);
+        let current = seek.begin(12.0, false);
+        seek.pending.as_mut().unwrap().target = Some(13.0);
+        seek.pending.as_mut().unwrap().target = Some(15.0);
+
+        seek.reply(previous, true);
+        seek.loaded();
+        assert_eq!(seek.restart(Instant::now()), None);
+        seek.reply(current, true);
+        assert_eq!(seek.restart(Instant::now()), None);
+        seek.loaded();
+        assert_eq!(seek.restart(Instant::now()), Some((current, 15.0)));
+        assert!(seek.pending.is_some(), "automatic skips wait for the explicit seek");
+        assert_eq!(seek.restart(Instant::now()), None);
+    }
+
+
+    #[test]
+    fn separate_audio_and_resume_are_options_on_the_same_load() {
+        let audio = "https://example.test/audio?tag=a,b";
+        assert_eq!(
+            file_options(Some(audio), 12.0),
+            format!("start=12,audio-files-append=%{}%{audio}", audio.len())
+        );
+        assert_eq!(file_options(None, 12.0), "start=12");
+        assert!(file_options(None, 0.0).is_empty());
+    }
+
     use super::*;
 
     #[test]

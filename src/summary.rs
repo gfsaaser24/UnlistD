@@ -147,6 +147,37 @@ impl Provider {
         }
     }
 
+    pub fn effort_setting(self) -> &'static str {
+        match self {
+            Self::OpenAi => "ai_openai_effort",
+            Self::OpenRouter => "ai_openrouter_effort",
+            Self::Groq => "ai_groq_effort",
+            Self::Custom => "ai_custom_effort",
+        }
+    }
+
+    /// Accepted wire values for a provider, with model-specific limits for Groq.
+    pub fn efforts(self, model: &str) -> &'static [&'static str] {
+        match self {
+            Self::OpenAi if ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol"]
+                .iter().any(|family| model == *family || model.strip_prefix(family).is_some_and(|suffix| suffix.starts_with('-'))) =>
+                &["low", "medium", "high", "xhigh"],
+            Self::OpenAi if ["gpt-6-luna", "gpt-6.1-terra", "gpt-6-sol"]
+                .iter().any(|family| model == *family || model.strip_prefix(family).is_some_and(|suffix| suffix.starts_with('-'))) =>
+                &["none", "low", "medium", "high", "xhigh", "max"],
+            Self::OpenAi if matches!(model, "gpt-5.4" | "gpt-5.4-2026-03-05" | "gpt-5.4-mini") || model.starts_with("gpt-5.4-mini-") =>
+                &["none", "low", "medium", "high", "xhigh"],
+            Self::OpenAi | Self::OpenRouter => &[],
+            Self::Groq => match model {
+                "openai/gpt-oss-20b" | "openai/gpt-oss-120b" => &["low", "medium", "high"],
+                "qwen/qwen3.8-27b" => &["none", "low", "medium", "high"],
+                "meta-models/muse-spark-open" => &["low", "medium", "high", "xhigh"],
+                _ => &[],
+            },
+            Self::Custom => &[],
+        }
+    }
+
     /// The request field that caps the answer's length. The three named
     /// providers document `max_tokens` as deprecated; a custom endpoint may
     /// be an older local server that knows only that one.
@@ -211,16 +242,27 @@ pub fn migrate_settings(conn: &Connection) -> rusqlite::Result<()> {
     db::set_setting(conn, PROVIDER_SETTING, openai.id())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SummaryConfig {
     pub provider: Provider,
     /// The address of a `Custom` provider; the others have their own.
     pub endpoint: String,
     pub model: String,
     pub key: String,
+    pub effort: String,
+    pub router_efforts: Option<Vec<String>>,
+    pub chatgpt: Option<std::sync::Arc<crate::summary_auth::ChatGptSession>>,
 }
 
 impl SummaryConfig {
+    fn supports_effort(&self) -> bool {
+        if self.provider == Provider::OpenRouter {
+            self.router_efforts.as_ref().is_some_and(|efforts| efforts.contains(&self.effort))
+        } else {
+            self.provider.efforts(&self.model).contains(&self.effort.as_str())
+        }
+    }
+
     /// The address requests go to, without a trailing slash.
     fn base(&self) -> &str {
         self.provider.endpoint().unwrap_or(&self.endpoint).trim().trim_end_matches('/')
@@ -377,6 +419,16 @@ fn request_body(config: &SummaryConfig, messages: Value, max_tokens: u32) -> Val
     if config.provider == Provider::Custom {
         body["temperature"] = 0.3.into();
     }
+    if config.supports_effort() {
+        match config.provider {
+            Provider::OpenAi | Provider::Groq => body["reasoning_effort"] = config.effort.as_str().into(),
+            Provider::OpenRouter => {
+                body["reasoning"] = serde_json::json!({ "effort": config.effort });
+                body["provider"] = serde_json::json!({ "require_parameters": true });
+            }
+            Provider::Custom => {}
+        }
+    }
     body[config.provider.token_limit_field()] = max_tokens.into();
     body
 }
@@ -417,6 +469,12 @@ fn clip_line(text: &str, max: usize) -> String {
     cut
 }
 
+/// Routing suffixes are request options, while catalog variants have their own metadata.
+pub fn router_catalog_id(model: &str) -> String {
+    model.split(':').filter(|part| !matches!(*part, "nitro" | "floor" | "exacto" | "online"))
+        .collect::<Vec<_>>().join(":")
+}
+
 async fn complete(
     config: &SummaryConfig,
     messages: Value,
@@ -432,6 +490,38 @@ async fn complete(
         .connect_timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?;
+    if let Some(session) = &config.chatgpt {
+        let key = session.access_token().await?;
+        let body = chatgpt_request(config, messages);
+        let response = client
+            .post("https://api.openai.com/v1/responses")
+            .bearer_auth(key)
+            .json(&body)
+            .send().await.map_err(|_| "Could not reach ChatGPT.")?;
+        let status = response.status();
+        let text = response.text().await.map_err(|_| "Could not read the ChatGPT response.")?;
+        if !status.is_success() {
+            return Err(failure(status.as_u16(), &text));
+        }
+        return chatgpt_answer(&text);
+    }
+
+    // A configured effort must work even before the model picker is opened.
+    let resolved;
+    let config = if config.provider == Provider::OpenRouter
+        && !config.effort.is_empty() && config.router_efforts.is_none()
+    {
+        let mut configured = config.clone();
+        let catalog_id = router_catalog_id(&config.model);
+        configured.router_efforts = list_models(config).await.ok()
+            .and_then(|models| models.into_iter().find(|model| model.id == catalog_id))
+            .map(|model| model.reasoning_efforts);
+        resolved = configured;
+        &resolved
+    } else {
+        config
+    };
+
     let send = |max_tokens: u32| {
         client
             .post(format!("{endpoint}/chat/completions"))
@@ -461,6 +551,43 @@ async fn complete(
     let value: Value = serde_json::from_str(&text)
         .map_err(|_| "The AI endpoint returned a non-JSON response.".to_string())?;
     answer(&value)
+}
+
+fn chatgpt_request(config: &SummaryConfig, mut messages: Value) -> Value {
+    if let Some(messages) = messages.as_array_mut() {
+        for message in messages {
+            if message["role"] == "system" {
+                message["role"] = "developer".into();
+            }
+        }
+    }
+    // ChatGPT plan requests require streaming and reject max_output_tokens.
+    let mut body = serde_json::json!({
+        "model": config.model,
+        "input": messages,
+        "stream": true,
+        "store": false,
+    });
+    if config.supports_effort() {
+        body["reasoning"] = serde_json::json!({ "effort": config.effort });
+    }
+    body
+}
+
+fn chatgpt_answer(events: &str) -> Result<String, String> {
+    let mut text = String::new();
+    for line in events.lines().filter_map(|line| line.strip_prefix("data:")) {
+        let Ok(event) = serde_json::from_str::<Value>(line.trim()) else { continue };
+        match event["type"].as_str() {
+            Some("response.output_text.delta") => text.push_str(event["delta"].as_str().unwrap_or_default()),
+            Some("response.completed") if !text.trim().is_empty() => return Ok(text),
+            Some("response.failed" | "response.incomplete" | "error") => {
+                return Err("ChatGPT ended the response before completing it.".into());
+            }
+            _ => {}
+        }
+    }
+    Err("ChatGPT did not return a complete text response.".into())
 }
 
 /// The allowances asked for again, in turn, when a model refuses the larger one.
@@ -499,6 +626,7 @@ pub struct ModelInfo {
     /// The provider's display name, when it has one apart from the id.
     pub name: String,
     pub context: Option<u64>,
+    pub reasoning_efforts: Vec<String>,
     /// US dollars per million tokens in and out, when the provider says.
     pub price: Option<(f64, f64)>,
 }
@@ -510,7 +638,11 @@ pub async fn list_models(config: &SummaryConfig) -> Result<Vec<ModelInfo>, Strin
     if endpoint.is_empty() {
         return Err("Set an API endpoint first.".into());
     }
-    let key = config.key.trim();
+    let session_key = match &config.chatgpt {
+        Some(session) => Some(session.access_token().await?),
+        None => None,
+    };
+    let key = session_key.as_deref().unwrap_or(config.key.trim());
     if key.is_empty() && config.provider != Provider::OpenRouter {
         return Err("Enter an API key first; the list of models needs it.".into());
     }
@@ -535,7 +667,7 @@ pub async fn list_models(config: &SummaryConfig) -> Result<Vec<ModelInfo>, Strin
     }
     let value: Value =
         serde_json::from_str(&text).map_err(|_| "The AI endpoint returned a non-JSON response.".to_string())?;
-    Ok(parse_models(config.provider, &value))
+    Ok(parse_models(config.provider, &value, config.chatgpt.is_some()))
 }
 
 /// Words in the ids of models that do not write text: speech, transcription,
@@ -553,7 +685,32 @@ fn responses_only(id: &str) -> bool {
         || ["codex", "deep-research", "computer-use"].iter().any(|word| id.contains(word))
 }
 
-fn parse_models(provider: Provider, value: &Value) -> Vec<ModelInfo> {
+fn router_efforts(reasoning: &Value) -> Vec<String> {
+    const KNOWN: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+    let Some(efforts) = reasoning.get("supported_efforts") else { return Vec::new() };
+    let mandatory = reasoning["mandatory"] == true;
+    KNOWN.into_iter().filter(|value| {
+        (!mandatory || *value != "none") && (efforts.is_null()
+            || efforts.as_array().is_some_and(|choices| choices.iter().any(|choice| choice == value)))
+    }).map(str::to_string).collect()
+}
+
+fn parse_models(provider: Provider, value: &Value, chatgpt: bool) -> Vec<ModelInfo> {
+    // ChatGPT plan catalogs can use the account-specific models array.
+    // The standard OpenAI endpoint also serves the public data-array format.
+    if let Some(models) = value["models"].as_array().filter(|_| chatgpt) {
+        return models.iter().filter_map(|model| {
+            (model["visibility"] == "list").then_some(())?;
+            Some(ModelInfo {
+                id: model["slug"].as_str()?.to_string(),
+                name: model["display_name"].as_str().unwrap_or_default().to_string(),
+                context: None,
+                reasoning_efforts: Vec::new(),
+                price: None,
+            })
+        }).collect();
+    }
+
     let per_million = |price: &Value| price.as_str().and_then(|price| price.parse::<f64>().ok()).map(|price| price * 1e6);
     let mut models: Vec<ModelInfo> = value["data"]
         .as_array()
@@ -583,7 +740,7 @@ fn parse_models(provider: Provider, value: &Value) -> Vec<ModelInfo> {
                 if NOT_FOR_TEXT.iter().any(|word| lower.contains(word)) {
                     return None;
                 }
-                if provider == Provider::OpenAi && responses_only(&lower) {
+                if provider == Provider::OpenAi && !chatgpt && responses_only(&lower) {
                     return None;
                 }
             }
@@ -594,6 +751,7 @@ fn parse_models(provider: Provider, value: &Value) -> Vec<ModelInfo> {
             Some(ModelInfo {
                 name: model["name"].as_str().filter(|name| *name != id).unwrap_or_default().to_string(),
                 context: model["context_length"].as_u64().or_else(|| model["context_window"].as_u64()),
+                reasoning_efforts: router_efforts(&model["reasoning"]),
                 price,
                 id,
             })
@@ -641,7 +799,148 @@ mod tests {
             endpoint: "http://localhost:8080/v1/".into(),
             model: provider.default_model().into(),
             key: "key".into(),
+            effort: String::new(),
+            router_efforts: None,
+            chatgpt: None,
         }
+    }
+
+    #[test]
+    fn chatgpt_model_picker_accepts_both_catalog_formats() {
+        let catalog = serde_json::json!({"models": [
+            {"slug": "gpt-6.2-sol", "visibility": "list"},
+            {"slug": "hidden-model", "visibility": "hidden"}
+        ]});
+        assert_eq!(parse_models(Provider::OpenAi, &catalog, true)[0].id, "gpt-6.2-sol");
+        assert_eq!(parse_models(Provider::OpenAi, &catalog, true).len(), 1);
+
+        let standard = serde_json::json!({"data": [{"id": "gpt-6.2-pro"}]});
+        assert_eq!(parse_models(Provider::OpenAi, &standard, true)[0].id, "gpt-6.2-pro");
+        assert!(parse_models(Provider::OpenAi, &standard, false).is_empty());
+    }
+
+    #[test]
+    fn selected_model_and_effort_follow_the_provider_request_format() {
+        for provider in [Provider::OpenAi, Provider::OpenRouter, Provider::Groq] {
+            let mut settings = config(provider);
+            settings.model = match provider {
+                Provider::Groq => "openai/gpt-oss-20b",
+                Provider::OpenAi => "gpt-6-luna",
+                _ => "chosen-model",
+            }.into();
+            settings.router_efforts = (provider == Provider::OpenRouter).then(|| vec!["high".into()]);
+            settings.effort = "high".into();
+            let request = request_body(&settings, serde_json::json!([]), 1_000);
+            assert_eq!(request["model"], settings.model);
+            match provider {
+                Provider::OpenAi | Provider::Groq => assert_eq!(request["reasoning_effort"], "high"),
+                Provider::OpenRouter => assert_eq!(request["reasoning"]["effort"], "high"),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn routing_suffixes_keep_catalog_effort_and_request_model() {
+        let mut settings = config(Provider::OpenRouter);
+        settings.model = "openai/gpt-5.4-mini:nitro".into();
+        settings.effort = "high".into();
+        assert_eq!(router_catalog_id(&settings.model), "openai/gpt-5.4-mini");
+        assert_eq!(router_catalog_id("vendor/model:nitro:free:exacto"), "vendor/model:free");
+        settings.router_efforts = Some(vec!["high".into()]);
+        let body = request_body(&settings, serde_json::json!([]), 1000);
+        assert_eq!(body["model"], "openai/gpt-5.4-mini:nitro");
+        assert_eq!(body["reasoning"]["effort"], "high");
+    }
+
+    #[test]
+    fn router_catalog_controls_model_effort_and_mandatory_reasoning() {
+        let mut settings = config(Provider::OpenRouter);
+        settings.router_efforts = Some(router_efforts(&serde_json::json!({
+            "supported_efforts": ["high", "medium", "low", "minimal", "none"],
+            "mandatory": true,
+        })));
+        settings.effort = "max".into();
+        assert!(request_body(&settings, serde_json::json!([]), 1000).get("reasoning").is_none());
+        settings.effort = "none".into();
+        assert!(request_body(&settings, serde_json::json!([]), 1000).get("reasoning").is_none());
+        settings.effort = "high".into();
+        assert_eq!(request_body(&settings, serde_json::json!([]), 1000)["reasoning"]["effort"], "high");
+    }
+
+    #[test]
+    fn openai_gpt_5_4_and_snapshot_honor_saved_high_effort() {
+        let mut settings = config(Provider::OpenAi);
+        settings.effort = "high".into();
+        for model in ["gpt-5.4", "gpt-5.4-2026-03-05"] {
+            settings.model = model.into();
+            assert_eq!(request_body(&settings, serde_json::json!([]), 1000)["reasoning_effort"], "high");
+        }
+    }
+
+    #[test]
+    fn openai_mini_honors_saved_high_effort() {
+        let mut settings = config(Provider::OpenAi);
+        settings.model = "gpt-5.4-mini-2026-03-17".into();
+        settings.effort = "high".into();
+        assert_eq!(request_body(&settings, serde_json::json!([]), 1000)["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn effort_and_routing_are_omitted_for_models_without_confirmed_support() {
+        let mut router = config(Provider::OpenRouter);
+        router.model = "google/gemma-3-27b-it".into();
+        router.effort = "high".into();
+        let body = request_body(&router, serde_json::json!([]), 1000);
+        assert!(body.get("reasoning").is_none());
+        assert!(body.get("provider").is_none());
+
+        let mut terra = config(Provider::OpenAi);
+        terra.model = "gpt-6.1-terra".into();
+        terra.effort = "minimal".into();
+        assert!(request_body(&terra, serde_json::json!([]), 1000).get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn default_openai_model_omits_minimal_effort() {
+        let mut settings = config(Provider::OpenAi);
+        settings.effort = "minimal".into();
+        assert_eq!(settings.model, "gpt-6-luna");
+        assert!(!settings.provider.efforts(&settings.model).contains(&"minimal"));
+        assert!(request_body(&settings, serde_json::json!([]), 1000).get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn chatgpt_sol_omits_unsupported_saved_effort() {
+        let mut settings = config(Provider::OpenAi);
+        settings.model = "gpt-6.2-sol".into();
+        settings.effort = "none".into();
+        assert!(!settings.provider.efforts(&settings.model).contains(&"none"));
+        let body = chatgpt_request(&settings, serde_json::json!([]));
+        assert!(body.get("reasoning").is_none());
+    }
+
+    #[test]
+    fn chatgpt_plan_requests_use_responses_fields() {
+        let mut settings = config(Provider::OpenAi);
+        settings.effort = "xhigh".into();
+        let body = chatgpt_request(&settings, serde_json::json!([
+            {"role": "system", "content": "Use the transcript."},
+            {"role": "user", "content": "Summarize."}
+        ]));
+        assert_eq!(body["input"][0]["role"], "developer");
+        assert_eq!(body["reasoning"]["effort"], "xhigh");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["store"], false);
+        assert!(body.get("max_output_tokens").is_none());
+    }
+
+    #[test]
+    fn chatgpt_answer_requires_completion() {
+        let delta = concat!(r#"data: {"type":"response.output_text.delta","delta":"Hello"}"#, "\n");
+        assert!(chatgpt_answer(delta).is_err());
+        let complete = [delta, r#"data: {"type":"response.completed"}"#].concat();
+        assert_eq!(chatgpt_answer(&complete).as_deref(), Ok("Hello"));
     }
 
     #[test]
@@ -850,7 +1149,7 @@ mod tests {
             {"id": "deepseek/deepseek-v4.1-flash", "name": "DeepSeek: DeepSeek V4.1 Flash", "context_length": 1048576,
              "pricing": {"prompt": "0.0000000505", "completion": "0.00000048"}}
         ]});
-        let models = parse_models(Provider::OpenRouter, &value);
+        let models = parse_models(Provider::OpenRouter, &value, false);
         assert_eq!(models[0].id, "deepseek/deepseek-v4.1-flash", "sorted by name");
         assert_eq!(models[1].context, Some(1_050_000));
         let (input, output) = models[1].price.unwrap();
@@ -866,9 +1165,9 @@ mod tests {
             {"id": "gpt-6-luna"},
             {"id": "text-embedding-3-small"}
         ]});
-        let ids: Vec<String> = parse_models(Provider::Groq, &value).into_iter().map(|model| model.id).collect();
+        let ids: Vec<String> = parse_models(Provider::Groq, &value, false).into_iter().map(|model| model.id).collect();
         assert_eq!(ids, ["gpt-6-luna", "openai/gpt-oss-120b"]);
-        assert_eq!(parse_models(Provider::Groq, &value)[1].context, Some(131_072));
+        assert_eq!(parse_models(Provider::Groq, &value, false)[1].context, Some(131_072));
     }
 
     #[test]
@@ -885,7 +1184,7 @@ mod tests {
             {"id": "o3-pro"}, {"id": "gpt-6.2-pro-2026-11-01"}, {"id": "gpt-6-codex"},
             {"id": "o4-deep-research"}, {"id": "gpt-4o-search-preview"}, {"id": "gpt-6-luna"}
         ]});
-        let ids: Vec<String> = parse_models(Provider::OpenAi, &value).into_iter().map(|model| model.id).collect();
+        let ids: Vec<String> = parse_models(Provider::OpenAi, &value, false).into_iter().map(|model| model.id).collect();
         assert_eq!(ids, ["gpt-4o-search-preview", "gpt-6-luna"]);
     }
 
@@ -896,10 +1195,10 @@ mod tests {
             {"id": "openai/gpt-6.2-astra", "name": "Astra", "endpoints": ["/api/v1/chat/completions", "/api/v1/responses"]},
             {"id": "google/gemma-2-27b-it", "name": "Gemma 2 27B"}
         ]});
-        let ids: Vec<String> = parse_models(Provider::OpenRouter, &openrouter).into_iter().map(|model| model.id).collect();
+        let ids: Vec<String> = parse_models(Provider::OpenRouter, &openrouter, false).into_iter().map(|model| model.id).collect();
         assert_eq!(ids, ["openai/gpt-6.2-astra", "google/gemma-2-27b-it"]);
         let groq = serde_json::json!({"data": [{"id": "canopylabs/orpheus-v1-english"}, {"id": "openai/gpt-oss-20b"}]});
-        let ids: Vec<String> = parse_models(Provider::Groq, &groq).into_iter().map(|model| model.id).collect();
+        let ids: Vec<String> = parse_models(Provider::Groq, &groq, false).into_iter().map(|model| model.id).collect();
         assert_eq!(ids, ["openai/gpt-oss-20b"]);
     }
 

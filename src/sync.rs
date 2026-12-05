@@ -59,29 +59,6 @@ pub struct SyncReport {
     pub bytes: usize,
 }
 
-#[derive(Serialize)]
-pub struct SyncInfo {
-    pub mode: String,
-    pub cloud: String,
-    pub folder: String,
-    pub rclone: String,
-    pub webdav_url: String,
-    pub webdav_user: String,
-    pub has_password: bool,
-    pub auto: bool,
-    pub target: String,
-    pub enabled: bool,
-    pub last_sync_at: i64,
-    pub last_error: String,
-}
-
-#[derive(Serialize)]
-pub struct SyncPreset {
-    pub label: String,
-    pub path: String,
-    pub exists: bool,
-}
-
 /// The rclone folder to sync with. The folder the app picked for a remote was
 /// `<remote>:RustTube` before the rename and is `<remote>:UnlistD` now; an old
 /// pick is read as the new one, so an updated device and a fresh one meet in
@@ -147,25 +124,6 @@ impl SyncSettings {
             "rclone" => self.rclone.trim().to_string(),
             "webdav" => self.webdav_url.trim().to_string(),
             _ => String::new(),
-        }
-    }
-
-    pub fn info(&self, conn: &Connection) -> SyncInfo {
-        SyncInfo {
-            mode: self.mode.clone(),
-            cloud: self.cloud.clone(),
-            folder: self.folder.clone(),
-            rclone: self.rclone.clone(),
-            webdav_url: self.webdav_url.clone(),
-            webdav_user: self.webdav_user.clone(),
-            has_password: !self.webdav_pass.is_empty(),
-            auto: self.auto,
-            target: self.target(),
-            enabled: self.enabled(),
-            last_sync_at: db::get_setting(conn, "sync_last_at")
-                .and_then(|v| v.parse::<i64>().ok())
-                .unwrap_or(0),
-            last_error: db::get_setting(conn, "sync_last_error").unwrap_or_default(),
         }
     }
 }
@@ -284,17 +242,6 @@ pub fn cloud_label(key: &str) -> &'static str {
     provider(key).map_or("a cloud folder", |found| found.label)
 }
 
-pub fn presets() -> Vec<SyncPreset> {
-    detect_clouds()
-        .into_iter()
-        .map(|mount| SyncPreset {
-            label: mount.label.to_string(),
-            path: mount.path.display().to_string(),
-            exists: true,
-        })
-        .collect()
-}
-
 /// Every provider mount that exists right now, at most one per provider.
 fn discover(
     home: &std::path::Path,
@@ -406,20 +353,23 @@ pub async fn run(
         None => None,
     };
 
-    let (applied, snapshot, counts) = {
+    let incoming = [remote.as_ref(), old.as_ref().map(|(text, _)| text)]
+        .into_iter()
+        .flatten()
+        .filter(|raw| !raw.trim().is_empty())
+        .map(|raw| serde_json::from_str::<db::SyncPayload>(raw)
+            .map_err(|err| format!("The sync file is not valid JSON: {err}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (applied, payload) = {
         let mut conn = conn.lock().map_err(|_| "database lock poisoned".to_string())?;
         let mut applied = 0usize;
-        let old_remote = old.as_ref().map(|(text, _)| text);
-        for raw in [remote.as_ref(), old_remote].into_iter().flatten().filter(|raw| !raw.trim().is_empty()) {
-            let incoming: db::SyncPayload = serde_json::from_str(raw)
-                .map_err(|e| format!("The sync file is not valid JSON: {e}"))?;
-            applied += db::merge_payload(&mut conn, &incoming)?.records_applied;
+        for snapshot in &incoming {
+            applied += db::merge_payload(&mut conn, snapshot)?.records_applied;
         }
-        let payload = db::export_payload(&conn, device);
-        let counts = (payload.subscriptions.len(), payload.history.len(), payload.watch_stats.len());
-        let snapshot = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
-        (applied, snapshot, counts)
+        (applied, db::export_payload(&conn, device))
     };
+    let counts = (payload.subscriptions.len(), payload.history.len(), payload.watch_stats.len());
+    let snapshot = serde_json::to_string_pretty(&payload).map_err(|err| err.to_string())?;
 
     push(settings, &http, &snapshot).await?;
     if let Some((_, old)) = &old {

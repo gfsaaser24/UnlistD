@@ -134,8 +134,15 @@ enum Msg {
     Sponsor(String, Result<Vec<crate::sponsor::Segment>, String>),
     Recommendations(Vec<String>),
     AiTest(Result<String, String>),
+    AiAuthOpen(String),
+    AiAuthFinished(Result<String, String>),
+    ChatGptAuthFinished(Result<crate::summary_auth::ChatGptSession, String>),
+    ChatGptRevoked(Result<(), String>),
+    GpuVendors(bool, bool),
+    PopOutAction(Arc<str>, away::Action),
+    SyncOptions(Vec<sync::CloudMount>, PathBuf, bool, Vec<String>),
     /// The models a provider listed for the model picker.
-    AiModels(crate::summary::Provider, String, Result<Vec<crate::summary::ModelInfo>, String>),
+    AiModels(uuid::Uuid, Result<Vec<crate::summary::ModelInfo>, String>),
     /// The answer in a video's chat; it is already stored when it arrives.
     /// The video, the conversation that asked, who answered (as
     /// `summary::SummaryConfig::chat_owner` names it), and the answer.
@@ -627,6 +634,7 @@ struct SettingsDraft {
     ai_provider: crate::summary::Provider,
     ai_endpoint: String,
     ai_model: String,
+    ai_effort: String,
     ai_key: String,
     has_ai_key: bool,
     autoplay_next: bool,
@@ -981,6 +989,7 @@ struct Thumbs {
     map: Arc<Mutex<HashMap<String, Option<egui::TextureHandle>>>>,
     client: reqwest::Client,
     rt: tokio::runtime::Handle,
+    requests: Arc<tokio::sync::Semaphore>,
 }
 
 impl Thumbs {
@@ -993,20 +1002,23 @@ impl Thumbs {
                 .build()
                 .unwrap_or_default(),
             rt,
+            requests: Arc::new(tokio::sync::Semaphore::new(8)),
         }
     }
 
     /// Returns the texture if cached, otherwise starts a download and returns None.
     fn get(&self, ctx: &egui::Context, key: &str, url: String) -> Option<egui::TextureHandle> {
-        {
-            let map = self.map.lock().ok()?;
+        let permit = {
+            let mut map = self.map.lock().ok()?;
             if let Some(entry) = map.get(key) {
                 return entry.clone();
             }
-        }
-        if let Ok(mut map) = self.map.lock() {
+            // Only visible widgets retry when an active request wakes egui.
+            // Avoid queueing thousands of tasks on large library pages.
+            let permit = Arc::clone(&self.requests).try_acquire_owned().ok()?;
             map.insert(key.to_string(), None);
-        }
+            permit
+        };
 
         let map = Arc::clone(&self.map);
         let key = key.to_string();
@@ -1016,9 +1028,17 @@ impl Thumbs {
             let url = url.strip_prefix("//").map(|rest| format!("https://{rest}")).unwrap_or(url);
             let image = async {
                 let response = client.get(url).send().await.ok()?.error_for_status().ok()?;
-                image::load_from_memory(&response.bytes().await.ok()?).ok()
+                let bytes = response.bytes().await.ok()?;
+                tokio::task::spawn_blocking(move || {
+                    let rgba = image::load_from_memory(&bytes).ok()?.to_rgba8();
+                    let size = [rgba.width() as usize, rgba.height() as usize];
+                    Some(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+                }).await.ok().flatten()
             }.await;
-            let Some(image) = image else {
+            drop(permit);
+            let Some(pixels) = image else {
+                // Release a slot even if this particular URL is cooling down.
+                ctx.request_repaint();
                 // Keep the pending marker during cooldown so redraws don't flood a failed host.
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 if let Ok(mut map) = map.lock() {
@@ -1027,9 +1047,6 @@ impl Thumbs {
                 ctx.request_repaint();
                 return;
             };
-            let rgba = image.to_rgba8();
-            let size = [rgba.width() as usize, rgba.height() as usize];
-            let pixels = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
             let handle = ctx.load_texture(key.clone(), pixels, egui::TextureOptions::LINEAR);
             if let Ok(mut map) = map.lock() {
                 map.insert(key, Some(handle));
@@ -1291,6 +1308,7 @@ impl Backend {
         channel_name: &str,
         duration_hint: i64,
     ) -> Result<(), String> {
+        self.last_seek = None;
         if self.is_external() {
             self.ensure_external();
             if let Some(external) = &mut self.external {
@@ -1399,6 +1417,7 @@ impl Backend {
     }
 
     fn stop(&mut self) {
+        self.last_seek = None;
         if self.is_external() {
             if let Some(external) = &mut self.external {
                 external.stop();
@@ -1447,11 +1466,19 @@ impl Backend {
         }
     }
 
-    fn paint_with_radius(&self, ui: &egui::Ui, rect: Rect, radius: f32) {
+    fn paint_surface(&self, ui: &egui::Ui, rect: Rect, radius: f32, resizing: bool) {
         if !self.is_external() {
-            self.embedded.paint_with_radius(ui, rect, radius);
+            self.embedded.paint_surface(ui, rect, radius, resizing);
         }
     }
+}
+
+struct ModelCatalog {
+    request: uuid::Uuid,
+    provider: crate::summary::Provider,
+    endpoint: String,
+    chatgpt: bool,
+    models: Load<Vec<crate::summary::ModelInfo>>,
 }
 
 pub struct App {
@@ -1637,6 +1664,7 @@ pub struct App {
     running: HashMap<i64, RunningDownload>,
     /// Where finished downloads go. Stays on this device.
     download_folder: PathBuf,
+    download_cloud: String,
     /// The dialog that chooses the download folder is open.
     folder_picking: bool,
     /// Where ffmpeg is. The outer `None` means it has not been looked for in
@@ -1657,12 +1685,16 @@ pub struct App {
     /// Whether the graphics card may decode video. Stays on this device,
     /// whose graphics card it is about.
     hardware_decoding: crate::embed::HardwareDecoding,
+    gpu_vendors: Option<(bool, bool)>,
     /// The playing video away from its page: where its picture goes, the
     /// mini player and the pop-out window.
     away: away::AwayState,
     /// Last background sync attempt, so auto-sync does not hammer the cloud
     /// client every frame.
     last_auto_sync: Instant,
+    sync_clouds: Vec<sync::CloudMount>,
+    sync_rclone_binary: Option<PathBuf>,
+    sync_options_loading: bool,
     update: UpdateState,
     wide_player: bool,
     preview_enabled: bool,
@@ -1795,9 +1827,15 @@ pub struct App {
     recommended_pending: bool,
     gamepad: Option<gilrs::Gilrs>,
     ai_test: Load<String>,
+    ai_auth_busy: bool,
+    openrouter_session_key: Option<String>,
+    chatgpt_session: Option<Arc<crate::summary_auth::ChatGptSession>>,
+    chatgpt_model: String,
+    prefer_chatgpt: bool,
+    router_model_efforts: HashMap<String, Vec<String>>,
     /// The model picker: the provider's list and what filters it.
     /// Keyed by the provider and, for a custom one, the address asked.
-    ai_models: Option<(crate::summary::Provider, String, Load<Vec<crate::summary::ModelInfo>>)>,
+    ai_models: Option<ModelCatalog>,
     ai_model_search: String,
     /// Whose YouTube the app shows: what the session folder held at launch,
     /// as signing in and out changed it since.
@@ -1882,6 +1920,7 @@ impl App {
             .filter(|folder| !folder.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(downloads::default_folder);
+        let download_cloud = db::get_setting(&conn, "download_cloud").unwrap_or_default();
         let volume = db::get_setting(&conn, "volume")
             .and_then(|v| v.parse::<i32>().ok())
             .unwrap_or(80);
@@ -1962,6 +2001,8 @@ impl App {
         );
         let preview = crate::embed::Player::new_preview(ctx.clone(), hardware_decoding);
 
+        let router_model_efforts = db::get_setting(&conn, "ai_router_model_efforts")
+            .and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
         let mut app = App {
             thumbs: Thumbs::new(rt.handle().clone()),
             rt,
@@ -2054,6 +2095,7 @@ impl App {
             openable: HashSet::new(),
             running: HashMap::new(),
             download_folder,
+            download_cloud,
             folder_picking: false,
             ffmpeg: None,
             streamlink_enabled,
@@ -2061,8 +2103,12 @@ impl App {
             bot_check_until: None,
             streamlink_found: None,
             hardware_decoding,
+            gpu_vendors: None,
             away,
             last_auto_sync: Instant::now(),
+            sync_clouds: Vec::new(),
+            sync_rclone_binary: None,
+            sync_options_loading: false,
             update: UpdateState::Idle,
             wide_player: false,
             preview_enabled,
@@ -2165,6 +2211,12 @@ impl App {
             recommended_pending: false,
             gamepad,
             ai_test: Load::Idle,
+            ai_auth_busy: false,
+            openrouter_session_key: None,
+            chatgpt_session: None,
+            chatgpt_model: String::new(),
+            prefer_chatgpt: false,
+            router_model_efforts,
             ai_models: None,
             ai_model_search: String::new(),
             account: SessionState::Private,
@@ -2198,6 +2250,13 @@ impl App {
         // After the first page, so that a feed refresh it started goes first.
         app.backfill_avatars();
         app.check_updates_on_launch();
+        if cfg!(windows) {
+            app.spawn(async {
+                let (amd, nvidia) = tokio::task::spawn_blocking(crate::embed::gpu_vendors)
+                    .await.unwrap_or_default();
+                Msg::GpuVendors(amd, nvidia)
+            });
+        }
         let start = std::env::var("UNLISTD_START").unwrap_or_default();
         let podcast_start = start_podcast_tab(&start);
         if let Ok(query) = std::env::var("UNLISTD_SHOT_QUERY") {
@@ -2422,28 +2481,53 @@ impl App {
     /// What a summary request needs, from the settings as they are shown: the
     /// chosen provider, its model, and the key typed in or else the one
     /// stored for that provider. `None` when there is no key.
+    fn using_chatgpt(&self) -> bool {
+        self.settings.ai_provider == crate::summary::Provider::OpenAi
+            && self.prefer_chatgpt
+            && self.chatgpt_session.is_some()
+            && self.settings.ai_key.trim().is_empty()
+    }
+
+    fn effective_ai_model(&self) -> &str {
+        if self.using_chatgpt() {
+            match self.chatgpt_model.trim() {
+                "" => "gpt-6.2-sol",
+                model => model,
+            }
+        } else {
+            match self.settings.ai_model.trim() {
+                "" => self.settings.ai_provider.default_model(),
+                model => model,
+            }
+        }
+    }
+
     fn ai_config(&self) -> Option<crate::summary::SummaryConfig> {
         let provider = self.settings.ai_provider;
         let typed = self.settings.ai_key.trim();
-        let key = if typed.is_empty() {
-            self.with_db(|conn| crate::summary::stored_key(conn, provider)).unwrap_or_default()
-        } else {
+        let session_key = self.openrouter_session_key.as_deref()
+            .filter(|_| provider == crate::summary::Provider::OpenRouter);
+        let chatgpt = self.chatgpt_session.clone().filter(|_| self.using_chatgpt());
+        let key = if chatgpt.is_some() {
+            String::new()
+        } else if !typed.is_empty() {
             typed.to_string()
+        } else if let Some(key) = session_key {
+            key.to_string()
+        } else {
+            self.with_db(|conn| crate::summary::stored_key(conn, provider)).unwrap_or_default()
         };
-        if key.trim().is_empty() {
+        if key.trim().is_empty() && chatgpt.is_none() {
             return None;
         }
-        // A blank model field shows the provider's default as its hint, so
-        // that is the model asked for.
-        let model = match self.settings.ai_model.trim() {
-            "" => provider.default_model(),
-            typed => typed,
-        };
         Some(crate::summary::SummaryConfig {
             provider,
             endpoint: self.settings.ai_endpoint.trim().to_string(),
-            model: model.to_string(),
+            model: self.effective_ai_model().to_string(),
             key,
+            effort: self.settings.ai_effort.clone(),
+            router_efforts: self.router_model_efforts.get(&crate::summary::router_catalog_id(self.effective_ai_model())).cloned(),
+            chatgpt,
         })
     }
 
@@ -2451,12 +2535,17 @@ impl App {
     /// for the provider shown before is dropped rather than carried over.
     fn select_ai_provider(&mut self, provider: crate::summary::Provider) {
         let stored = self.with_db(|conn| {
-            (crate::summary::stored_model(conn, provider), !crate::summary::stored_key(conn, provider).is_empty())
+            (
+                crate::summary::stored_model(conn, provider),
+                !crate::summary::stored_key(conn, provider).is_empty(),
+                db::get_setting(conn, provider.effort_setting()).unwrap_or_default(),
+            )
         });
-        let (model, has_key) = stored.unwrap_or_else(|| (provider.default_model().to_string(), false));
+        let (model, has_key, effort) = stored.unwrap_or_else(|| (provider.default_model().to_string(), false, String::new()));
         let settings = &mut self.settings;
         settings.ai_provider = provider;
         settings.ai_model = model;
+        settings.ai_effort = effort;
         settings.has_ai_key = has_key;
         settings.ai_key.clear();
         self.ai_test = Load::Idle;
@@ -2472,10 +2561,19 @@ impl App {
             endpoint: self.settings.ai_endpoint.trim().to_string(),
             model: String::new(),
             key: String::new(),
+            effort: String::new(),
+            router_efforts: None,
+            chatgpt: None,
         });
-        let endpoint = config.endpoint.clone();
-        self.ai_models = Some((provider, endpoint.clone(), Load::Loading));
-        self.spawn(async move { Msg::AiModels(provider, endpoint, crate::summary::list_models(&config).await) });
+        let request = uuid::Uuid::new_v4();
+        self.ai_models = Some(ModelCatalog {
+            request,
+            provider,
+            endpoint: config.endpoint.clone(),
+            chatgpt: config.chatgpt.is_some(),
+            models: Load::Loading,
+        });
+        self.spawn(async move { Msg::AiModels(request, crate::summary::list_models(&config).await) });
     }
 
     fn test_ai_connection(&mut self) {
@@ -2554,19 +2652,8 @@ impl App {
                     gilrs::Button::South => self.player.toggle_pause(),
                     gilrs::Button::West => self.set_muted(!self.player.muted),
                     gilrs::Button::North => self.toggle_fullscreen(ctx),
-                    gilrs::Button::DPadLeft => {
-                        let position = self.player.snapshot().position;
-                        self.player.seek_to((position - 10.0).max(0.0));
-                    }
-                    gilrs::Button::DPadRight => {
-                        let snapshot = self.player.snapshot();
-                        let limit = if snapshot.duration > 0.0 {
-                            snapshot.duration
-                        } else {
-                            f64::MAX
-                        };
-                        self.player.seek_to((snapshot.position + 10.0).min(limit));
-                    }
+                    gilrs::Button::DPadLeft => self.seek_by(-10.0),
+                    gilrs::Button::DPadRight => self.seek_by(10.0),
                     gilrs::Button::DPadUp => self.set_volume(self.player.volume() + 5),
                     gilrs::Button::DPadDown => self.set_volume(self.player.volume() - 5),
                     gilrs::Button::LeftTrigger2 => self.set_speed(self.player.speed - 0.25),
@@ -2676,8 +2763,6 @@ impl App {
         ui.label(RichText::new(note).size(11.0).color(t::dim_2()));
     }
 
-    /// The Hardware decoding choice of the Playback card. It is about this
-    /// device's graphics card, so it is stored at once and is not synced.
     fn hardware_decoding_setting(&mut self, ui: &mut Ui) {
         use crate::embed::HardwareDecoding;
         ui.horizontal(|ui| {
@@ -2687,7 +2772,12 @@ impl App {
                 .selected_text(choice.label())
                 .show_ui(ui, |ui| {
                     t::neutral_choices(ui);
-                    for option in [HardwareDecoding::Auto, HardwareDecoding::Off] {
+                    for &option in HardwareDecoding::choices() {
+                        if option == HardwareDecoding::Nvidia
+                            && self.gpu_vendors.is_some_and(|(_, nvidia)| !nvidia)
+                        {
+                            continue;
+                        }
                         ui.selectable_value(&mut choice, option, option.label());
                     }
                 });
@@ -2701,9 +2791,23 @@ impl App {
                 }
             }
         });
+        if !self.player.is_external() && self.player.snapshot().started {
+            if let Some(decoder) = self.player.embedded.active_decoder() {
+                t::sub(ui, &format!("Current decoder: {decoder}"));
+            }
+        }
+        if let Some((amd, nvidia)) = self.gpu_vendors {
+            if amd || nvidia {
+                t::sub(ui, match (amd, nvidia) {
+                    (true, true) => "AMD and NVIDIA adapters detected",
+                    (true, false) => "AMD adapter detected",
+                    _ => "NVIDIA adapter detected",
+                });
+            }
+        }
         ui.label(
             RichText::new(
-                "Auto lets the graphics card decode video in the built-in player and in previews. Choose Off if the picture goes black or stutters. This applies at once.",
+                "Auto selects hardware decoding when available. Windows can also try NVIDIA NVDEC or Direct3D 11, which supports AMD and other compatible GPUs. Playback falls back to software when needed.",
             )
             .size(11.0)
             .color(t::dim_2()),
@@ -2774,11 +2878,17 @@ impl App {
                 max_height: self.player.quality.height(),
                 ytdlp: crate::tools::ytdlp(),
                 ffmpeg,
+                cloud_destination: self.download_cloud.clone(),
             };
             let id = next.id;
             let tx = self.tx.clone();
             let ctx = self.ctx.clone();
-            let handle = downloads::start(request, move |event| {
+            let db = Arc::clone(&self.db);
+            let handle = downloads::start(request, move |file| {
+                db.lock().ok().is_some_and(|conn| {
+                    db::set_download_state(&conn, id, DownloadState::Running, &file.to_string_lossy(), "", db::now_ms()).is_ok()
+                })
+            }, move |event| {
                 let _ = tx.send(Msg::Download(id, event));
                 ctx.request_repaint();
             });
@@ -2902,7 +3012,9 @@ impl App {
                     .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             }
             self.flush_watch();
-            self.left_watch_page();
+            if self.on_playing_page() {
+                self.left_watch_page();
+            }
         }
     }
 
@@ -3639,8 +3751,8 @@ impl App {
     // ---------------------------------------------------------------- settings
 
     fn load_settings_draft(&mut self) {
-        let Some(mut draft) = self.with_db(|conn| {
-            let sync = SyncSettings::load(conn).info(conn);
+        let Some(draft) = self.with_db(|conn| {
+            let sync = SyncSettings::load(conn);
             if let Err(err) = crate::summary::migrate_settings(conn) {
                 eprintln!("[ai] could not sort the settings of an older build: {err}");
             }
@@ -3688,6 +3800,7 @@ impl App {
                 ai_provider,
                 ai_endpoint: db::get_setting(conn, "ai_endpoint").unwrap_or_default(),
                 ai_model: crate::summary::stored_model(conn, ai_provider),
+                ai_effort: db::get_setting(conn, ai_provider.effort_setting()).unwrap_or_default(),
                 ai_key: String::new(),
                 has_ai_key: !crate::summary::stored_key(conn, ai_provider).is_empty(),
                 autoplay_next: db::get_setting(conn, "autoplay_next")
@@ -3706,7 +3819,7 @@ impl App {
                 webdav_url: sync.webdav_url,
                 webdav_user: sync.webdav_user,
                 webdav_pass: String::new(),
-                has_password: sync.has_password,
+                has_password: !sync.webdav_pass.is_empty(),
                 sync_auto: sync.auto,
                 rclone_ok: false,
                 rclone_remotes: Vec::new(),
@@ -3723,16 +3836,25 @@ impl App {
         if !self.sidebar_hover {
             self.sidebar_reveal = if self.sidebar_visible { 1.0 } else { 0.0 };
         }
-        // The rclone wizard runs outside the app, so read its remotes here:
-        // after it finishes, the only one is prefilled and one click away.
-        draft.rclone_ok = sync::rclone_works();
-        draft.rclone_remotes = sync::rclone_remotes();
-        if draft.sync_mode == "rclone" && draft.sync_rclone.trim().is_empty() {
-            if let [name] = draft.rclone_remotes.as_slice() {
-                draft.sync_rclone = format!("{name}:UnlistD");
-            }
-        }
         self.settings = draft;
+        self.probe_sync_options();
+    }
+
+    fn probe_sync_options(&mut self) {
+        if self.sync_options_loading {
+            return;
+        }
+        self.sync_options_loading = true;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let clouds = sync::detect_clouds();
+            let binary = sync::rclone_binary();
+            let ok = sync::rclone_works();
+            let remotes = if ok { sync::rclone_remotes() } else { Vec::new() };
+            let _ = tx.send(Msg::SyncOptions(clouds, binary, ok, remotes));
+            ctx.request_repaint();
+        });
     }
 
     fn save_settings(&mut self) {
@@ -3743,6 +3865,7 @@ impl App {
         // holds the new values, so comparing it with itself never applies them.
         let mode_changed = new_mode != self.player.mode;
         let path_changed = new_path != self.player.mpv;
+        let mut saved_openai_key = false;
         let saved = self.with_db(|conn| {
             let _ = db::set_setting(conn, "playback", new_mode.setting());
             let _ = db::set_setting(
@@ -3798,8 +3921,10 @@ impl App {
             let _ = db::set_setting(conn, crate::summary::PROVIDER_SETTING, provider.id());
             let _ = db::set_setting(conn, "ai_endpoint", draft.ai_endpoint.trim());
             let _ = db::set_setting(conn, provider.model_setting(), draft.ai_model.trim());
+            let _ = db::set_setting(conn, provider.effort_setting(), &draft.ai_effort);
             if !draft.ai_key.trim().is_empty() {
-                let _ = db::set_setting(conn, provider.key_setting(), draft.ai_key.trim());
+                let key_saved = db::set_setting(conn, provider.key_setting(), draft.ai_key.trim()).is_ok();
+                saved_openai_key = key_saved && provider == crate::summary::Provider::OpenAi;
             }
             let _ = db::set_setting(
                 conn,
@@ -3837,6 +3962,10 @@ impl App {
             self.player.configure(new_mode, new_path);
             self.attempted = None;
             self.pending_play = None;
+        }
+        if saved_openai_key {
+            self.prefer_chatgpt = false;
+            self.ai_models = None;
         }
         self.load_settings_draft();
         self.autoplay_next = self.settings.autoplay_next;
@@ -3916,13 +4045,21 @@ impl App {
 
     fn refresh_sync_status(&mut self) {
         if let Some(status) = self.with_db(|conn| {
-            let info = SyncSettings::load(conn).info(conn);
+            let settings = SyncSettings::load(conn);
+            let (target, enabled) = if settings.mode == "cloud" {
+                let mount = self.sync_clouds.iter().find(|mount| mount.key == settings.cloud);
+                (mount.map(|mount| mount.path.display().to_string())
+                    .unwrap_or_else(|| "Cloud folder unavailable".into()), mount.is_some())
+            } else {
+                (settings.target(), settings.enabled())
+            };
             SyncStatus {
-                mode: info.mode,
-                enabled: info.enabled,
-                target: info.target,
-                last_at: info.last_sync_at,
-                last_error: info.last_error,
+                mode: settings.mode,
+                enabled,
+                target,
+                last_at: db::get_setting(conn, "sync_last_at")
+                    .and_then(|value| value.parse().ok()).unwrap_or_default(),
+                last_error: db::get_setting(conn, "sync_last_error").unwrap_or_default(),
             }
         }) {
             self.sync_status = status;
@@ -4077,6 +4214,8 @@ impl App {
             self.ctx.request_repaint_after(EVERY - since);
             return;
         }
+        self.last_auto_sync = Instant::now();
+        self.ctx.request_repaint_after(EVERY);
         self.adopt_rclone_if_needed();
         let settings = self
             .with_db(|conn| SyncSettings::load(conn))
@@ -4084,7 +4223,6 @@ impl App {
         if !settings.auto || !settings.enabled() {
             return;
         }
-        self.last_auto_sync = Instant::now();
         self.sync_now();
     }
 
@@ -4223,9 +4361,9 @@ impl App {
         } else if !self.sync_status.enabled {
             ("Not connected", t::dim(), false)
         } else if !self.sync_status.last_error.is_empty() {
-            ("Sync failed", t::DANGER, false)
+            ("Sync failed", t::danger(), false)
         } else if self.sync_status.last_at > 0 {
-            ("Synced", t::GOOD, true)
+            ("Synced", t::good(), true)
         } else {
             ("Ready to sync", t::dim(), false)
         }
@@ -4722,13 +4860,25 @@ impl App {
         self.resolve(&card.id, height, stream::Intent::Play);
     }
 
+    fn seek_by(&mut self, delta: f64) {
+        let start = self.pending_play.as_ref().filter(|pending| !pending.reopen)
+            .map(|pending| self.player.last_seek.unwrap_or(pending.start_at))
+            .or_else(|| (!self.player.is_external()).then(|| self.player.embedded.startup_position()).flatten());
+        // Startup completion publishes the new clock before clearing its queued target.
+        let snapshot = self.player.snapshot();
+        let limit = if snapshot.duration > 0.0 { snapshot.duration } else { f64::MAX };
+        self.player.seek_to(relative_seek_target(snapshot.position, start, delta, limit));
+    }
+
     fn account_watch(&mut self) {
         if !self.player.is_active() {
             return;
         }
+        let starting = !self.player.is_external() && self.player.embedded.startup_position().is_some();
         let snapshot = self.player.snapshot();
         let delta = snapshot.position - self.last_pos;
-        if !snapshot.paused && delta > 0.0 && delta < 2.5 {
+        let first_lookup = self.pending_play.as_ref().is_some_and(|pending| !pending.reopen);
+        if !starting && !first_lookup && snapshot.started && !snapshot.paused && delta > 0.0 && delta < 2.5 {
             self.watch_acc += delta;
         }
         self.last_pos = snapshot.position;
@@ -4746,7 +4896,7 @@ impl App {
             }
         }
 
-        if self.settings.sponsor_enabled && !snapshot.paused {
+        if !starting && self.pending_play.is_none() && self.settings.sponsor_enabled && snapshot.started && !snapshot.paused {
             // Segments can have arrived before the video was found to be live.
             let recorded = self.player.now().map(|now| now.video_id.clone()).filter(|id| !self.is_live(id));
             if let Some(id) = recorded {
@@ -4980,6 +5130,41 @@ impl App {
                 self.ctx.request_repaint();
             }
             Msg::AiTest(result) => self.ai_test = loaded(result),
+            Msg::SyncOptions(clouds, binary, ok, remotes) => {
+                self.sync_options_loading = false;
+                self.sync_clouds = clouds;
+                self.sync_rclone_binary = Some(binary);
+                self.settings.rclone_ok = ok;
+                if self.settings.sync_mode == "rclone" && self.settings.sync_rclone.trim().is_empty() {
+                    if let [remote] = remotes.as_slice() {
+                        self.settings.sync_rclone = format!("{remote}:UnlistD");
+                    }
+                }
+                self.settings.rclone_remotes = remotes;
+                self.refresh_sync_status();
+            }
+            Msg::PopOutAction(id, action) => {
+                if self.picture() == crate::pip::Picture::PopOut
+                    && self.player.now().is_some_and(|now| now.video_id == *id)
+                {
+                    self.act(action);
+                }
+            }
+            Msg::GpuVendors(amd, nvidia) => self.gpu_vendors = Some((amd, nvidia)),
+            Msg::AiAuthOpen(url) => self.ctx.open_url(egui::OpenUrl::new_tab(url)),
+            Msg::AiAuthFinished(result) => {
+                self.ai_auth_busy = false;
+                match result {
+                    Ok(key) => {
+                        self.openrouter_session_key = Some(key);
+                        if self.settings.ai_provider == crate::summary::Provider::OpenRouter {
+                            self.settings.ai_key.clear();
+                        }
+                        self.toast("OpenRouter connected for this session");
+                    }
+                    Err(error) => self.toast(error),
+                }
+            }
             Msg::ChatReply(id, conversation, owner, result) => {
                 if self.chat_waiting.get(&id) == Some(&conversation) {
                     self.chat_waiting.remove(&id);
@@ -5002,9 +5187,41 @@ impl App {
                     }
                 }
             }
-            Msg::AiModels(provider, endpoint, result) => {
-                if matches!(&self.ai_models, Some((asked, at, _)) if *asked == provider && *at == endpoint) {
-                    self.ai_models = Some((provider, endpoint, loaded(result)));
+            Msg::ChatGptAuthFinished(result) => {
+                self.ai_auth_busy = false;
+                match result {
+                    Ok(session) => {
+                        self.chatgpt_session = Some(Arc::new(session));
+                        self.prefer_chatgpt = true;
+                        if self.settings.ai_provider == crate::summary::Provider::OpenAi {
+                            self.settings.ai_key.clear();
+                            self.chatgpt_model.clear();
+                            self.ai_models = None;
+                        }
+                        self.toast("ChatGPT connected for this session");
+                    }
+                    Err(error) => self.toast(error),
+                }
+            }
+            Msg::ChatGptRevoked(result) => {
+                if let Err(error) = result {
+                    self.toast(error);
+                }
+            }
+            Msg::AiModels(request, result) => {
+                if let Some(catalog) = self.ai_models.as_mut().filter(|catalog| catalog.request == request) {
+                    if catalog.provider == crate::summary::Provider::OpenRouter {
+                        if let Ok(models) = &result {
+                            self.router_model_efforts = models.iter()
+                                .map(|model| (model.id.clone(), model.reasoning_efforts.clone())).collect();
+                            if let Ok(raw) = serde_json::to_string(&self.router_model_efforts) {
+                                if let Ok(conn) = self.db.lock() {
+                                    let _ = db::set_setting(&conn, "ai_router_model_efforts", &raw);
+                                }
+                            }
+                        }
+                    }
+                    catalog.models = loaded(result);
                 }
             }
             Msg::Stream(id, height, result) => {
@@ -5375,6 +5592,14 @@ impl App {
                     downloads::Outcome::Done(file) => {
                         self.set_download_state(id, DownloadState::Done, &file.to_string_lossy(), "");
                         self.toast(format!("Downloaded {title}"));
+                    }
+                    downloads::Outcome::Uploaded(file) => {
+                        self.set_download_state(id, DownloadState::Done, &file.to_string_lossy(), "");
+                        self.toast(format!("Saved {title} to cloud storage"));
+                    }
+                    downloads::Outcome::UploadFailed(file, error) => {
+                        self.set_download_state(id, DownloadState::Done, &file.to_string_lossy(), &error);
+                        self.toast(format!("Saved locally. {error}"));
                     }
                     downloads::Outcome::Failed(error) => {
                         self.set_download_state(id, DownloadState::Failed, "", &error);
@@ -6104,7 +6329,7 @@ impl App {
     /// An external MPV window has nothing to fill the screen with, so only the
     /// embedded player can go immersive.
     fn can_go_fullscreen(&self) -> bool {
-        matches!(self.route, Route::Watch(_))
+        self.on_playing_page()
             && self.player.is_active()
             && !self.player.is_external()
             && self.away.detached != crate::pip::Detached::PopOut
@@ -6607,7 +6832,9 @@ impl App {
 
                 // Now playing sits under the list, so it shows however long
                 // the list is.
-                let now_playing = if self.player.is_active() {
+                let now_playing = if self.picture() == crate::pip::Picture::SoundOnly
+                    || (self.player.is_active() && self.player.is_external())
+                {
                     away::NOW_PLAYING_HEIGHT + 16.0
                 } else {
                     0.0
@@ -6644,6 +6871,9 @@ impl App {
                             let width = ui.available_width();
                             let (row, response) =
                                 ui.allocate_exact_size(Vec2::new(width, t::ROW_HEIGHT), Sense::click());
+                            if !ui.is_rect_visible(row) {
+                                continue;
+                            }
                             let active = shown.as_deref() == Some(sub.channel_id.as_str());
                             t::paint_row_fill(ui.painter(), row, &response, active);
                             let avatar = Rect::from_min_size(
@@ -6676,6 +6906,9 @@ impl App {
     }
 
     fn paint_thumb(&self, ui: &mut Ui, rect: Rect, video_id: &str, quality: &str) {
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
         let url = format!("https://i.ytimg.com/vi/{video_id}/{quality}default.jpg");
         let key = format!("{video_id}-{quality}");
         match self.thumbs.get(&self.ctx, &key, url) {
@@ -6692,6 +6925,9 @@ impl App {
     /// arrived, otherwise the already-cached card thumbnail, so the frame the
     /// opening animation lands on is never a grey placeholder.
     fn paint_poster(&self, ui: &mut Ui, rect: Rect, video_id: &str) {
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
         let url = format!("https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg");
         let key = format!("{video_id}-maxres");
         match self.thumbs.get(&self.ctx, &key, url) {
@@ -6709,6 +6945,9 @@ impl App {
     fn paint_avatar(&self, ui: &mut Ui, name: &str, url: &str, diameter: f32) {
         let (rect, _) =
             ui.allocate_exact_size(Vec2::splat(diameter), egui::Sense::hover());
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
         if !url.is_empty() {
             let key = format!("avatar:{url}");
             if let Some(texture) = self.thumbs.get(&self.ctx, &key, url.to_string()) {
@@ -6820,9 +7059,7 @@ impl App {
                             t::dim_2(),
                         );
                         if hovering {
-                            let subscribed = self
-                                .with_db(|conn| db::is_subscribed(conn, &channel.id))
-                                .unwrap_or(false);
+                            let subscribed = self.subs.iter().any(|sub| sub.channel_id == channel.id);
                             // One row shows it at a time, so the accent
                             // marks one action on the page.
                             let (label, kind) = if subscribed {
@@ -7604,7 +7841,7 @@ impl App {
             }
         });
         if let Some(error) = self.new_tab.as_ref().and_then(|field| field.error.as_deref()) {
-            ui.label(RichText::new(error).size(12.0).color(t::DANGER));
+            ui.label(RichText::new(error).size(12.0).color(t::danger()));
         }
 
         if let Some(tab) = select {
@@ -7770,7 +8007,7 @@ impl App {
                 }
             });
             if let Some(error) = &editor.rename.error {
-                ui.label(RichText::new(error).size(12.0).color(t::DANGER));
+                ui.label(RichText::new(error).size(12.0).color(t::danger()));
             }
             ui.add_space(10.0);
             ui.separator();
@@ -8077,7 +8314,7 @@ impl App {
                             create = enter || t::accent_button(ui, "Add").clicked();
                         });
                         if let Some(error) = &field.error {
-                            ui.label(RichText::new(error).size(12.0).color(t::DANGER));
+                            ui.label(RichText::new(error).size(12.0).color(t::danger()));
                         }
                     }
                     None => {
@@ -8155,9 +8392,7 @@ impl App {
             return;
         };
 
-        let subscribed = self
-            .with_db(|conn| db::is_subscribed(conn, &id))
-            .unwrap_or(false);
+        let subscribed = self.subs.iter().any(|sub| sub.channel_id == id);
 
         // Only claim the space when there is a banner to show: an empty grey
         // 120px band read as a broken image.
@@ -8439,15 +8674,13 @@ impl App {
                     .on_hover_text("Back 10 seconds (J)")
                     .clicked()
                 {
-                    self.player.seek_to((snapshot.position - 10.0).max(0.0));
+                    self.seek_by(-10.0);
                 }
                 if t::player_icon_button(ui, t::Icon::SkipForward, 34.0)
                     .on_hover_text("Forward 10 seconds (L)")
                     .clicked()
                 {
-                    let limit = if duration > 0.0 { duration } else { f64::MAX };
-                    self.player
-                        .seek_to((snapshot.position + 10.0).min(limit));
+                    self.seek_by(10.0);
                 }
             }
 
@@ -9345,7 +9578,7 @@ impl App {
                 return;
             }
             Load::Failed(err) => {
-                ui.label(RichText::new(err).size(13.0).color(t::DANGER));
+                ui.label(RichText::new(err).size(13.0).color(t::danger()));
                 return;
             }
             Load::Ready(rows) if rows.is_empty() && self.notes_page.selected_video.is_none() => {
@@ -9750,7 +9983,7 @@ impl App {
 
         if let Some(err) = failed {
             ui.add_space(6.0);
-            ui.label(RichText::new(err).size(12.0).color(t::DANGER));
+            ui.label(RichText::new(err).size(12.0).color(t::danger()));
             if t::quiet_button(ui, "Open AI settings").clicked() {
                 self.open_settings(SettingsLink::AiSummaries);
             }
@@ -9856,7 +10089,7 @@ impl App {
             });
         }
         if let Some(err) = &self.chat_error {
-            ui.label(RichText::new(err).size(12.0).color(t::DANGER));
+            ui.label(RichText::new(err).size(12.0).color(t::danger()));
         }
         if send {
             self.send_chat(card);
@@ -10332,8 +10565,7 @@ impl App {
                             if ui.link(name).on_hover_text("Open channel").clicked() {
                                 self.navigate(Route::Channel(card.channel_id.clone()));
                             }
-                            let subscribed = self.with_db(|conn| db::is_subscribed(conn, &card.channel_id))
-                                .unwrap_or(false);
+                            let subscribed = self.subs.iter().any(|sub| sub.channel_id == card.channel_id);
                             let follow = if subscribed {
                                 t::quiet_button(ui, "Subscribed")
                             } else {
@@ -10681,10 +10913,37 @@ impl App {
         });
         ui.add_space(14.0);
 
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Cloud destination");
+            let id = egui::Id::new("download-cloud-draft");
+            let mut draft = ui.ctx().data(|data| data.get_temp::<String>(id))
+                .unwrap_or_else(|| self.download_cloud.clone());
+            let field = ui.add(egui::TextEdit::singleline(&mut draft).hint_text("remote:bucket/videos"));
+            if field.changed() {
+                ui.ctx().data_mut(|data| data.insert_temp(id, draft.clone()));
+            }
+            if t::quiet_button(ui, "Save destination").clicked() {
+                let target = draft.trim();
+                if !target.is_empty() && !downloads::valid_cloud_destination(target) {
+                    self.toast("Enter an rclone remote and bucket, such as r2:videos");
+                } else if self.with_db(|conn| db::set_setting(conn, "download_cloud", target).is_ok()) == Some(true) {
+                    self.download_cloud = target.to_string();
+                    self.toast("Download destination saved");
+                } else {
+                    self.toast("Could not save the download destination");
+                }
+            }
+            if t::quiet_button(ui, "Set up rclone…").clicked() {
+                self.open_rclone_setup();
+            }
+        });
+        t::sub(ui, "New downloads also upload to this rclone destination. Clear it for local downloads only.");
+        ui.add_space(14.0);
+
         if !ffmpeg {
             t::card_frame().show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(downloads::FFMPEG_NOTICE).size(13.0).color(t::DANGER));
+                    ui.label(RichText::new(downloads::FFMPEG_NOTICE).size(13.0).color(t::danger()));
                     if t::quiet_button(ui, "Check again").clicked() {
                         self.ffmpeg = None;
                     }
@@ -12250,15 +12509,17 @@ impl App {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(RichText::new("Model").size(12.0).color(t::dim()));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.settings.ai_model).margin(t::FIELD_MARGIN)
-                            .hint_text(provider.default_model())
-                            .desired_width(220.0),
-                    );
+                    let (model, default) = if self.using_chatgpt() {
+                        (&mut self.chatgpt_model, "gpt-6.2-sol")
+                    } else {
+                        (&mut self.settings.ai_model, provider.default_model())
+                    };
+                    ui.add(egui::TextEdit::singleline(model).margin(t::FIELD_MARGIN)
+                        .hint_text(default).desired_width(220.0));
                 });
                 ui.vertical(|ui| {
                     ui.label(RichText::new("API key").size(12.0).color(t::dim()));
-                    ui.add(
+                    let key = ui.add(
                         egui::TextEdit::singleline(&mut self.settings.ai_key).margin(t::FIELD_MARGIN)
                             .password(true)
                             .hint_text(if self.settings.has_ai_key {
@@ -12268,12 +12529,97 @@ impl App {
                             })
                             .desired_width(280.0),
                     );
+                    if key.changed() {
+                        self.ai_models = None;
+                    }
                 });
             });
             ui.add_space(2.0);
             ui.label(RichText::new(provider.key_note()).size(11.0).color(t::dim_2()));
             ui.add_space(8.0);
             self.ai_model_picker(ui, provider);
+            use crate::summary::Provider;
+            let model = self.effective_ai_model();
+            let efforts: Vec<&str> = if provider == Provider::OpenRouter {
+                self.router_model_efforts.get(&crate::summary::router_catalog_id(model)).into_iter().flatten().map(String::as_str).collect()
+            } else {
+                provider.efforts(model).to_vec()
+            };
+            if !efforts.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Reasoning effort");
+                    let selected = self.settings.ai_effort.as_str();
+                    let label = if efforts.contains(&selected) { selected } else { "Provider default" };
+                    egui::ComboBox::from_id_salt("ai-effort")
+                        .selected_text(label)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.settings.ai_effort, String::new(), "Provider default");
+                            for value in efforts {
+                                ui.selectable_value(&mut self.settings.ai_effort, value.to_string(), value);
+                            }
+                        });
+                });
+            }
+            if provider == Provider::OpenAi {
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(session) = &self.chatgpt_session {
+                        ui.label(format!("ChatGPT connected as {}", session.email));
+                        if self.using_chatgpt() {
+                            if self.settings.has_ai_key && t::quiet_button(ui, "Use saved API key").clicked() {
+                                self.prefer_chatgpt = false;
+                                self.ai_models = None;
+                            }
+                        } else if t::quiet_button(ui, "Use ChatGPT").clicked() {
+                            self.prefer_chatgpt = true;
+                            self.settings.ai_key.clear();
+                            self.ai_models = None;
+                        }
+                        if t::quiet_button(ui, "Disconnect").clicked() {
+                            let session = Arc::clone(session);
+                            self.chatgpt_session = None;
+                            self.ai_models = None;
+                            self.spawn(async move { Msg::ChatGptRevoked(session.revoke().await) });
+                        }
+                    } else if ui.add_enabled_ui(!self.ai_auth_busy, |ui| t::quiet_button(ui, "Continue with ChatGPT")).inner.clicked() {
+                        self.ai_auth_busy = true;
+                        let tx = self.tx.clone();
+                        let ctx = self.ctx.clone();
+                        let host = format!("urn:uuid:{}", self.device);
+                        self.spawn(async move {
+                            let result = crate::summary_auth::chatgpt_sign_in(&host, move |url| {
+                                let _ = tx.send(Msg::AiAuthOpen(url));
+                                ctx.request_repaint();
+                            }).await;
+                            Msg::ChatGptAuthFinished(result)
+                        });
+                    } else if self.ai_auth_busy {
+                        ui.label("Waiting for browser authorization…");
+                    }
+                });
+            }
+            if provider == Provider::OpenRouter {
+                ui.horizontal_wrapped(|ui| {
+                    if self.openrouter_session_key.is_some() {
+                        ui.label("OpenRouter connected for this session");
+                        if t::quiet_button(ui, "Disconnect").clicked() {
+                            self.openrouter_session_key = None;
+                        }
+                    } else if ui.add_enabled_ui(!self.ai_auth_busy, |ui| t::quiet_button(ui, "Connect OpenRouter")).inner.clicked() {
+                        self.ai_auth_busy = true;
+                        let tx = self.tx.clone();
+                        let ctx = self.ctx.clone();
+                        self.spawn(async move {
+                            let result = crate::summary_auth::openrouter_sign_in(move |url| {
+                                let _ = tx.send(Msg::AiAuthOpen(url));
+                                ctx.request_repaint();
+                            }).await;
+                            Msg::AiAuthFinished(result)
+                        });
+                    } else if self.ai_auth_busy {
+                        ui.label("Waiting for browser authorization…");
+                    }
+                });
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if t::quiet_button(ui, "Test connection").clicked() {
@@ -12304,7 +12650,7 @@ impl App {
                     }
                     Load::Failed(err) => {
                         ui.label(
-                            RichText::new(err).size(11.0).color(t::DANGER),
+                            RichText::new(err).size(11.0).color(t::danger()),
                         );
                     }
                 }
@@ -12315,8 +12661,12 @@ impl App {
     /// "Browse models": the provider's own list, searchable, and a click puts
     /// the model in the Model field.
     fn ai_model_picker(&mut self, ui: &mut Ui, provider: crate::summary::Provider) {
-        let shown = matches!(&self.ai_models, Some((listed, at, _)) if *listed == provider
-            && (provider.endpoint().is_some() || at == self.settings.ai_endpoint.trim()));
+        let chatgpt = self.using_chatgpt();
+        let shown = self.ai_models.as_ref().is_some_and(|catalog| {
+            catalog.provider == provider
+                && catalog.chatgpt == chatgpt
+                && (provider.endpoint().is_some() || catalog.endpoint == self.settings.ai_endpoint.trim())
+        });
         ui.horizontal(|ui| {
             let label = if shown { "Refresh models" } else { "Browse models" };
             if t::quiet_button(ui, label).clicked() {
@@ -12326,9 +12676,9 @@ impl App {
                 self.ai_models = None;
             }
         });
-        let Some((_, _, list)) = self.ai_models.as_ref().filter(|_| shown) else { return };
+        let Some(catalog) = self.ai_models.as_ref().filter(|_| shown) else { return };
         let mut picked = None;
-        match list {
+        match &catalog.models {
             Load::Idle => {}
             Load::Loading => {
                 ui.horizontal(|ui| {
@@ -12337,7 +12687,7 @@ impl App {
                 });
             }
             Load::Failed(err) => {
-                ui.label(RichText::new(err).size(11.0).color(t::DANGER));
+                ui.label(RichText::new(err).size(11.0).color(t::danger()));
             }
             Load::Ready(models) => {
                 ui.add_space(6.0);
@@ -12358,7 +12708,7 @@ impl App {
                             || model.name.to_ascii_lowercase().contains(&search)
                     });
                     for model in matching {
-                        let chosen = self.settings.ai_model.trim() == model.id;
+                        let chosen = self.effective_ai_model() == model.id;
                         let title = if model.name.is_empty() { model.id.clone() } else { format!("{}  ·  {}", model.name, model.id) };
                         let mut facts = Vec::new();
                         if let Some(context) = model.context {
@@ -12383,7 +12733,11 @@ impl App {
             }
         }
         if let Some(id) = picked {
-            self.settings.ai_model = id;
+            if self.using_chatgpt() {
+                self.chatgpt_model = id;
+            } else {
+                self.settings.ai_model = id;
+            }
         }
     }
 
@@ -12421,7 +12775,7 @@ impl App {
                 // desktop app is not signed in on this machine stay
                 // visibly disabled, so they read as "not installed"
                 // rather than as a build that lacks them.
-                let clouds = sync::detect_clouds();
+                let clouds = &self.sync_clouds;
                 ui.label(
                     RichText::new(
                         "UnlistD writes into the folder a signed-in desktop client already syncs, so only installed clients can be picked here. Folder and WebDAV below work with anything else.",
@@ -12459,10 +12813,10 @@ impl App {
                     self.save_settings();
                     self.sync_now();
                 }
-                if let Some(path) = sync::cloud_folder(&self.settings.sync_cloud) {
+                if let Some(mount) = self.sync_clouds.iter().find(|mount| mount.key == self.settings.sync_cloud) {
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new(path.display().to_string())
+                        RichText::new(mount.path.display().to_string())
                             .size(11.0)
                             .color(t::dim_2()),
                     );
@@ -12481,12 +12835,11 @@ impl App {
                         .hint_text("~/Library/Mobile Documents/com~apple~CloudDocs/UnlistD")
                         .desired_width(width),
                 );
-                let presets = sync::presets();
-                if !presets.is_empty() {
+                if !self.sync_clouds.is_empty() {
                     ui.horizontal_wrapped(|ui| {
-                        for preset in presets {
-                            if t::button(ui, t::Kind::Quiet, &preset.label, 12.0, Vec2::new(0.0, 28.0)).clicked() {
-                                self.settings.sync_folder = preset.path;
+                        for mount in &self.sync_clouds {
+                            if t::button(ui, t::Kind::Quiet, mount.label, 12.0, Vec2::new(0.0, 28.0)).clicked() {
+                                self.settings.sync_folder = mount.path.display().to_string();
                             }
                         }
                     });
@@ -12576,26 +12929,14 @@ impl App {
                         self.open_rclone_setup();
                     }
                     if t::quiet_button(ui, "Refresh").clicked() {
-                        self.settings.rclone_ok = sync::rclone_works();
-                        self.settings.rclone_remotes = sync::rclone_remotes();
-                        if self.settings.sync_rclone.trim().is_empty()
-                            && self.settings.rclone_remotes.len() == 1
-                        {
-                            if let Some(name) = self.settings.rclone_remotes.first().cloned() {
-                                self.settings.sync_rclone = format!("{name}:UnlistD");
-                            }
-                        }
+                        self.probe_sync_options();
                     }
-                    let binary = sync::rclone_binary();
-                    ui.label(
-                        RichText::new(if self.settings.rclone_ok {
-                            format!("rclone found at {}", binary.display())
-                        } else {
-                            format!("rclone not found at {}", binary.display())
-                        })
-                        .size(11.0)
-                        .color(if self.settings.rclone_ok { t::dim_2() } else { t::DANGER }),
-                    );
+                    if self.sync_options_loading {
+                        t::sub(ui, "Checking sync tools…");
+                    } else if let Some(path) = &self.sync_rclone_binary {
+                        let label = if self.settings.rclone_ok { "rclone found" } else { "rclone unavailable" };
+                        t::sub(ui, &format!("{label} at {}", path.display()));
+                    }
                 });
             }
 
@@ -12667,7 +13008,7 @@ impl App {
             if let Some(note) = &self.library_note {
                 let (line, color) = match note {
                     Ok(line) => (line, t::text()),
-                    Err(line) => (line, t::DANGER),
+                    Err(line) => (line, t::danger()),
                 };
                 ui.add_space(6.0);
                 ui.label(RichText::new(line).size(12.0).color(color));
@@ -12728,7 +13069,7 @@ impl App {
                     format!("Saved to {}", path.display()),
                     t::dim(),
                 ),
-                UpdateState::Failed { err, .. } => (err.clone(), t::DANGER),
+                UpdateState::Failed { err, .. } => (err.clone(), t::danger()),
             };
             ui.label(RichText::new(status).size(12.0).color(color));
             ui.add_space(6.0);
@@ -13411,7 +13752,7 @@ impl App {
         ui.add_space(40.0);
         ui.label(RichText::new("Something went wrong").font(t::semibold(15.0)));
         ui.add_space(t::SPACE_1);
-        ui.label(RichText::new(message).size(13.0).color(t::DANGER));
+        ui.label(RichText::new(message).size(13.0).color(t::danger()));
         ui.add_space(t::SPACE_3);
         if t::quiet_button(ui, "Try again").clicked() {
             match which {
@@ -13570,7 +13911,7 @@ impl App {
         if let Some(note) = &self.account_note {
             let (line, color) = match note {
                 Ok(line) => (line, t::text()),
-                Err(line) => (line, t::DANGER),
+                Err(line) => (line, t::danger()),
             };
             ui.add_space(6.0);
             ui.label(RichText::new(line).size(12.0).color(color));
@@ -13874,6 +14215,7 @@ impl eframe::App for App {
                 bottom: 20,
             })
         };
+        let watch_picture_before = self.picture() == crate::pip::Picture::WatchPage;
         egui::CentralPanel::default()
             .frame(frame)
             .show(ctx, |ui| {
@@ -13968,7 +14310,7 @@ impl eframe::App for App {
         }
         self.draw_opening(ctx);
         self.draw_closing(ctx);
-        self.show_away_picture(ctx);
+        self.show_away_picture(ctx, watch_picture_before);
         if self.scrubbing {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         } else if self.fullscreen && !self.bookmark_menu_open && !self.playback_menu_open {
@@ -14288,6 +14630,7 @@ fn download_status(row: &db::Download, cancelling: bool) -> (String, Color32) {
         DownloadState::Queued => ("Waiting".to_string(), t::dim_2()),
         DownloadState::Running if cancelling => ("Cancelling…".to_string(), t::dim_2()),
         DownloadState::Running => ("Downloading".to_string(), t::dim_2()),
+        DownloadState::Done if !row.error.is_empty() => (format!("Saved locally. {}", row.error), t::danger()),
         DownloadState::Done => {
             let name = Path::new(&row.file_path)
                 .file_name()
@@ -14295,7 +14638,7 @@ fn download_status(row: &db::Download, cancelling: bool) -> (String, Color32) {
                 .unwrap_or_default();
             (format!("Saved as {name}"), t::dim_2())
         }
-        DownloadState::Failed => (format!("Failed: {}", row.error), t::DANGER),
+        DownloadState::Failed => (format!("Failed: {}", row.error), t::danger()),
         DownloadState::Cancelled => ("Cancelled".to_string(), t::dim_2()),
         DownloadState::Interrupted => ("Interrupted when UnlistD closed".to_string(), t::dim_2()),
     }
@@ -14681,7 +15024,7 @@ fn draw_note(ui: &mut Ui, note: &mut NoteEditor) -> Option<String> {
 /// "Saving…" while edits wait, "Saved" once written, and a failure in red.
 fn note_status(ui: &mut Ui, note: &NoteEditor) {
     let (text, color) = match &note.save {
-        NoteSave::Failed(reason) => (reason.as_str(), t::DANGER),
+        NoteSave::Failed(reason) => (reason.as_str(), t::danger()),
         _ if note.dirty => ("Saving…", t::dim_2()),
         NoteSave::Saved => ("Saved", t::dim_2()),
         NoteSave::Idle => return,
@@ -15389,13 +15732,16 @@ fn watch_progress(live: bool, duration_hint: i64, position: f64, reported: f64) 
     }
 }
 
-/// Where a looked-up stream starts. A first start uses its own start point;
-/// a video reopened while it plays (a quality change, a stalled picture) goes
-/// to a seek made during the lookup, else on from where it has played to.
+fn relative_seek_target(position: f64, pending: Option<f64>, delta: f64, limit: f64) -> f64 {
+    (pending.unwrap_or(position) + delta).clamp(0.0, limit)
+}
+
+/// An explicit seek during stream lookup wins. Otherwise a first load uses
+/// its saved start, and an active reload continues from the playback clock.
 fn arrival_start(pending: &PendingPlay, last_seek: Option<f64>, snapshot: crate::embed::Snapshot) -> f64 {
     match (pending.reopen, last_seek) {
-        (false, _) => pending.start_at,
-        (true, Some(seek)) => seek,
+        (_, Some(seek)) => seek,
+        (false, None) => pending.start_at,
         (true, None) if snapshot.started => snapshot.position,
         (true, None) => pending.start_at,
     }
@@ -15435,8 +15781,17 @@ mod tests {
     }
 
     #[test]
-    fn a_first_start_uses_its_own_start_point() {
-        assert_eq!(arrival_start(&reopening(false), Some(300.0), played_to(130.0)), 120.0);
+    fn relative_shortcut_uses_the_pending_resume_before_the_clock_starts() {
+        assert_eq!(relative_seek_target(0.0, Some(120.0), 10.0, f64::MAX), 130.0);
+        assert_eq!(relative_seek_target(0.0, Some(130.0), 10.0, f64::MAX), 140.0);
+        assert_eq!(relative_seek_target(120.0, Some(240.0), 10.0, f64::MAX), 250.0);
+    }
+
+    #[test]
+    fn a_seek_during_first_load_lookup_overrides_the_saved_start() {
+        assert_eq!(arrival_start(&reopening(false), Some(300.0), played_to(0.0)), 300.0);
+        assert_eq!(arrival_start(&reopening(false), Some(0.0), played_to(0.0)), 0.0);
+        assert_eq!(arrival_start(&reopening(false), None, played_to(0.0)), 120.0);
     }
 
     fn memory_library() -> Mutex<Connection> {
