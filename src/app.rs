@@ -4873,11 +4873,11 @@ impl App {
         if !self.player.is_active() {
             return;
         }
+        let starting = !self.player.is_external() && self.player.embedded.startup_position().is_some();
         let snapshot = self.player.snapshot();
         let delta = snapshot.position - self.last_pos;
-        let starting = self.pending_play.is_some()
-            || (!self.player.is_external() && self.player.embedded.startup_position().is_some());
-        if !starting && snapshot.started && !snapshot.paused && delta > 0.0 && delta < 2.5 {
+        let first_lookup = self.pending_play.as_ref().is_some_and(|pending| !pending.reopen);
+        if !starting && !first_lookup && snapshot.started && !snapshot.paused && delta > 0.0 && delta < 2.5 {
             self.watch_acc += delta;
         }
         self.last_pos = snapshot.position;
@@ -4895,7 +4895,7 @@ impl App {
             }
         }
 
-        if !starting && self.settings.sponsor_enabled && snapshot.started && !snapshot.paused {
+        if !starting && self.pending_play.is_none() && self.settings.sponsor_enabled && snapshot.started && !snapshot.paused {
             // Segments can have arrived before the video was found to be live.
             let recorded = self.player.now().map(|now| now.video_id.clone()).filter(|id| !self.is_live(id));
             if let Some(id) = recorded {
@@ -8673,15 +8673,13 @@ impl App {
                     .on_hover_text("Back 10 seconds (J)")
                     .clicked()
                 {
-                    self.player.seek_to((snapshot.position - 10.0).max(0.0));
+                    self.seek_by(-10.0);
                 }
                 if t::player_icon_button(ui, t::Icon::SkipForward, 34.0)
                     .on_hover_text("Forward 10 seconds (L)")
                     .clicked()
                 {
-                    let limit = if duration > 0.0 { duration } else { f64::MAX };
-                    self.player
-                        .seek_to((snapshot.position + 10.0).min(limit));
+                    self.seek_by(10.0);
                 }
             }
 
@@ -15785,6 +15783,7 @@ mod tests {
     fn relative_shortcut_uses_the_pending_resume_before_the_clock_starts() {
         assert_eq!(relative_seek_target(0.0, Some(120.0), 10.0, f64::MAX), 130.0);
         assert_eq!(relative_seek_target(0.0, Some(130.0), 10.0, f64::MAX), 140.0);
+        assert_eq!(relative_seek_target(120.0, Some(240.0), 10.0, f64::MAX), 250.0);
     }
 
     #[test]

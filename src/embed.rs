@@ -73,6 +73,7 @@ const MPV_FORMAT_DOUBLE: c_int = 5;
 const MPV_EVENT_END_FILE: c_int = 7;
 const MPV_EVENT_FILE_LOADED: c_int = 8;
 const MPV_EVENT_COMMAND_REPLY: c_int = 5;
+const MPV_EVENT_GET_PROPERTY_REPLY: c_int = 3;
 const MPV_EVENT_PLAYBACK_RESTART: c_int = 21;
 /// What `mpv_wait_event` returns when its wait ran out with nothing to report.
 const MPV_EVENT_NONE: c_int = 0;
@@ -98,6 +99,12 @@ extern "C" {
         format: c_int,
     ) -> c_int;
     fn mpv_wait_event(ctx: Handle, timeout: f64) -> *mut MpvEvent;
+    fn mpv_get_property_async(
+        ctx: Handle,
+        reply_userdata: u64,
+        name: *const c_char,
+        format: c_int,
+    ) -> c_int;
 
     fn mpv_render_context_create(
         res: *mut RenderCtx,
@@ -1065,6 +1072,14 @@ impl Inner {
         Some(inner)
     }
 
+    fn apply_startup_seek(&self, seek: &mut StartupSeek) {
+        if let Some((request, target)) = seek.restart(Instant::now()) {
+            if !self.queue_command(request, &["seek", &target.to_string(), "absolute"]) {
+                seek.reply(request, false);
+            }
+        }
+    }
+
     fn event_loop(self: Arc<Self>) {
         let mut last_stall_check = Instant::now();
         loop {
@@ -1094,10 +1109,33 @@ impl Inner {
                 }
                 MPV_EVENT_PLAYBACK_RESTART => {
                     if let Ok(mut seek) = self.startup_seek.lock() {
-                        if let Some((request, target)) = seek.restart(Instant::now()) {
-                            if !self.queue_command(request, &["seek", &target.to_string(), "absolute"]) {
+                        let completed = seek.pending.as_ref().filter(|startup| {
+                            startup.seek_dispatched.is_some() && startup.target.is_none()
+                        });
+                        if let Some(startup) = completed {
+                            let request = startup.request;
+                            // SAFETY: mpv receives a valid handle and static property name.
+                            // Query after restart so the UI never skips using the old clock.
+                            let queued = unsafe {
+                                mpv_get_property_async(self.mpv, request, c"time-pos".as_ptr(), MPV_FORMAT_DOUBLE)
+                            };
+                            if queued < 0 {
                                 seek.reply(request, false);
                             }
+                        } else {
+                            self.apply_startup_seek(&mut seek);
+                        }
+                    }
+                }
+                MPV_EVENT_GET_PROPERTY_REPLY if event.reply_userdata != 0 => {
+                    if let Ok(mut seek) = self.startup_seek.lock() {
+                        if seek.pending.as_ref().is_some_and(|startup| startup.request == event.reply_userdata) {
+                            if event.error >= 0 && !event.data.is_null() {
+                                // SAFETY: libmpv supplies an event property until the next wait.
+                                let property = unsafe { &*event.data.cast::<MpvEventProperty>() };
+                                self.on_property("time-pos", property);
+                            }
+                            self.apply_startup_seek(&mut seek);
                         }
                     }
                 }
