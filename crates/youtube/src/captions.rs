@@ -30,9 +30,16 @@ impl YouTube {
 
     /// Plain-text transcript with `[h:mm:ss]` stamps, ready for a summary.
     pub async fn transcript(&self, video_id: &str) -> Result<String, String> {
+        self.transcript_with_track(video_id).await.map(|(_, text)| text)
+    }
+
+    /// Caption track label and timestamped transcript text.
+    pub async fn transcript_with_track(&self, video_id: &str) -> Result<(String, String), String> {
         let tracks = self.caption_tracks(video_id).await?;
-        let track = preferred(&tracks).ok_or("This video has no captions, so there is nothing to summarize.")?;
-        read_vtt(&self.get(&format!("{}&fmt=vtt", track.url)).await?)
+        let track = preferred(&tracks).ok_or("This video has no captions.")?;
+        let text = read_vtt(&self.get(&format!("{}&fmt=vtt", track.url)).await?)?;
+        let label = if track.label.is_empty() { &track.language } else { &track.label };
+        Ok((label.clone(), text))
     }
 }
 

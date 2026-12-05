@@ -441,8 +441,9 @@ impl App {
         let forced = self.away.aids.hover == Some(HoverAid::Mini);
         let shown = t::ease_drawer(self.away.mini_travel);
         let mut action = None;
+        // Keep the playback overlay above regular windows as focus moves.
         egui::Area::new(egui::Id::new("mini-player"))
-            .order(egui::Order::Middle)
+            .order(egui::Order::Foreground)
             .fixed_pos(rect.min + Vec2::new(0.0, MINI_RISE * (1.0 - shown)))
             .constrain(false)
             .show(ctx, |ui| {

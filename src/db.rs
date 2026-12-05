@@ -639,6 +639,35 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
         );
         CREATE INDEX IF NOT EXISTS video_chats_by_video ON video_chats(video_id, id);
 
+        CREATE TABLE IF NOT EXISTS watch_projects (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS watch_project_videos (
+            project TEXT NOT NULL,
+            video TEXT NOT NULL,
+            card TEXT NOT NULL,
+            PRIMARY KEY(project, video)
+        );
+        CREATE TABLE IF NOT EXISTS watch_project_drafts (
+            id INTEGER PRIMARY KEY,
+            project TEXT NOT NULL,
+            body TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS watch_chat_threads (
+            id TEXT PRIMARY KEY,
+            scope TEXT NOT NULL,
+            name TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS watch_transcripts (
+            video TEXT PRIMARY KEY,
+            label TEXT NOT NULL,
+            body TEXT NOT NULL
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS watch_transcript_search USING fts5(
+            video UNINDEXED, body
+        );
+
         -- When each synced preference was last changed here, so a merge can tell
         -- a real edit from another machine's default.
         CREATE TABLE IF NOT EXISTS settings_meta (
