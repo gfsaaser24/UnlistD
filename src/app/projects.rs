@@ -214,7 +214,7 @@ fn excerpts(conn: &Connection, project: &str, request: &str) -> rusqlite::Result
              LEFT JOIN matches m ON m.rowid = s.rowid
          )
          SELECT video, body, card FROM ranked
-         ORDER BY {order}, source_order, chunk_order LIMIT 8"
+         ORDER BY (named AND slot = 1) DESC, {order}, source_order, chunk_order LIMIT 8"
     );
     let mut stmt = conn.prepare(&sql)?;
     let hits = stmt
@@ -831,17 +831,24 @@ mod tests {
                 params![id, serde_json::to_string(&card).unwrap()],
             )
             .unwrap();
-            replace_transcript(&conn, &id, "English", "[0:12] Start the motor").unwrap();
+            let text = if number == 9 {
+                "[0:34] The Blue Engine
+"
+                .repeat(160)
+            } else {
+                "[0:12] Start the motor".to_owned()
+            };
+            replace_transcript(&conn, &id, "English", &text).unwrap();
         }
-        let context = excerpts(
-            &conn,
-            "project",
+        for prompt in [
             "Compare ‘The Blue Engine’ vs. THE RED ENGINE",
-        )
-        .unwrap();
-        assert!(context.contains("Video video000008: The Red Engine"));
-        assert!(context.contains("Video video000009: The Blue Engine"));
-        assert_eq!(context.matches("Video ").count(), 8);
+            "How does The Blue Engine differ from The Red Engine?",
+        ] {
+            let context = excerpts(&conn, "project", prompt).unwrap();
+            assert!(context.contains("Video video000008: The Red Engine"));
+            assert!(context.contains("Video video000009: The Blue Engine"));
+            assert_eq!(context.matches("Video ").count(), 8);
+        }
     }
 
     #[test]
