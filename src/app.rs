@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 use crate::update::{self, Release};
 
 mod away;
+mod projects;
 
 /// Left inset shared by the sidebar heading, nav labels and channel rows, so
 /// their text and icons all start on the same edge.
@@ -57,6 +58,7 @@ enum Route {
     Downloads,
     /// Every video with a note. Which one is open is the page's own state.
     Notes,
+    Projects,
     Stats,
     Settings,
     /// Google's sign-in page, in a web view over the content area.
@@ -77,6 +79,7 @@ impl Route {
             Route::History => "history",
             Route::Downloads => "downloads",
             Route::Notes => "notes",
+            Route::Projects => "projects",
             Route::Stats => "stats",
             Route::Settings | Route::SignIn => "settings",
         }
@@ -131,6 +134,8 @@ enum Msg {
     RemotePlaylist(u64, Result<PlaylistPage, String>),
     RemotePlaylistMore(u64, Result<Page<VideoCard>, String>),
     Summary(String, Result<String, String>),
+    Transcript(String, Result<(String, String), String>),
+    TranscriptIndexed(String, Result<(), String>),
     Sponsor(String, Result<Vec<crate::sponsor::Segment>, String>),
     Recommendations(Vec<String>),
     AiTest(Result<String, String>),
@@ -147,6 +152,7 @@ enum Msg {
     /// The video, the conversation that asked, who answered (as
     /// `summary::SummaryConfig::chat_owner` names it), and the answer.
     ChatReply(String, u64, String, Result<String, String>),
+    ChatDelta(String, u64, String),
     Stream(String, u32, Result<Resolved, stream::NoStream>),
     /// What some of the channels of a feed refresh answered.
     FeedBatch(Vec<(String, Result<ChannelFeed, String>)>),
@@ -1481,6 +1487,47 @@ struct ModelCatalog {
     models: Load<Vec<crate::summary::ModelInfo>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WatchPanel {
+    Transcript,
+    Chat,
+}
+
+struct TranscriptView {
+    label: String,
+    stamped: String,
+    plain: String,
+    cues: Vec<TranscriptCue>,
+}
+
+struct TranscriptCue {
+    label: String,
+    seconds: u64,
+    offset: usize,
+}
+
+impl TranscriptView {
+    fn new(label: String, stamped: String) -> Self {
+        let mut plain = String::new();
+        let mut cues = Vec::new();
+        let mut offset = 0;
+        for line in stamped.lines() {
+            let caption = if let Some((stamp, caption)) = line.strip_prefix('[').and_then(|line| line.split_once("] ")) {
+                if let Some(seconds) = projects::stamp_seconds(stamp) {
+                    cues.push(TranscriptCue { label: stamp.to_owned(), seconds, offset });
+                }
+                caption
+            } else {
+                line
+            };
+            plain.push_str(caption);
+            plain.push('\n');
+            offset += caption.chars().count() + 1;
+        }
+        Self { label, stamped, plain, cues }
+    }
+}
+
 pub struct App {
     rt: tokio::runtime::Runtime,
     tx: Sender<Msg>,
@@ -1793,6 +1840,14 @@ pub struct App {
     summary_open: bool,
     /// What the user asks of the video, typed under Summarize.
     ai_prompt: String,
+    chat_drafts: HashMap<String, String>,
+    projects: projects::Projects,
+    chat_tasks: HashMap<String, tokio::task::AbortHandle>,
+    chat_failed: HashMap<String, String>,
+    chat_partial: HashMap<String, String>,
+    watch_panel: Option<WatchPanel>,
+    watch_panel_trigger: Option<egui::Id>,
+    transcripts: HashMap<String, Load<TranscriptView>>,
     /// The conversation on screen: its video, its turns as stored, and why
     /// the last request failed.
     chat_for: String,
@@ -2186,6 +2241,14 @@ impl App {
             summary_for: String::new(),
             summary_open: false,
             ai_prompt: String::new(),
+            chat_drafts: HashMap::new(),
+            projects: projects::Projects::default(),
+            chat_tasks: HashMap::new(),
+            chat_failed: HashMap::new(),
+            chat_partial: HashMap::new(),
+            watch_panel: None,
+            watch_panel_trigger: None,
+            transcripts: HashMap::new(),
             chat_for: String::new(),
             chat: Vec::new(),
             chat_error: None,
@@ -5114,6 +5177,22 @@ impl App {
                     }
                 }
             }
+            Msg::Transcript(id, result) => {
+                if let Ok((label, text)) = &result {
+                    self.projects.indexing.insert(id.clone());
+                    projects::index_background(self.db_path.clone(), self.tx.clone(), self.ctx.clone(), id.clone(), label.clone(), text.clone());
+                }
+                self.transcripts.insert(id, match result {
+                    Ok((label, text)) => Load::Ready(TranscriptView::new(label, text)),
+                    Err(error) => Load::Failed(error),
+                });
+            }
+            Msg::TranscriptIndexed(id, result) => {
+                self.projects.indexing.remove(&id);
+                if let Err(error) = result {
+                    self.toast(error);
+                }
+            }
             Msg::Summary(id, result) => {
                 if self.summary_for == id {
                     self.summary = loaded(result);
@@ -5165,9 +5244,16 @@ impl App {
                     Err(error) => self.toast(error),
                 }
             }
+            Msg::ChatDelta(id, conversation, text) => {
+                if self.chat_waiting.get(&id) == Some(&conversation) {
+                    self.chat_partial.entry(id).or_default().push_str(&text);
+                }
+            }
             Msg::ChatReply(id, conversation, owner, result) => {
                 if self.chat_waiting.get(&id) == Some(&conversation) {
                     self.chat_waiting.remove(&id);
+                    self.chat_tasks.remove(&id);
+                    self.chat_partial.remove(&id);
                     let answer = result.map(|text| db::ChatMessage {
                         provider: owner,
                         role: "assistant".into(),
@@ -5175,6 +5261,9 @@ impl App {
                     });
                     if let Ok(turn) = &answer {
                         let _ = self.with_db(|conn| db::add_chat_message(conn, &id, turn));
+                    }
+                    if let Err(error) = &answer {
+                        self.chat_failed.insert(id.clone(), error.clone());
                     }
                     if self.chat_for == id {
                         match answer {
@@ -6800,6 +6889,7 @@ impl App {
                     ("saved", "Saved", Route::Saved),
                     ("playlists", "Playlists", Route::Playlists),
                     ("notes", "Notes", Route::Notes),
+                    ("projects", "Projects", Route::Projects),
                     ("history", "History", Route::History),
                     ("downloads", "Downloads", Route::Downloads),
                     ("stats", "Statistics", Route::Stats),
@@ -10007,38 +10097,71 @@ impl App {
             }
         }
 
-        if self.settings.ai_enabled {
-            self.watch_chat(ui, card);
-        }
     }
 
     /// The conversation about this video: every turn so far, kept on this
     /// device, and a field for the next one. The model gets the whole
     /// conversation with the transcript each time.
-    fn watch_chat(&mut self, ui: &mut Ui, card: &VideoCard) {
-        if self.chat_for != card.id {
-            self.chat_for = card.id.clone();
-            self.chat = self.with_db(|conn| db::chat_messages(conn, &card.id)).unwrap_or_default();
-            self.chat_error = None;
+    fn watch_chat(&mut self, ui: &mut Ui, card: Option<&VideoCard>, project: Option<&str>) {
+        let scope = project.or_else(|| card.map(|card| card.id.as_str())).expect("chat scope");
+        let thread = self.chat_thread_picker(ui, scope);
+        if self.chat_for != thread {
+            let previous = std::mem::replace(&mut self.chat_for, thread.clone());
+            self.chat_drafts.insert(previous, std::mem::take(&mut self.ai_prompt));
+            self.ai_prompt = self.chat_drafts.remove(&thread).unwrap_or_default();
+            self.chat = self.with_db(|conn| db::chat_messages(conn, &thread)).unwrap_or_default();
+            self.chat_error = self.chat_failed.get(&thread).cloned();
         }
+        ui.label(self.effective_ai_model());
         ui.add_space(10.0);
-        if !self.chat.is_empty() {
+        let mut jump = None;
+        {
             t::panel_frame().inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                tall_list(ui, 0.65).id_salt("video-chat").stick_to_bottom(true).show(ui, |ui| {
+                let height = (ui.available_height() - 160.0).clamp(80.0, if project.is_some() && card.is_none() { 420.0 } else { f32::MAX });
+                egui::ScrollArea::vertical().max_height(height).auto_shrink([false, false])
+                    .id_salt(("video-chat", &thread)).stick_to_bottom(true).show(ui, |ui| {
+                    if self.chat.is_empty() {
+                        ui.label(if project.is_some() { "Ask about videos in this project." } else { "Ask about this video." });
+                    }
                     for turn in &self.chat {
                         let you = turn.role == "user";
                         ui.label(
-                            RichText::new(if you { "You" } else { "AI" })
+                            RichText::new(if you { "You" } else if turn.role == "stopped" { "AI · stopped" } else { "AI" })
                                 .font(t::semibold(11.5))
                                 .color(if you { t::dim() } else { t::accent_soft() }),
                         );
-                        ui.add(egui::Label::new(RichText::new(&turn.content).size(12.3)).wrap());
+                        ui.add(egui::Label::new(RichText::new(&turn.content).size(12.3)).wrap().selectable(true));
+                        if !you {
+                            ui.horizontal(|ui| {
+                                if ui.link("Copy reply").clicked() {
+                                    ui.ctx().copy_text(turn.content.clone());
+                                }
+                                if let Some(project) = project {
+                                    if ui.link("Save draft").clicked() {
+                                        self.with_db(|conn| conn.execute(
+                                            "INSERT INTO watch_project_drafts(project, body) VALUES (?1, ?2)",
+                                            rusqlite::params![project, turn.content],
+                                        ));
+                                    }
+                                }
+                            });
+                            if let Some(target) = self.chat_source_links(ui, &turn.content, card, project) { jump = Some(target); }
+                        }
                         ui.add_space(8.0);
+                    }
+                    if let Some(partial) = self.chat_partial.get(&thread) {
+                        ui.add(egui::Label::new(partial).wrap().selectable(true));
                     }
                 });
             });
             ui.add_space(6.0);
+        }
+        if let Some((source, seconds)) = jump {
+            let source_card = self.find_card(&source)
+                .or_else(|| project.and_then(|project| self.project_card(project, &source)))
+                .unwrap_or_else(|| Self::stored_card(&source, "", "", "", 0));
+            self.open_video_at(&source_card, Some(seconds as f64));
         }
         // Only while a chat has turns does the notice need its destination.
         if !self.chat.is_empty() {
@@ -10052,47 +10175,74 @@ impl App {
                 ui.add_space(4.0);
             }
         }
+        if !self.settings.ai_enabled || !(self.settings.has_ai_key || !self.settings.ai_key.trim().is_empty()
+            || self.using_chatgpt()
+            || (self.settings.ai_provider == crate::summary::Provider::OpenRouter && self.openrouter_session_key.is_some()))
+        {
+            if ui.link("Open AI settings").clicked() {
+                self.open_settings(SettingsLink::AiSummaries);
+            }
+            return;
+        }
         let mut send = false;
-        ui.horizontal(|ui| {
+        ui.vertical(|ui| {
             let field = ui.add(
                 egui::TextEdit::multiline(&mut self.ai_prompt)
+                    .id_salt(("chat-draft", &thread))
                     .margin(t::FIELD_MARGIN)
-                    .desired_rows(1)
+                    .desired_rows(3)
+                    .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter))
                     .hint_text(if self.chat.is_empty() {
-                        "Ask anything about this video: the tools it uses, the steps as a checklist, a translation…"
+                        if project.is_some() { "Ask about this project" } else { "Ask about this video" }
                     } else {
                         "Ask a follow-up"
                     })
-                    .desired_width((ui.available_width() - 140.0).max(160.0)),
+                    .desired_width(ui.available_width()),
             );
-            let enter = field.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter) && input.modifiers.command);
-            let waiting = self.chat_waiting.contains_key(&card.id);
-            if (t::quiet_button(ui, "Ask").clicked() || enter) && !waiting {
+            let enter = field.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter) && !input.modifiers.shift);
+            let waiting = self.chat_waiting.contains_key(&thread);
+            if (t::quiet_button(ui, "Send").clicked() || enter) && !waiting {
                 send = true;
             }
             if !self.chat.is_empty() && t::quiet_button(ui, "Clear").clicked() {
-                match self.with_db(|conn| db::clear_chat(conn, &card.id)) {
+                match self.with_db(|conn| db::clear_chat(conn, &thread)) {
                     Some(Ok(())) => {
                         self.chat.clear();
                         self.chat_error = None;
-                        self.chat_waiting.remove(&card.id);
-                        *self.chat_conversation.entry(card.id.clone()).or_default() += 1;
+                        self.stop_chat(&thread);
+                        self.chat_failed.remove(&thread);
+                        self.chat_partial.remove(&thread);
                     }
                     _ => self.chat_error = Some("Couldn’t clear this chat; it is still saved.".into()),
                 }
             }
         });
-        if self.chat_waiting.contains_key(&card.id) {
+        if self.chat_waiting.contains_key(&thread) {
             ui.horizontal(|ui| {
                 t::spinner(ui);
                 ui.label(RichText::new("Thinking…").size(11.0).color(t::dim_2()));
+                if ui.button("Stop").clicked() {
+                    self.stop_chat(&thread);
+                    if let Some(content) = self.chat_partial.remove(&thread) {
+                        let provider = self.chat.last().map(|turn| turn.provider.clone()).unwrap_or_default();
+                        let turn = db::ChatMessage { provider, role: "stopped".into(), content };
+                        if matches!(self.with_db(|conn| db::add_chat_message(conn, &thread, &turn)), Some(Ok(()))) {
+                            self.chat.push(turn);
+                        }
+                    }
+                    self.chat_failed.insert(thread.clone(), "Stopped".into());
+                    self.chat_error = Some("Stopped".into());
+                }
             });
         }
         if let Some(err) = &self.chat_error {
             ui.label(RichText::new(err).size(12.0).color(t::danger()));
         }
-        if send {
-            self.send_chat(card);
+        let retry = (self.chat_failed.contains_key(&thread) || self.chat_error.as_deref() == Some("Stopped"))
+            && !self.chat_waiting.contains_key(&thread)
+            && ui.button("Retry last message").clicked();
+        if send || retry {
+            self.send_chat(card, project, &thread, retry);
         }
     }
 
@@ -10198,37 +10348,199 @@ impl App {
 
     /// Adds what the user typed to the video's chat, stores it, and asks the
     /// provider with the whole conversation. The answer is stored too.
-    fn send_chat(&mut self, card: &VideoCard) {
-        let request = self.ai_prompt.trim().to_string();
-        if request.is_empty() {
-            return;
+    fn stop_chat(&mut self, thread: &str) {
+        if let Some(task) = self.chat_tasks.remove(thread) {
+            task.abort();
         }
+        self.chat_waiting.remove(thread);
+        *self.chat_conversation.entry(thread.to_owned()).or_default() += 1;
+    }
+
+    fn send_chat(&mut self, card: Option<&VideoCard>, project: Option<&str>, thread: &str, retry: bool) {
         let Some(config) = self.ai_config() else {
-            self.toast("Add an API key in Settings → AI summaries.");
             self.open_settings(SettingsLink::AiSummaries);
             return;
         };
-        // Only the turns asked of this destination go back to it: a chat begun
-        // with another provider, or another custom address such as a local
-        // server, is not sent somewhere new.
         let owner = crate::summary::chat_owner(config.provider, &config.endpoint);
-        let history: Vec<db::ChatMessage> = self.chat.iter().filter(|turn| turn.provider == owner).cloned().collect();
-        let turn = db::ChatMessage { provider: owner.clone(), role: "user".into(), content: request.clone() };
-        if !matches!(self.with_db(|conn| db::add_chat_message(conn, &card.id, &turn)), Some(Ok(()))) {
-            self.chat_error = Some("Couldn’t save your message, so it was not sent.".into());
+        let mut history: Vec<_> = self.chat.iter().filter(|turn| turn.provider == owner && turn.role != "stopped").cloned().collect();
+        let request = if retry {
+            let Some(turn) = history.pop().filter(|turn| turn.role == "user") else { return };
+            turn.content
+        } else {
+            self.ai_prompt.trim().to_owned()
+        };
+        if request.is_empty() {
             return;
         }
-        self.chat.push(turn);
-        self.ai_prompt.clear();
-        let conversation = self.chat_conversation.get(&card.id).copied().unwrap_or_default();
-        self.chat_waiting.insert(card.id.clone(), conversation);
+        if !retry {
+            let turn = db::ChatMessage { provider: owner.clone(), role: "user".into(), content: request.clone() };
+            if !matches!(self.with_db(|conn| db::add_chat_message(conn, thread, &turn)), Some(Ok(()))) {
+                self.chat_error = Some("Couldn’t save your message, so it was not sent.".into());
+                return;
+            }
+            self.chat.push(turn);
+            self.ai_prompt.clear();
+        }
+        let conversation = self.chat_conversation.get(thread).copied().unwrap_or_default();
+        self.chat_waiting.insert(thread.to_owned(), conversation);
+        self.chat_failed.remove(thread);
+        self.chat_partial.remove(thread);
         self.chat_error = None;
         let youtube = self.youtube.clone();
-        let (id, title, channel) = (card.id.clone(), card.title.clone(), card.channel_name.clone());
-        self.spawn(async move {
-            let result = crate::summary::chat(&youtube, &config, &id, &title, &channel, &history, &request).await;
-            Msg::ChatReply(id, conversation, owner, result)
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let db_path = self.db_path.clone();
+        let id = thread.to_owned();
+        let cached = card.and_then(|card| self.transcripts.get(&card.id).and_then(Load::ready))
+            .map(|transcript| (transcript.label.clone(), transcript.stamped.clone()));
+        let card = card.cloned();
+        let project = project.map(str::to_owned);
+        let task = self.rt.spawn(async move {
+            let mut buffered = String::new();
+            let mut last = Instant::now();
+            let mut progress = |delta: &str| {
+                buffered.push_str(delta);
+                if last.elapsed() >= Duration::from_millis(45) {
+                    let _ = tx.send(Msg::ChatDelta(id.clone(), conversation, std::mem::take(&mut buffered)));
+                    ctx.request_repaint();
+                    last = Instant::now();
+                }
+            };
+            let result = if let Some(project) = project {
+                projects::answer(db_path, &config, project, &history, &request, &mut progress).await
+            } else if let Some(card) = card {
+                let was_cached = cached.is_some();
+                let transcript = match cached {
+                    Some(text) => Ok(text),
+                    None => youtube.transcript_with_track(&card.id).await,
+                };
+                match transcript {
+                    Ok((label, text)) => {
+                        if !was_cached {
+                            let _ = tx.send(Msg::Transcript(card.id.clone(), Ok((label, text.clone()))));
+                            ctx.request_repaint();
+                        }
+                        match projects::video_context(card.id, text, &request).await {
+                            Ok(context) => crate::summary::watch_chat(
+                                &config, &card.title, &card.channel_name, &context, &history, &request, &mut progress,
+                            ).await,
+                            Err(error) => Err(error),
+                        }
+                    }
+                    Err(error) => Err(error),
+                }
+            } else {
+                Err("Choose a video or project.".into())
+            };
+            let _ = tx.send(Msg::ChatReply(id, conversation, owner, result));
+            ctx.request_repaint();
         });
+        self.chat_tasks.insert(thread.to_owned(), task.abort_handle());
+    }
+
+    fn watch_tool_panel(&mut self, ui: &mut Ui, id: &str, panel: WatchPanel) {
+        ui.horizontal(|ui| {
+            for (label, tab) in [("Transcript", WatchPanel::Transcript), ("Chat", WatchPanel::Chat)] {
+                if ui.selectable_label(panel == tab, label).clicked() {
+                    self.watch_panel = Some(tab);
+                }
+            }
+            if ui.button("Close").clicked() {
+                self.watch_panel = None;
+                if let Some(trigger) = self.watch_panel_trigger {
+                    ui.memory_mut(|memory| memory.request_focus(trigger));
+                }
+            }
+        });
+        ui.separator();
+        if panel == WatchPanel::Chat {
+            if let Some(card) = self.detail.ready().filter(|detail| detail.card.id == id)
+                .map(|detail| detail.card.clone()).or_else(|| self.find_card(id))
+            {
+                self.request_transcript(id, false);
+                let project = self.watch_chat_project(ui, id);
+                self.watch_chat(ui, Some(&card), project.as_deref());
+            }
+            return;
+        }
+        let mut retry = false;
+        let mut quote = None;
+        let mut seek = None;
+        match self.transcripts.get(id) {
+            Some(Load::Ready(transcript)) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(&transcript.label);
+                    if ui.button("Copy transcript").clicked() {
+                        ui.ctx().copy_text(transcript.stamped.clone());
+                    }
+                });
+                let mut selected = None;
+                egui::ScrollArea::vertical()
+                    .id_salt(("transcript-scroll", id))
+                    .max_height((ui.available_height() - 34.0).max(40.0))
+                    .show(ui, |ui| {
+                        let left = ui.cursor().min.x;
+                        let gutter = 56.0;
+                        ui.horizontal_top(|ui| {
+                            ui.add_space(gutter);
+                            let mut read_only = transcript.plain.as_str();
+                            let output = egui::TextEdit::multiline(&mut read_only)
+                                .id_salt(("transcript-text", id))
+                                .desired_width(ui.available_width())
+                                .show(ui);
+                            selected = output.cursor_range
+                                .map(|range| range.as_sorted_char_range())
+                                .filter(|range| !range.is_empty());
+                            let low = output.galley.cursor_from_pos(Vec2::new(0.0, ui.clip_rect().min.y - output.galley_pos.y)).index;
+                            let high = output.galley.cursor_from_pos(Vec2::new(f32::MAX, ui.clip_rect().max.y - output.galley_pos.y)).index;
+                            let first = transcript.cues.partition_point(|cue| cue.offset < low).saturating_sub(1);
+                            for cue in transcript.cues[first..].iter().take_while(|cue| cue.offset <= high) {
+                                let bounds = output.galley.pos_from_cursor(egui::text::CCursor::new(cue.offset));
+                                let pos = egui::pos2(left, output.galley_pos.y + bounds.min.y);
+                                let rect = Rect::from_min_size(pos, Vec2::new(gutter, bounds.height()));
+                                if ui.is_rect_visible(rect) && ui.put(rect, egui::Link::new(&cue.label)).clicked() {
+                                    seek = Some(cue.seconds);
+                                }
+                            }
+                        });
+                    });
+                if let Some(range) = selected {
+                    if ui.button("Ask about selection").clicked() {
+                        quote = Some(transcript.plain.chars().skip(range.start).take(range.len()).collect::<String>());
+                    }
+                }
+            }
+            Some(Load::Loading) => { t::spinner(ui); }
+            Some(Load::Failed(error)) => {
+                ui.label(error);
+                retry = ui.button("Retry").clicked();
+            }
+            _ => { retry = true; }
+        }
+        if retry {
+            self.request_transcript(id, matches!(self.transcripts.get(id), Some(Load::Failed(_))));
+        }
+        if let Some(seconds) = seek {
+            if self.player.now().is_some_and(|now| now.video_id == id) {
+                self.player.seek_to(seconds as f64);
+            } else if let Some(card) = self.find_card(id) {
+                self.start_playback_at(&card, Some(seconds as f64));
+            }
+        }
+        if let Some(quote) = quote {
+            let thread = self.projects.selected_thread(id).to_owned();
+            let draft = if self.chat_for == thread {
+                &mut self.ai_prompt
+            } else {
+                self.chat_drafts.entry(thread).or_default()
+            };
+            if !draft.is_empty() {
+                draft.push_str("\n\n");
+            }
+            draft.push_str(&quote);
+            draft.push_str("\n\n");
+            self.watch_panel = Some(WatchPanel::Chat);
+        }
     }
 
     fn watch_description(&mut self, ui: &mut Ui, id: &str, meta: &str) {
@@ -10618,6 +10930,17 @@ impl App {
                     }
                     self.watch_note_panel(ui, &card, playing_this);
                     ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, panel) in [("Transcript", WatchPanel::Transcript), ("Chat", WatchPanel::Chat)] {
+                            let tab = ui.selectable_label(self.watch_panel == Some(panel), label);
+                            if tab.clicked() {
+                                self.watch_panel_trigger = Some(tab.id);
+                                self.watch_panel = if self.watch_panel == Some(panel) { None } else { Some(panel) };
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    });
+                    self.add_video_to_project(ui, &card);
                     self.watch_summary(ui, &card);
                     if show_comments {
                         ui.add_space(10.0);
@@ -14215,6 +14538,22 @@ impl eframe::App for App {
                 bottom: 20,
             })
         };
+        let watch_overlay = if let (false, Route::Watch(id), Some(panel)) = (immersive, self.route.clone(), self.watch_panel) {
+            let rect = ctx.available_rect();
+            if rect.width() < 680.0 {
+                Some((rect, id, panel))
+            } else {
+                let max_width = (rect.width() * 0.55).min(560.0);
+                egui::SidePanel::right("watch-tools")
+                    .default_width(360.0_f32.min(max_width))
+                    .width_range(240.0..=max_width)
+                    .resizable(true)
+                    .show(ctx, |ui| self.watch_tool_panel(ui, &id, panel));
+                None
+            }
+        } else {
+            None
+        };
         let watch_picture_before = self.picture() == crate::pip::Picture::WatchPage;
         egui::CentralPanel::default()
             .frame(frame)
@@ -14287,6 +14626,7 @@ impl eframe::App for App {
                             Route::History => self.view_history(ui),
                             Route::Downloads => self.view_downloads(ui),
                             Route::Notes => self.view_notes(ui),
+                            Route::Projects => self.view_projects(ui),
                             Route::Stats => self.view_stats(ui),
                             Route::Settings => self.view_settings(ui),
                             Route::SignIn => {}
@@ -14310,6 +14650,19 @@ impl eframe::App for App {
         }
         self.draw_opening(ctx);
         self.draw_closing(ctx);
+        if let Some((rect, id, panel)) = watch_overlay {
+            let width = (rect.width() * 0.68).min(360.0);
+            egui::Area::new(egui::Id::new("watch-tools-overlay"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(rect.right() - width, rect.top()))
+                .show(ctx, |ui| {
+                    egui::Frame::NONE.fill(t::bg()).inner_margin(12).show(ui, |ui| {
+                        ui.set_width((width - 24.0).max(0.0));
+                        ui.set_height((rect.height() - 24.0).max(0.0));
+                        self.watch_tool_panel(ui, &id, panel);
+                    });
+                });
+        }
         self.show_away_picture(ctx, watch_picture_before);
         if self.scrubbing {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -15378,6 +15731,7 @@ fn start_route(value: &str) -> Option<Route> {
             "history" => Some(Route::History),
             "downloads" => Some(Route::Downloads),
             "notes" => Some(Route::Notes),
+            "projects" => Some(Route::Projects),
             "saved" => Some(Route::Saved),
             "playlists" => Some(Route::Playlists),
             "stats" => Some(Route::Stats),

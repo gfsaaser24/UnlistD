@@ -1,0 +1,634 @@
+use super::*;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashSet;
+
+#[derive(Default)]
+pub(super) struct Projects {
+    active: Option<String>,
+    name: String,
+    chosen_threads: HashMap<String, String>,
+    pub(super) indexing: HashSet<String>,
+    delete_armed: bool,
+    watch_project: Option<String>,
+    thread_lists: HashMap<String, Vec<(String, String)>>,
+}
+
+impl Projects {
+    pub(super) fn selected_thread<'a>(&'a self, scope: &'a str) -> &'a str {
+        self.chosen_threads.get(scope).map_or(scope, String::as_str)
+    }
+}
+
+fn project_names(conn: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
+    conn.prepare("SELECT id, name FROM watch_projects ORDER BY name, id")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect()
+}
+
+fn source_cards(conn: &Connection, project: &str) -> rusqlite::Result<Vec<VideoCard>> {
+    let mut stmt =
+        conn.prepare("SELECT card FROM watch_project_videos WHERE project = ?1 ORDER BY rowid")?;
+    let rows = stmt.query_map([project], |row| row.get::<_, String>(0))?;
+    Ok(rows
+        .filter_map(|row| row.ok().and_then(|card| serde_json::from_str(&card).ok()))
+        .collect())
+}
+
+fn replace_transcript(
+    conn: &Connection,
+    video: &str,
+    label: &str,
+    text: &str,
+) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "INSERT OR REPLACE INTO watch_transcripts(video, label, body) VALUES (?1, ?2, ?3)",
+        params![video, label, text],
+    )?;
+    tx.execute(
+        "DELETE FROM watch_transcript_search WHERE video = ?1",
+        [video],
+    )?;
+    let mut lines = text.lines().peekable();
+    while lines.peek().is_some() {
+        let chunk = lines.by_ref().take(16).collect::<Vec<_>>().join("\n");
+        tx.execute(
+            "INSERT INTO watch_transcript_search(video, body) VALUES (?1, ?2)",
+            params![video, chunk],
+        )?;
+    }
+    tx.commit()
+}
+
+pub(super) fn index_background(
+    db_path: PathBuf,
+    tx: Sender<Msg>,
+    ctx: egui::Context,
+    id: String,
+    label: String,
+    text: String,
+) {
+    std::thread::spawn(move || {
+        let result = Connection::open(db_path)
+            .and_then(|conn| replace_transcript(&conn, &id, &label, &text))
+            .map_err(|_| "Couldn’t save the transcript.".to_owned());
+        let _ = tx.send(Msg::TranscriptIndexed(id, result));
+        ctx.request_repaint();
+    });
+}
+
+fn search_terms(request: &str) -> String {
+    request
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| word.chars().count() >= 2)
+        .take(32)
+        .map(|word| format!("\"{word}\""))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+pub(super) async fn video_context(
+    video: String,
+    transcript: String,
+    request: &str,
+) -> Result<String, String> {
+    if transcript.len() <= crate::summary::TRANSCRIPT_LIMIT {
+        return Ok(transcript);
+    }
+    let terms = search_terms(request);
+    tokio::task::spawn_blocking(move || -> rusqlite::Result<String> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE watch_transcripts(video TEXT PRIMARY KEY, label TEXT NOT NULL, body TEXT NOT NULL);
+             CREATE VIRTUAL TABLE watch_transcript_search USING fts5(video UNINDEXED, body);"
+        )?;
+        replace_transcript(&conn, &video, "", &transcript)?;
+        if !terms.is_empty() {
+            let mut stmt = conn.prepare("SELECT body FROM watch_transcript_search
+                WHERE watch_transcript_search MATCH ?1 ORDER BY rank LIMIT 8")?;
+            let hits: Vec<String> = stmt.query_map([terms], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            if !hits.is_empty() {
+                return Ok(hits.join("\n\n"));
+            }
+        }
+        Ok(transcript)
+    }).await.map_err(|_| "Transcript search stopped.")?
+        .map_err(|_| "Couldn’t search this transcript.".to_owned())
+}
+
+fn excerpts(conn: &Connection, project: &str, request: &str) -> rusqlite::Result<String> {
+    let terms = search_terms(request);
+    let select = "SELECT s.video, s.body, v.card
+        FROM watch_transcript_search s
+        JOIN watch_project_videos v ON v.video = s.video
+        WHERE v.project = ?1";
+    let mut hits = Vec::new();
+    if !terms.is_empty() {
+        let sql = format!("{select} AND watch_transcript_search MATCH ?2 ORDER BY rank LIMIT 8");
+        let mut stmt = conn.prepare(&sql)?;
+        hits = stmt
+            .query_map(params![project, terms], read_excerpt)?
+            .collect::<rusqlite::Result<_>>()?;
+    }
+    if hits.is_empty() {
+        let sql = format!("{select} ORDER BY s.rowid LIMIT 8");
+        let mut stmt = conn.prepare(&sql)?;
+        hits = stmt
+            .query_map([project], read_excerpt)?
+            .collect::<rusqlite::Result<_>>()?;
+    }
+    Ok(hits.join("\n\n"))
+}
+
+fn read_excerpt(row: &rusqlite::Row<'_>) -> rusqlite::Result<String> {
+    let video: String = row.get(0)?;
+    let body: String = row.get(1)?;
+    let card: String = row.get(2)?;
+    let title = serde_json::from_str::<VideoCard>(&card)
+        .map(|card| card.title)
+        .unwrap_or_default();
+    let title = title.lines().collect::<Vec<_>>().join(" ");
+    Ok(format!("Video {video}: {title}\n{body}"))
+}
+
+pub(super) async fn answer(
+    db_path: PathBuf,
+    config: &crate::summary::SummaryConfig,
+    project: String,
+    history: &[db::ChatMessage],
+    request: &str,
+    progress: &mut (dyn FnMut(&str) + Send),
+) -> Result<String, String> {
+    let context = tokio::task::spawn_blocking({
+        let request = request.to_owned();
+        move || {
+            let conn =
+                Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .map_err(|_| "Couldn’t open the transcript index.")?;
+            excerpts(&conn, &project, &request).map_err(|_| "Couldn’t search project transcripts.")
+        }
+    })
+    .await
+    .map_err(|_| "Project search stopped.")??;
+    if context.is_empty() {
+        return Err("Add a video with captions to this project first.".into());
+    }
+    crate::summary::project_chat(config, &context, history, request, progress).await
+}
+
+impl App {
+    pub(super) fn request_transcript(&mut self, id: &str, retry: bool) {
+        if matches!(
+            self.transcripts.get(id),
+            Some(Load::Loading | Load::Ready(_))
+        ) || (!retry && matches!(self.transcripts.get(id), Some(Load::Failed(_))))
+        {
+            return;
+        }
+        if !retry {
+            let cached = self
+                .with_db(|conn| {
+                    conn.query_row(
+                        "SELECT label, body FROM watch_transcripts WHERE video = ?1",
+                        [id],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                })
+                .flatten();
+            if let Some((label, text)) = cached {
+                self.transcripts
+                    .insert(id.to_owned(), Load::Ready(TranscriptView::new(label, text)));
+                return;
+            }
+        }
+        let youtube = self.youtube.clone();
+        let id = id.to_owned();
+        self.transcripts.insert(id.clone(), Load::Loading);
+        self.spawn(async move {
+            let result = youtube.transcript_with_track(&id).await;
+            Msg::Transcript(id, result)
+        });
+    }
+
+    pub(super) fn chat_thread_picker(&mut self, ui: &mut Ui, scope: &str) -> String {
+        if !self.projects.thread_lists.contains_key(scope) {
+            let threads = self
+                .with_db(|conn| -> rusqlite::Result<Vec<(String, String)>> {
+                    conn.prepare(
+                        "SELECT id, name FROM watch_chat_threads WHERE scope = ?1 ORDER BY rowid",
+                    )?
+                    .query_map([scope], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect()
+                })
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            self.projects.thread_lists.insert(scope.to_owned(), threads);
+        }
+        let threads = &self.projects.thread_lists[scope];
+        let chosen = self
+            .projects
+            .chosen_threads
+            .entry(scope.to_owned())
+            .or_insert_with(|| scope.to_owned());
+        ui.horizontal_wrapped(|ui| {
+            let name = threads
+                .iter()
+                .find(|(id, _)| id == chosen)
+                .map_or("Default chat", |(_, name)| name);
+            egui::ComboBox::from_id_salt(("chat-thread", scope))
+                .selected_text(name)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(chosen, scope.to_owned(), "Default chat");
+                    for (id, name) in threads {
+                        ui.selectable_value(chosen, id.clone(), name);
+                    }
+                });
+        });
+        if ui.button("New chat").clicked() {
+            let id = format!("chat:{}", uuid::Uuid::new_v4());
+            let name = format!("Chat {}", threads.len() + 2);
+            if matches!(
+                self.with_db(|conn| conn.execute(
+                    "INSERT INTO watch_chat_threads VALUES (?1, ?2, ?3)",
+                    params![id, scope, name],
+                )),
+                Some(Ok(_))
+            ) {
+                self.projects.chosen_threads.insert(scope.to_owned(), id);
+                self.projects.thread_lists.remove(scope);
+            }
+        }
+        self.projects
+            .chosen_threads
+            .get(scope)
+            .cloned()
+            .unwrap_or_else(|| scope.to_owned())
+    }
+
+    pub(super) fn project_card(&self, project: &str, video: &str) -> Option<VideoCard> {
+        self.with_db(|conn| {
+            conn.query_row(
+                "SELECT card FROM watch_project_videos WHERE project = ?1 AND video = ?2",
+                params![project, video],
+                |row| row.get::<_, String>(0),
+            )
+        })
+        .and_then(Result::ok)
+        .and_then(|card| serde_json::from_str(&card).ok())
+    }
+
+    pub(super) fn watch_chat_project(&mut self, ui: &mut Ui, video: &str) -> Option<String> {
+        let memberships = self.with_db(|conn| -> rusqlite::Result<Vec<(String, String)>> {
+            conn.prepare("SELECT p.id, p.name FROM watch_projects p JOIN watch_project_videos v ON p.id = v.project WHERE v.video = ?1 ORDER BY p.name")?
+                .query_map([video], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
+        }).and_then(Result::ok).unwrap_or_default();
+        if !memberships
+            .iter()
+            .any(|(id, _)| Some(id) == self.projects.watch_project.as_ref())
+        {
+            self.projects.watch_project = None;
+        }
+        if !memberships.is_empty() {
+            let current = memberships
+                .iter()
+                .find(|(id, _)| Some(id) == self.projects.watch_project.as_ref())
+                .map_or("This video", |(_, name)| name);
+            egui::ComboBox::from_id_salt("watch-chat-project")
+                .selected_text(current)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.projects.watch_project, None, "This video");
+                    for (id, name) in &memberships {
+                        ui.selectable_value(
+                            &mut self.projects.watch_project,
+                            Some(id.clone()),
+                            name,
+                        );
+                    }
+                });
+        }
+        self.projects.watch_project.clone()
+    }
+
+    pub(super) fn add_video_to_project(&mut self, ui: &mut Ui, card: &VideoCard) {
+        let mut project = None;
+        ui.menu_button("Add to project", |ui| {
+            let names = self
+                .with_db(project_names)
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            for (id, name) in names {
+                if ui.button(name).clicked() {
+                    project = Some(id);
+                    ui.close();
+                }
+            }
+            if ui.link("Manage projects").clicked() {
+                self.navigate(Route::Projects);
+                ui.close();
+            }
+        });
+        if let Some(project) = project {
+            if let Ok(card_json) = serde_json::to_string(card) {
+                if matches!(
+                    self.with_db(|conn| conn.execute(
+                        "INSERT OR IGNORE INTO watch_project_videos VALUES (?1, ?2, ?3)",
+                        params![project, card.id, card_json],
+                    )),
+                    Some(Ok(_))
+                ) {
+                    self.request_transcript(&card.id, true);
+                    self.toast("Video added to project");
+                }
+            }
+        }
+    }
+
+    pub(super) fn view_projects(&mut self, ui: &mut Ui) {
+        t::h1(ui, "Projects");
+        let names = self
+            .with_db(project_names)
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        ui.horizontal_wrapped(|ui| {
+            for (id, name) in names {
+                if ui
+                    .selectable_label(self.projects.active.as_ref() == Some(&id), &name)
+                    .clicked()
+                {
+                    self.projects.active = Some(id);
+                    self.projects.name = name;
+                    self.projects.delete_armed = false;
+                }
+            }
+            if ui.button("New project").clicked() {
+                self.projects.active = None;
+                self.projects.name.clear();
+                self.projects.delete_armed = false;
+            }
+        });
+        let active = self.projects.active.clone();
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.projects.name).hint_text("Project name"));
+            let label = if active.is_some() {
+                "Rename"
+            } else {
+                "Create project"
+            };
+            if ui.button(label).clicked() {
+                let name = self.projects.name.trim().to_owned();
+                if !name.is_empty() {
+                    let id = active
+                        .clone()
+                        .unwrap_or_else(|| format!("project:{}", uuid::Uuid::new_v4()));
+                    if matches!(
+                        self.with_db(|conn| conn.execute(
+                            "INSERT OR REPLACE INTO watch_projects VALUES (?1, ?2)",
+                            params![id, name],
+                        )),
+                        Some(Ok(_))
+                    ) {
+                        self.projects.active = Some(id);
+                    }
+                }
+            }
+        });
+        let Some(project) = active else { return };
+        ui.separator();
+        ui.heading("Sources");
+        let cards = self
+            .with_db(|conn| source_cards(conn, &project))
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        for card in &cards {
+            ui.horizontal_wrapped(|ui| {
+                if ui.link(&card.title).clicked() {
+                    self.open_video_at(card, None);
+                }
+                let indexed = self
+                    .with_db(|conn| {
+                        conn.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM watch_transcripts WHERE video = ?1)",
+                            [&card.id],
+                            |row| row.get::<_, bool>(0),
+                        )
+                    })
+                    .and_then(Result::ok)
+                    .unwrap_or(false);
+                match self.transcripts.get(&card.id) {
+                    Some(Load::Loading) => {
+                        ui.label("Loading captions…");
+                    }
+                    Some(Load::Failed(error)) => {
+                        ui.label(error);
+                    }
+                    _ if indexed => {
+                        ui.label("Indexed");
+                    }
+                    _ => {
+                        ui.label("Indexing…");
+                    }
+                }
+                if !indexed && !self.projects.indexing.contains(&card.id) {
+                    if self.transcripts.get(&card.id).is_none()
+                        || ui.button("Retry captions").clicked()
+                    {
+                        self.request_transcript(&card.id, true);
+                    }
+                }
+                if ui.button("Remove").clicked() {
+                    self.with_db(|conn| {
+                        conn.execute(
+                            "DELETE FROM watch_project_videos WHERE project = ?1 AND video = ?2",
+                            params![project, card.id],
+                        )
+                    });
+                }
+            });
+        }
+        ui.separator();
+        ui.heading("Project chat");
+        self.watch_chat(ui, None, Some(&project));
+        ui.separator();
+        ui.heading("Saved drafts");
+        let drafts = self
+            .with_db(|conn| -> rusqlite::Result<Vec<String>> {
+                conn.prepare(
+                    "SELECT body FROM watch_project_drafts WHERE project = ?1 ORDER BY id",
+                )?
+                .query_map([&project], |row| row.get(0))?
+                .collect()
+            })
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        for (index, draft) in drafts.iter().enumerate() {
+            ui.collapsing(format!("Draft {}", index + 1), |ui| {
+                ui.add(egui::Label::new(draft).selectable(true));
+                if ui.button("Copy draft").clicked() {
+                    ui.ctx().copy_text(draft.clone());
+                }
+            });
+        }
+        let label = if self.projects.delete_armed {
+            "Confirm delete project"
+        } else {
+            "Delete project"
+        };
+        if ui.button(label).clicked() {
+            if self.projects.delete_armed {
+                self.delete_project(&project);
+            } else {
+                self.projects.delete_armed = true;
+            }
+        }
+    }
+
+    fn delete_project(&mut self, project: &str) {
+        let result = self.with_db(|conn| -> rusqlite::Result<Vec<String>> {
+            let tx = conn.unchecked_transaction()?;
+            let mut ids: Vec<String> = tx
+                .prepare("SELECT id FROM watch_chat_threads WHERE scope = ?1")?
+                .query_map([project], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            ids.push(project.to_owned());
+            for id in &ids {
+                db::clear_chat(&tx, id)?;
+            }
+            tx.execute("DELETE FROM watch_chat_threads WHERE scope = ?1", [project])?;
+            tx.execute(
+                "DELETE FROM watch_project_videos WHERE project = ?1",
+                [project],
+            )?;
+            tx.execute(
+                "DELETE FROM watch_project_drafts WHERE project = ?1",
+                [project],
+            )?;
+            tx.execute("DELETE FROM watch_projects WHERE id = ?1", [project])?;
+            tx.commit()?;
+            Ok(ids)
+        });
+        if let Some(Ok(ids)) = result {
+            for id in ids {
+                self.stop_chat(&id);
+                self.chat_drafts.remove(&id);
+                self.chat_failed.remove(&id);
+                self.chat_partial.remove(&id);
+            }
+            self.projects.active = None;
+            self.projects.delete_armed = false;
+            self.projects.name.clear();
+            self.projects.chosen_threads.remove(project);
+            self.projects.thread_lists.remove(project);
+            if self.projects.watch_project.as_deref() == Some(project) {
+                self.projects.watch_project = None;
+            }
+            self.chat_for.clear();
+            self.ai_prompt.clear();
+        } else {
+            self.toast("Couldn’t delete the project");
+        }
+    }
+
+    pub(super) fn chat_source_links(
+        &self,
+        ui: &mut Ui,
+        content: &str,
+        card: Option<&VideoCard>,
+        project: Option<&str>,
+    ) -> Option<(String, u64)> {
+        for citation in content
+            .split('[')
+            .skip(1)
+            .filter_map(|part| part.split_once(']').map(|(citation, _)| citation))
+            .take(24)
+        {
+            let (source, stamp) = citation.split_once('@').map_or(
+                (card.map(|card| card.id.as_str()), citation),
+                |(source, stamp)| (Some(source), stamp),
+            );
+            let Some(source) = source.filter(|id| unlistd_youtube::is_video_id(id)) else {
+                continue;
+            };
+            let Some(seconds) = stamp_seconds(stamp) else {
+                continue;
+            };
+            let is_source = if project.is_some() {
+                citation.contains('@')
+            } else {
+                card.is_some_and(|card| card.id == source)
+                    && self
+                        .transcripts
+                        .get(source)
+                        .and_then(Load::ready)
+                        .is_some_and(|transcript| {
+                            transcript.cues.iter().any(|cue| cue.seconds == seconds)
+                        })
+            };
+            if is_source && ui.link(stamp).clicked() {
+                return Some((source.to_owned(), seconds));
+            }
+        }
+        None
+    }
+}
+
+pub(super) fn stamp_seconds(stamp: &str) -> Option<u64> {
+    if !matches!(stamp.split(':').count(), 2 | 3) {
+        return None;
+    }
+    stamp.split(':').try_fold(0_u64, |seconds, part| {
+        seconds.checked_mul(60)?.checked_add(part.parse().ok()?)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_retrieval_excludes_other_projects_and_replaced_sources() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::init(&conn).unwrap();
+        for (project, id) in [("one", "abcdefghijk"), ("two", "ABCDEFGHIJK")] {
+            let card = App::stored_card(id, project, "", "", 0);
+            conn.execute(
+                "INSERT INTO watch_project_videos VALUES (?1, ?2, ?3)",
+                params![project, id, serde_json::to_string(&card).unwrap()],
+            )
+            .unwrap();
+        }
+        replace_transcript(
+            &conn,
+            "abcdefghijk",
+            "English",
+            "[0:12] Telescope first edition",
+        )
+        .unwrap();
+        replace_transcript(&conn, "ABCDEFGHIJK", "English", "[0:34] Telescope private").unwrap();
+        replace_transcript(
+            &conn,
+            "abcdefghijk",
+            "English",
+            "[0:21] Telescope second edition",
+        )
+        .unwrap();
+        let found = excerpts(&conn, "one", "telescope?").unwrap();
+        assert!(found.contains("[0:21] Telescope second edition"));
+        assert!(!found.contains("first edition"));
+        assert!(!found.contains("private"));
+        conn.execute("DELETE FROM watch_project_videos WHERE project = 'one'", [])
+            .unwrap();
+        assert!(excerpts(&conn, "one", "telescope").unwrap().is_empty());
+    }
+
+    #[test]
+    fn transcript_cursor_offsets_count_unicode_characters() {
+        let transcript = TranscriptView::new("Japanese".into(), "[0:01] 東京\n[1:02] café".into());
+        assert_eq!(transcript.plain, "東京\ncafé\n");
+        assert_eq!(transcript.cues[1].offset, 3);
+        assert_eq!(transcript.cues[1].seconds, 62);
+    }
+}
