@@ -153,3 +153,25 @@ Shortcuts are ignored while a text field has the keyboard.
 | N | Next chapter |
 | T | Cycle the sleep timer |
 | Esc | Leave fullscreen |
+
+
+## Cloud video downloads
+
+In **Downloads**, choose **Set up rclone** to configure a named Cloudflare R2
+or S3-compatible remote, such as Bunny S3. Enter its bucket and optional
+folder in **Cloud destination**, for example `r2:my-bucket/videos`, then
+choose **Save destination**. New downloads upload automatically after the
+video and audio are joined. The local file stays available if the upload
+fails or you want to watch offline. Use a bucket with write access and add
+`no_check_bucket = true` to an R2 rclone remote if its key only has object
+access. Clear the destination to save only to disk.
+
+## AI provider sign-in
+
+In **Settings → AI summaries**, choose **OpenAI → Continue with ChatGPT**
+to authorize eligible requests on your ChatGPT plan, or choose
+**OpenRouter → Connect OpenRouter** to authorize an OpenRouter key.
+The browser opens a loopback callback on this device. The connection
+lasts until you disconnect or close UnlistD. API-key setup remains
+available for all supported providers. Model and reasoning effort
+apply to supported requests from the selected provider.

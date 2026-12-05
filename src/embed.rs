@@ -66,11 +66,13 @@ struct MpvRenderParam {
     data: *mut c_void,
 }
 
+const MPV_FORMAT_STRING: c_int = 1;
 const MPV_FORMAT_FLAG: c_int = 3;
 const MPV_FORMAT_DOUBLE: c_int = 5;
 
 const MPV_EVENT_END_FILE: c_int = 7;
 const MPV_EVENT_FILE_LOADED: c_int = 8;
+const MPV_EVENT_COMMAND_REPLY: c_int = 5;
 /// What `mpv_wait_event` returns when its wait ran out with nothing to report.
 const MPV_EVENT_NONE: c_int = 0;
 const MPV_EVENT_SHUTDOWN: c_int = 1;
@@ -81,12 +83,13 @@ const RENDER_PARAM_API_TYPE: c_int = 1;
 const RENDER_PARAM_OPENGL_INIT_PARAMS: c_int = 2;
 const RENDER_PARAM_OPENGL_FBO: c_int = 3;
 const RENDER_PARAM_FLIP_Y: c_int = 4;
+const RENDER_PARAM_BLOCK_FOR_TARGET_TIME: c_int = 12;
 
 extern "C" {
     fn mpv_create() -> Handle;
     fn mpv_initialize(ctx: Handle) -> c_int;
     fn mpv_set_option_string(ctx: Handle, name: *const c_char, value: *const c_char) -> c_int;
-    fn mpv_command(ctx: Handle, args: *mut *const c_char) -> c_int;
+    fn mpv_command_async(ctx: Handle, reply_userdata: u64, args: *mut *const c_char) -> c_int;
     fn mpv_observe_property(
         ctx: Handle,
         reply_userdata: u64,
@@ -102,7 +105,6 @@ extern "C" {
     ) -> c_int;
     fn mpv_render_context_update(ctx: RenderCtx) -> u64;
     fn mpv_render_context_render(ctx: RenderCtx, params: *mut MpvRenderParam) -> c_int;
-    fn mpv_render_context_report_swap(ctx: RenderCtx);
     fn mpv_render_context_set_update_callback(
         ctx: RenderCtx,
         callback: Option<unsafe extern "C" fn(*mut c_void)>,
@@ -341,6 +343,7 @@ struct RenderState {
 struct RenderUpdate {
     ctx: egui::Context,
     pending: AtomicBool,
+    viewport: Mutex<egui::ViewportId>,
 }
 
 unsafe impl Send for RenderState {}
@@ -351,6 +354,7 @@ struct Inner {
     render: Mutex<RenderState>,
     frame_ready: AtomicBool,
     snapshot: Mutex<Snapshot>,
+    active_decoder: Mutex<Option<&'static str>>,
     pending_audio: Mutex<Option<String>>,
     resume: Mutex<Option<f64>>,
     fallback: Mutex<Option<String>>,
@@ -384,8 +388,14 @@ impl Inner {
         }
         let mut pointers: Vec<*const c_char> = cstrings.iter().map(|c| c.as_ptr()).collect();
         pointers.push(ptr::null());
-        unsafe {
-            mpv_command(self.mpv, pointers.as_mut_ptr());
+        // SAFETY: mpv copies the arguments before returning. Queueing the
+        // command avoids waiting for playback on the egui/render thread.
+        let status = unsafe { mpv_command_async(self.mpv, 0, pointers.as_mut_ptr()) };
+        if status < 0 {
+            if let Ok(mut error) = self.error.lock() {
+                *error = Some("Could not queue a player command.".into());
+            }
+            self.render_update.ctx.request_repaint();
         }
     }
 
@@ -597,6 +607,11 @@ impl Player {
         }
     }
 
+    /// The decoder libmpv actually chose for the current stream.
+    pub fn active_decoder(&self) -> Option<&'static str> {
+        self.inner.as_ref()?.active_decoder.lock().ok().and_then(|decoder| *decoder)
+    }
+
     /// Writing `hwdec` while a video plays makes mpv reopen its decoder, so
     /// the setting applies at once.
     pub fn set_hardware_decoding(&mut self, setting: HardwareDecoding) {
@@ -642,18 +657,45 @@ impl Player {
     /// picture. Must be called from the UI thread; the GL work happens in
     /// egui's paint callback.
     pub fn paint(&self, ui: &egui::Ui, rect: egui::Rect) {
-        self.paint_with_radius(ui, rect, f32::from(crate::theme::RADIUS_CARD));
+        self.paint_surface(ui, rect, f32::from(crate::theme::RADIUS_CARD), false);
     }
 
-    /// Paint the frame with corners of `radius` points. Any window's painter
-    /// can take it: eframe draws every viewport with one OpenGL context, so
-    /// the same frame shows in the pop-out window as in the main one.
-    pub fn paint_with_radius(&self, ui: &egui::Ui, rect: egui::Rect, radius: f32) {
-        let Some(inner) = self.inner.clone() else {
-            return;
-        };
+    pub fn set_video_viewport(&self, viewport: egui::ViewportId) {
+        if let Some(inner) = &self.inner {
+            if let Ok(mut current) = inner.render_update.viewport.lock() {
+                if *current != viewport {
+                    *current = viewport;
+                    drop(current);
+                    inner.render_update.ctx.request_repaint_of(viewport);
+                }
+            }
+        }
+    }
+
+    pub fn surface(&self) -> Option<Surface> {
+        self.inner.as_ref().map(|inner| Surface(Arc::clone(inner)))
+    }
+
+    pub fn paint_surface(&self, ui: &egui::Ui, rect: egui::Rect, radius: f32, resizing: bool) {
+        if let Some(surface) = self.surface() {
+            surface.paint(ui, rect, radius, resizing);
+        }
+    }
+}
+
+/// The render handle used by a deferred egui viewport. Controls stay in App.
+pub struct Surface(Arc<Inner>);
+
+impl Surface {
+    pub fn snapshot(&self) -> Snapshot {
+        self.0.snapshot.lock().map(|state| *state).unwrap_or_default()
+    }
+
+    /// Reuse the current framebuffer while the diagonal resize is in flight.
+    pub fn paint(&self, ui: &egui::Ui, rect: egui::Rect, radius: f32, resizing: bool) {
+        let inner = Arc::clone(&self.0);
         let callback = CallbackFn::new(move |info, painter| {
-            inner.draw(painter.gl(), info, radius);
+            inner.draw(painter.gl(), info, radius, resizing);
         });
         ui.painter().add(egui::PaintCallback {
             rect,
@@ -675,6 +717,8 @@ impl Drop for Player {
 pub enum HardwareDecoding {
     /// The graphics card decodes when it can.
     Auto,
+    Nvidia,
+    Direct3d11,
     /// The processor decodes.
     Off,
 }
@@ -686,6 +730,14 @@ pub enum HardwareDecoding {
 const WINDOWS_DEFAULT: HardwareDecoding = HardwareDecoding::Auto;
 
 impl HardwareDecoding {
+    pub fn choices() -> &'static [Self] {
+        if cfg!(windows) {
+            &[Self::Auto, Self::Nvidia, Self::Direct3d11, Self::Off]
+        } else {
+            &[Self::Auto, Self::Off]
+        }
+    }
+
     /// What a device starts with until the user chooses.
     pub fn platform_default() -> Self {
         if cfg!(target_os = "windows") {
@@ -699,6 +751,8 @@ impl HardwareDecoding {
     pub fn from_setting(value: &str) -> Self {
         match value {
             "auto" => HardwareDecoding::Auto,
+            "nvidia" if cfg!(windows) => HardwareDecoding::Nvidia,
+            "d3d11" if cfg!(windows) => HardwareDecoding::Direct3d11,
             "off" => HardwareDecoding::Off,
             _ => Self::platform_default(),
         }
@@ -707,6 +761,8 @@ impl HardwareDecoding {
     pub fn setting(self) -> &'static str {
         match self {
             HardwareDecoding::Auto => "auto",
+            HardwareDecoding::Nvidia => "nvidia",
+            HardwareDecoding::Direct3d11 => "d3d11",
             HardwareDecoding::Off => "off",
         }
     }
@@ -714,15 +770,43 @@ impl HardwareDecoding {
     pub fn label(self) -> &'static str {
         match self {
             HardwareDecoding::Auto => "Auto",
+            HardwareDecoding::Nvidia => "NVIDIA NVDEC",
+            HardwareDecoding::Direct3d11 => "Direct3D 11",
             HardwareDecoding::Off => "Off",
         }
     }
+}
+
+/// Enumerate GPU brands once. Codec support is negotiated by libmpv per stream.
+pub fn gpu_vendors() -> (bool, bool) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+
+        // SAFETY: DXGI returns owned COM interfaces. Adapter indices are
+        // checked by EnumAdapters1, and enumeration ends at its first error.
+        if let Ok(factory) = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() } {
+            let mut amd = false;
+            let mut nvidia = false;
+            for index in 0.. {
+                let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else { break };
+                if let Ok(description) = unsafe { adapter.GetDesc1() } {
+                    amd |= description.VendorId == 0x1002;
+                    nvidia |= description.VendorId == 0x10de;
+                }
+            }
+            return (amd, nvidia);
+        }
+    }
+    (false, false)
 }
 
 /// mpv's `hwdec` value for a setting on a platform.
 fn hwdec(setting: HardwareDecoding, windows: bool) -> &'static str {
     match setting {
         HardwareDecoding::Off => "no",
+        HardwareDecoding::Nvidia => "nvdec-copy",
+        HardwareDecoding::Direct3d11 => "d3d11va-copy",
         // D3D11VA output into an OpenGL FBO occasionally hands back a black
         // frame, so on Windows the decoded frame is copied back to memory
         // instead of being handed over on the graphics card.
@@ -806,6 +890,7 @@ impl Inner {
             }),
             frame_ready: AtomicBool::new(false),
             snapshot: Mutex::new(Snapshot::default()),
+            active_decoder: Mutex::new(None),
             pending_audio: Mutex::new(None),
             resume: Mutex::new(None),
             fallback: Mutex::new(None),
@@ -813,6 +898,7 @@ impl Inner {
             render_update: Arc::new(RenderUpdate {
                 ctx,
                 pending: AtomicBool::new(false),
+                viewport: Mutex::new(egui::ViewportId::ROOT),
             }),
             paints: AtomicU64::new(0),
             frames: AtomicU64::new(0),
@@ -843,12 +929,13 @@ impl Inner {
             (2, "duration"),
             (3, "pause"),
             (4, "eof-reached"),
+            (5, "hwdec-current"),
         ] {
             let Ok(name) = CString::new(name) else { continue };
-            let format = if id == 3 || id == 4 {
-                MPV_FORMAT_FLAG
-            } else {
-                MPV_FORMAT_DOUBLE
+            let format = match id {
+                3 | 4 => MPV_FORMAT_FLAG,
+                5 => MPV_FORMAT_STRING,
+                _ => MPV_FORMAT_DOUBLE,
             };
             unsafe {
                 mpv_observe_property(mpv, id, name.as_ptr(), format);
@@ -930,8 +1017,19 @@ impl Inner {
             // The wait times out five times a second with nothing to say;
             // drawing the window for each of those kept a still page
             // repainting forever.
-            if event.event_id != MPV_EVENT_NONE {
-                self.render_update.ctx.request_repaint();
+            if !matches!(event.event_id, MPV_EVENT_NONE | MPV_EVENT_COMMAND_REPLY) {
+                let viewport = self.render_update.viewport.lock().map(|id| *id).unwrap_or(egui::ViewportId::ROOT);
+                let ctx = &self.render_update.ctx;
+                ctx.request_repaint_of(viewport);
+                if viewport != egui::ViewportId::ROOT {
+                    // Video frames wake the pop-out. The main window only
+                    // needs occasional progress ticks and immediate lifecycle updates.
+                    if event.event_id == MPV_EVENT_PROPERTY_CHANGE {
+                        ctx.request_repaint_after_for(Duration::from_millis(100), egui::ViewportId::ROOT);
+                    } else {
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                }
             }
             // Once a second, not after every event: between two events the
             // clock has not moved and the window may not have drawn yet, and
@@ -1006,6 +1104,27 @@ impl Inner {
         if property.data.is_null() {
             return;
         }
+        if name == "hwdec-current" && property.format == MPV_FORMAT_STRING {
+            // SAFETY: A non-null MPV_FORMAT_STRING property points to a
+            // C-string pointer owned by this event until the next wait.
+            let value = unsafe { *property.data.cast::<*const c_char>() };
+            if let Ok(mut decoder) = self.active_decoder.lock() {
+                *decoder = if value.is_null() {
+                    None
+                } else {
+                    // SAFETY: The string is NUL-terminated by libmpv.
+                    let value = unsafe { CStr::from_ptr(value) }.to_bytes();
+                    match value {
+                        b"no" => Some("Software"),
+                        b"nvdec" | b"nvdec-copy" => Some("NVIDIA NVDEC"),
+                        b"d3d11va" | b"d3d11va-copy" => Some("Direct3D 11"),
+                        b"videotoolbox" | b"videotoolbox-copy" => Some("VideoToolbox"),
+                        _ => None,
+                    }
+                };
+            }
+            return;
+        }
         let Ok(mut snapshot) = self.snapshot.lock() else {
             return;
         };
@@ -1032,7 +1151,7 @@ impl Inner {
         }
     }
 
-    fn draw(&self, gl: &Arc<glow::Context>, info: egui::PaintCallbackInfo, radius: f32) {
+    fn draw(&self, gl: &Arc<glow::Context>, info: egui::PaintCallbackInfo, radius: f32, resizing: bool) {
         // Render the whole video even when scrolling clips part of it. Using
         // the clipped viewport here shrank the render target and made the
         // picture look cut off as it moved behind the scroll edge.
@@ -1046,7 +1165,6 @@ impl Inner {
         if width <= 0 || height <= 0 {
             return;
         }
-        let (target_width, target_height) = render_target_size(info.viewport, ppp);
         let clip_rect = info.clip_rect.intersect(info.viewport);
         let clip_left = (clip_rect.min.x * ppp).round() as i32;
         let clip_top = (clip_rect.min.y * ppp).round() as i32;
@@ -1088,6 +1206,11 @@ impl Inner {
 
         // Reuse the last texture when egui repaints between video frames.
         // A size change still needs a fresh render, including while paused.
+        let (target_width, target_height) = if resizing && state.gl.fbo.is_some() {
+            state.gl.size
+        } else {
+            render_target_size(info.viewport, ppp)
+        };
         let resized = state.gl.size != (target_width, target_height);
         if fresh || resized || notified {
             if !unsafe { prepare(gl, &mut state.gl, target_width, target_height) } {
@@ -1102,6 +1225,7 @@ impl Inner {
                 internal_format: 0,
             };
             let mut flip: c_int = 1;
+            let mut block_for_target_time: c_int = 0;
             let mut params = [
                 MpvRenderParam {
                     type_: RENDER_PARAM_OPENGL_FBO,
@@ -1110,6 +1234,12 @@ impl Inner {
                 MpvRenderParam {
                     type_: RENDER_PARAM_FLIP_Y,
                     data: &mut flip as *mut _ as *mut c_void,
+                },
+                // egui presents this texture itself. Waiting for mpv's target
+                // time here would block input and every other viewport.
+                MpvRenderParam {
+                    type_: RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                    data: (&mut block_for_target_time as *mut c_int).cast(),
                 },
                 MpvRenderParam {
                     type_: RENDER_PARAM_INVALID,
@@ -1140,8 +1270,8 @@ impl Inner {
         };
 
         unsafe {
-            mpv_render_context_report_swap(state.ctx);
-
+            // eframe owns presentation. The paint callback has no actual
+            // swap time to report to mpv.
             // mpv leaves its own viewport behind; put ours back or the frame
             // gets composited in the bottom-left corner of the window.
             gl.viewport(
@@ -1209,7 +1339,8 @@ unsafe extern "C" fn on_render_update(data: *mut c_void) {
     // SAFETY: set_update_callback gives mpv a retained Arc to this state.
     let update = unsafe { &*data.cast::<RenderUpdate>() };
     update.pending.store(true, Ordering::Release);
-    update.ctx.request_repaint();
+    let viewport = update.viewport.lock().map(|id| *id).unwrap_or(egui::ViewportId::ROOT);
+    update.ctx.request_repaint_of(viewport);
 }
 
 unsafe fn create_render_context(mpv: Handle) -> RenderCtx {

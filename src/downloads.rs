@@ -300,6 +300,8 @@ pub enum Event {
 pub enum Outcome {
     /// With the file yt-dlp says it saved.
     Done(PathBuf),
+    Uploaded(PathBuf),
+    UploadFailed(PathBuf, String),
     Failed(String),
     /// The user cancelled it, and its temp folder was removed.
     Cancelled,
@@ -313,6 +315,7 @@ pub struct Request {
     pub max_height: u32,
     pub ytdlp: PathBuf,
     pub ffmpeg: PathBuf,
+    pub cloud_destination: String,
 }
 
 /// What the app and a worker share about one running download.
@@ -452,10 +455,62 @@ fn run(request: &Request, control: &Mutex<Control>, report: &impl Fn(Event)) -> 
         (true, Some(file)) => {
             // The file was moved out of it; what is left is empty.
             remove_temp(&request.folder, &temp);
-            Outcome::Done(file)
+            if request.cloud_destination.is_empty() {
+                return Outcome::Done(file);
+            }
+            if !may_open(&file, &request.folder) {
+                return Outcome::UploadFailed(file, "The downloaded file is outside the download folder.".into());
+            }
+            report(Event::Progress(Progress { percent: 100.0, speed: "Uploading to cloud".into(), eta: String::new() }));
+            match upload(&file, &request.cloud_destination, control) {
+                Ok(()) => Outcome::Uploaded(file),
+                Err(error) => Outcome::UploadFailed(file, error),
+            }
         }
         (true, None) => Outcome::Failed("yt-dlp ended without naming the file it saved.".to_string()),
         (false, _) => Outcome::Failed(error.unwrap_or_else(|| "yt-dlp could not download this video.".to_string())),
+    }
+}
+
+/// A configured rclone remote and a bucket path, with credentials in rclone.
+pub fn valid_cloud_destination(destination: &str) -> bool {
+    destination.split_once(':').is_some_and(|(remote, path)| {
+        remote.len() > 1
+            && remote.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b' ' | b'_' | b'-' | b'.'))
+            && !path.trim_matches('/').is_empty()
+            && !path.contains([':', '\\', '\r', '\n'])
+    })
+}
+
+fn upload(file: &Path, destination: &str, control: &Mutex<Control>) -> Result<(), String> {
+    if !valid_cloud_destination(destination) {
+        return Err("Enter an rclone remote and bucket, such as r2:videos.".into());
+    }
+    let mut command = Command::new(crate::sync::rclone_binary());
+    command.args(["copy", "--immutable", "--"])
+        .arg(file)
+        .arg(destination)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    {
+        let mut state = lock(control);
+        if state.stopped {
+            return Err("Cloud upload was stopped.".into());
+        }
+        state.job = Some(tools::Job::spawn(&mut command)
+            .map_err(|err| format!("Could not start rclone: {err}"))?);
+    }
+    let status = wait(control);
+    let mut state = lock(control);
+    state.job = None;
+    if state.stopped {
+        return Err("Cloud upload was stopped.".into());
+    }
+    if status.is_some_and(|status| status.success()) {
+        Ok(())
+    } else {
+        Err("rclone could not upload the video. Check the remote, bucket and write access.".into())
     }
 }
 
@@ -485,6 +540,16 @@ fn each_line(pipe: impl Read, mut each: impl FnMut(&str)) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn cloud_destination_requires_a_named_remote_and_bucket() {
+        assert!(super::valid_cloud_destination("r2:videos/archive"));
+        assert!(super::valid_cloud_destination("bunny:videos"));
+        assert!(!super::valid_cloud_destination(":s3:videos"));
+        assert!(!super::valid_cloud_destination("C:\\Videos"));
+        assert!(!super::valid_cloud_destination("r2:"));
+    }
+
     use super::*;
     use std::time::Instant;
 
@@ -872,6 +937,7 @@ mod tests {
                 max_height,
                 ytdlp: tools::ytdlp(),
                 ffmpeg,
+                cloud_destination: String::new(),
             };
             let handle = super::start(request, move |event| {
                 let _ = sender.send(event);
@@ -907,6 +973,8 @@ mod tests {
     fn ending(outcome: &Outcome) -> String {
         match outcome {
             Outcome::Done(file) => format!("Done({})", file.display()),
+            Outcome::Uploaded(file) => format!("Uploaded({})", file.display()),
+            Outcome::UploadFailed(_, error) => format!("Upload failed: {error}"),
             Outcome::Failed(error) => format!("Failed({error})"),
             Outcome::Cancelled => "Cancelled".to_string(),
         }

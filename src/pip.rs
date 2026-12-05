@@ -134,8 +134,9 @@ pub fn after_leaving_page(detached: Detached) -> Detached {
     }
 }
 
-/// The mini player's widest, in points.
+/// The widest size chosen automatically, in points.
 pub const MINI_WIDTH: f32 = 360.0;
+const MINI_MAX_WIDTH: f32 = 640.0;
 /// Its narrowest, unless the window itself is narrower.
 const MINI_MIN_WIDTH: f32 = 200.0;
 /// The space it keeps from the window's edges.
@@ -146,6 +147,11 @@ pub const MINI_MARGIN: f32 = 16.0;
 /// user left it in when the window is resized. It is always wholly inside the
 /// window and below `top_inset` (the top bar) when there is room for that.
 pub fn mini_rect(window: Rect, top_inset: f32, offset: Vec2) -> Rect {
+    mini_rect_with_width(window, top_inset, offset, (window.width() * 0.32).min(MINI_WIDTH))
+}
+
+/// Fit the requested width within the application window at 16:9.
+pub fn mini_rect_with_width(window: Rect, top_inset: f32, offset: Vec2, wanted: f32) -> Rect {
     let margin = MINI_MARGIN.min(window.width() * 0.05).min(window.height() * 0.05);
     let top = if window.height() - top_inset >= MINI_MIN_WIDTH * 9.0 / 16.0 + 2.0 * margin {
         window.top() + top_inset
@@ -156,8 +162,7 @@ pub fn mini_rect(window: Rect, top_inset: f32, offset: Vec2) -> Rect {
         egui_pos(window.left() + margin, top + margin),
         egui_pos(window.right() - margin, window.bottom() - margin),
     );
-    let wanted = (window.width() * 0.32).clamp(MINI_MIN_WIDTH, MINI_WIDTH);
-    let width = wanted
+    let width = wanted.clamp(MINI_MIN_WIDTH, MINI_MAX_WIDTH)
         .min(bounds.width().max(0.0))
         .min(bounds.height().max(0.0) * 16.0 / 9.0);
     let size = Vec2::new(width, width * 9.0 / 16.0);
@@ -178,6 +183,17 @@ fn egui_pos(x: f32, y: f32) -> eframe::egui::Pos2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resizing_the_mini_keeps_the_anchor_and_aspect_ratio() {
+        let screen = window(1100.0, 700.0);
+        let offset = Vec2::splat(MINI_MARGIN);
+        let small = mini_rect_with_width(screen, 56.0, offset, 240.0);
+        let large = mini_rect_with_width(screen, 56.0, offset, 320.0);
+        assert_eq!(small.max, large.max);
+        assert_eq!(small.size(), Vec2::new(240.0, 135.0));
+        assert_eq!(large.size(), Vec2::new(320.0, 180.0));
+    }
 
     fn situation(page_shown: bool, detached: Detached, away: AwayPicture) -> Situation {
         Situation {

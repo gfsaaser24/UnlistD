@@ -34,6 +34,7 @@ pub enum Appearance {
     UnlistD,
     /// The look before it: blue-grey surfaces and a red accent.
     Classic,
+    UnlistDLight,
     Oled,
     YouTube,
 }
@@ -41,12 +42,13 @@ pub enum Appearance {
 thread_local! { static APPEARANCE: std::cell::Cell<Appearance> = const { std::cell::Cell::new(Appearance::UnlistD) }; }
 
 impl Appearance {
-    pub const ALL: [Appearance; 4] = [Self::UnlistD, Self::Classic, Self::Oled, Self::YouTube];
+    pub const ALL: [Appearance; 5] = [Self::UnlistD, Self::UnlistDLight, Self::Classic, Self::Oled, Self::YouTube];
 
     pub fn key(self) -> &'static str {
         match self {
             Self::UnlistD => "unlistd",
             Self::Classic => "classic",
+            Self::UnlistDLight => "unlistd-light",
             Self::Oled => "oled",
             Self::YouTube => "youtube",
         }
@@ -56,6 +58,7 @@ impl Appearance {
         match self {
             Self::UnlistD => "UnlistD",
             Self::Classic => "Classic",
+            Self::UnlistDLight => "UnlistD Light",
             Self::Oled => "OLED black",
             Self::YouTube => "YouTube dark",
         }
@@ -78,10 +81,9 @@ impl Appearance {
     }
 }
 
-/// One colour of the palette, as 0xRRGGBB for each appearance in the order
-/// of `Appearance::ALL`.
+/// One colour of the palette, expressed as 0xRRGGBB per appearance.
 macro_rules! tone {
-    ($(#[$doc:meta])* $name:ident, $default:expr, $classic:expr, $oled:expr, $youtube:expr) => {
+    ($(#[$doc:meta])* $name:ident, $default:expr, $classic:expr, $oled:expr, $youtube:expr, $light:expr) => {
         $(#[$doc])*
         pub fn $name() -> Color32 {
             let rgb: u32 = match APPEARANCE.get() {
@@ -89,6 +91,7 @@ macro_rules! tone {
                 Appearance::Classic => $classic,
                 Appearance::Oled => $oled,
                 Appearance::YouTube => $youtube,
+                Appearance::UnlistDLight => $light,
             };
             Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
         }
@@ -98,58 +101,58 @@ macro_rules! tone {
 tone!(
     /// The one accent: the primary action, the focus, the playing video's
     /// progress. Never a decoration.
-    accent, 0x346bf1, 0xf23b33, 0xf23b33, 0xff0033
+    accent, 0x346bf1, 0xf23b33, 0xf23b33, 0xff0033, 0x2357cf
 );
 tone!(
     /// The accent as text or an icon on a dark surface, where the accent
     /// itself is too dark to read: links, a saved bookmark, "Resume at".
-    accent_soft, 0x51a2ff, 0xff7466, 0xff7466, 0xff7466
+    accent_soft, 0x51a2ff, 0xff7466, 0xff7466, 0xff7466, 0x194bb1
 );
 tone!(
     /// Text and icons on an accent fill.
-    on_accent, 0xffffff, 0x160807, 0x160807, 0x160807
+    on_accent, 0xffffff, 0x160807, 0x160807, 0x160807, 0xffffff
 );
 tone!(
     /// Window behind everything.
-    bg, 0x000000, 0x0f1114, 0x000000, 0x0f0f0f
+    bg, 0x000000, 0x0f1114, 0x000000, 0x0f0f0f, 0xf5f7fa
 );
 tone!(
     /// Sidebar, player bar, dialogs.
-    panel, 0x000000, 0x15181c, 0x000000, 0x0f0f0f
+    panel, 0x000000, 0x15181c, 0x000000, 0x0f0f0f, 0xf5f7fa
 );
 tone!(
     /// The raised plane: cards, inputs, menus.
-    panel_2, 0x111111, 0x1d2127, 0x0c0c0c, 0x212121
+    panel_2, 0x111111, 0x1d2127, 0x0c0c0c, 0x212121, 0xffffff
 );
 tone!(
     /// Hover / selected.
-    panel_3, 0x1c1c1c, 0x262b33, 0x191919, 0x303030
+    panel_3, 0x1c1c1c, 0x262b33, 0x191919, 0x303030, 0xe8edf4
 );
-tone!(surface_active, 0x282828, 0x2f353f, 0x272727, 0x3f3f3f);
+tone!(surface_active, 0x282828, 0x2f353f, 0x272727, 0x3f3f3f, 0xdce4ef);
 tone!(
     /// Hairlines: separators, panel edges, the outline of a quiet button.
-    line, 0x232323, 0x2a3038, 0x282828, 0x383838
+    line, 0x232323, 0x2a3038, 0x282828, 0x383838, 0xcbd4e0
 );
 tone!(
     /// The edge of a control that has no label of its own to show it: a
     /// tick box, a slider's rail. Unlike a hairline it must read at 3 to 1
     /// on the raised plane and on the canvas.
-    edge, 0x6b6b6b, 0x7a8593, 0x6b6b6b, 0x737373
+    edge, 0x6b6b6b, 0x7a8593, 0x6b6b6b, 0x737373, 0x737f8e
 );
-tone!(text, 0xf5f5f5, 0xf2f4f6, 0xf5f5f5, 0xf1f1f1);
+tone!(text, 0xf5f5f5, 0xf2f4f6, 0xf5f5f5, 0xf1f1f1, 0x101827);
 tone!(
     /// Running text read at length, a rendered note: a shade under the
     /// white of its headings and bold words, so those stand out.
-    prose, 0xd4d4d4, 0xd0d5dc, 0xd4d4d4, 0xd4d4d4
+    prose, 0xd4d4d4, 0xd0d5dc, 0xd4d4d4, 0xd4d4d4, 0x202a3a
 );
-tone!(dim, 0xa1a1a1, 0xa9b1bc, 0xababab, 0xaaaaaa);
-tone!(dim_2, 0x8f8f8f, 0x6e7784, 0x888888, 0x909090);
-pub const DANGER: Color32 = Color32::from_rgb(0xf5, 0x71, 0x7f);
+tone!(dim, 0xa1a1a1, 0xa9b1bc, 0xababab, 0xaaaaaa, 0x273445);
+tone!(dim_2, 0x8f8f8f, 0x6e7784, 0x888888, 0x909090, 0x4d5b6e);
+tone!(danger, 0xf5717f, 0xf5717f, 0xf5717f, 0xf5717f, 0xa51e32);
 /// The fill under a destructive window control, the way Windows draws its
 /// close button: dark enough for a white glyph to read on it.
 pub const DANGER_FILL: Color32 = Color32::from_rgb(0xc4, 0x2b, 0x1c);
-/// Healthy state: the sync tick.
-pub const GOOD: Color32 = Color32::from_rgb(0x5e, 0xd6, 0x8c);
+// Healthy state: the sync tick.
+tone!(good, 0x5ed68c, 0x5ed68c, 0x5ed68c, 0x5ed68c, 0x17673c);
 /// Glyphs and marks drawn over a picture, which is never one of the app's
 /// surfaces, so they are white in every appearance.
 pub const ON_MEDIA: Color32 = Color32::WHITE;
@@ -169,7 +172,11 @@ pub fn media_line() -> Color32 {
 /// A trace of white over a surface: the hover and held fills of quiet
 /// controls and the neutral fill of a chosen tab, chip or row.
 pub fn tint(alpha: u8) -> Color32 {
-    Color32::from_white_alpha(alpha)
+    if APPEARANCE.get() == Appearance::UnlistDLight {
+        Color32::from_black_alpha(alpha)
+    } else {
+        Color32::from_white_alpha(alpha)
+    }
 }
 
 /// How much of the accent selected text is laid on: 40 percent over the
@@ -182,7 +189,8 @@ const TEXT_SELECTION_ALPHA: f32 = 0.4;
 /// The highlight behind selected text: a tint of the accent, under text
 /// that keeps its own colour.
 pub fn text_selection() -> Color32 {
-    accent().gamma_multiply(TEXT_SELECTION_ALPHA)
+    let alpha = if APPEARANCE.get() == Appearance::UnlistDLight { 0.28 } else { TEXT_SELECTION_ALPHA };
+    accent().gamma_multiply(alpha)
 }
 
 /// Inside a combo box's list: its chosen entry gets the neutral fill of a
@@ -233,7 +241,7 @@ pub const PANEL_SECONDS: f32 = 0.24;
 /// The one shadow of a floating layer: wide, black and straight down, so
 /// the layer sinks into the black behind it instead of glowing.
 pub fn float_shadow() -> Shadow {
-    Shadow { offset: [0, 16], blur: 40, spread: 0, color: Color32::from_black_alpha(200) }
+    Shadow { offset: [0, 16], blur: 40, spread: 0, color: Color32::from_black_alpha(if APPEARANCE.get() == Appearance::UnlistDLight { 48 } else { 200 }) }
 }
 pub const TOP_BAR_HEIGHT: f32 = 56.0;
 pub const SIDEBAR_WIDTH: f32 = 240.0;
@@ -376,7 +384,11 @@ fn set_scrollbar_opacity(scroll: &mut egui::style::ScrollStyle, alpha: f32) {
 }
 
 fn visuals() -> egui::Visuals {
-    let mut v = egui::Visuals::dark();
+    let mut v = if APPEARANCE.get() == Appearance::UnlistDLight {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
     v.panel_fill = panel();
     // A menu or a dialog is the raised plane with a hairline and one shadow.
     v.window_fill = panel_2();
@@ -580,9 +592,9 @@ impl Kind {
             Kind::Accent => (filled(accent()), Stroke::NONE, on_accent()),
             Kind::Quiet => (clear(8), Stroke::new(1.0_f32, line()), text()),
             Kind::Danger => (
-                [Color32::TRANSPARENT, DANGER.gamma_multiply(0.12), DANGER.gamma_multiply(0.2)],
-                Stroke::new(1.0_f32, DANGER.gamma_multiply(0.6)),
-                DANGER,
+                [Color32::TRANSPARENT, danger().gamma_multiply(0.12), danger().gamma_multiply(0.2)],
+                Stroke::new(1.0_f32, danger().gamma_multiply(0.6)),
+                danger(),
             ),
         }
     }
@@ -1195,15 +1207,16 @@ impl Icon {
 pub fn player_primary_button(ui: &mut Ui, icon: Icon, size: f32) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let held = response.is_pointer_button_down_on();
+    let light = APPEARANCE.get() == Appearance::UnlistDLight;
     let (fill, scale) = if held {
-        (dim(), PRESS_SCALE - 0.03)
+        (if light { Color32::from_gray(180) } else { dim() }, PRESS_SCALE - 0.03)
     } else if response.hovered() {
         (ON_MEDIA, 1.0)
     } else {
-        (text(), 1.0)
+        (if light { Color32::from_gray(245) } else { text() }, 1.0)
     };
     ui.painter().circle_filled(rect.center(), size * 0.5 * scale, fill);
-    paint_icon(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(24.0 * scale)), &icon, bg());
+    paint_icon(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(24.0 * scale)), &icon, if light { Color32::BLACK } else { bg() });
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 

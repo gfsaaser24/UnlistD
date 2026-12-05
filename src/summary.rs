@@ -147,6 +147,29 @@ impl Provider {
         }
     }
 
+    pub fn effort_setting(self) -> &'static str {
+        match self {
+            Self::OpenAi => "ai_openai_effort",
+            Self::OpenRouter => "ai_openrouter_effort",
+            Self::Groq => "ai_groq_effort",
+            Self::Custom => "ai_custom_effort",
+        }
+    }
+
+    /// Accepted wire values for a provider, with model-specific limits for Groq.
+    pub fn efforts(self, model: &str) -> &'static [&'static str] {
+        match self {
+            Self::OpenAi | Self::OpenRouter => &["none", "minimal", "low", "medium", "high", "xhigh"],
+            Self::Groq => match model {
+                "openai/gpt-oss-20b" | "openai/gpt-oss-120b" => &["low", "medium", "high"],
+                "qwen/qwen3.8-27b" => &["none", "low", "medium", "high"],
+                "meta-models/muse-spark-open" => &["low", "medium", "high", "xhigh"],
+                _ => &[],
+            },
+            Self::Custom => &[],
+        }
+    }
+
     /// The request field that caps the answer's length. The three named
     /// providers document `max_tokens` as deprecated; a custom endpoint may
     /// be an older local server that knows only that one.
@@ -211,13 +234,15 @@ pub fn migrate_settings(conn: &Connection) -> rusqlite::Result<()> {
     db::set_setting(conn, PROVIDER_SETTING, openai.id())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SummaryConfig {
     pub provider: Provider,
     /// The address of a `Custom` provider; the others have their own.
     pub endpoint: String,
     pub model: String,
     pub key: String,
+    pub effort: String,
+    pub chatgpt: Option<std::sync::Arc<crate::summary_auth::ChatGptSession>>,
 }
 
 impl SummaryConfig {
@@ -377,6 +402,16 @@ fn request_body(config: &SummaryConfig, messages: Value, max_tokens: u32) -> Val
     if config.provider == Provider::Custom {
         body["temperature"] = 0.3.into();
     }
+    if config.provider.efforts(&config.model).contains(&config.effort.as_str()) {
+        match config.provider {
+            Provider::OpenAi | Provider::Groq => body["reasoning_effort"] = config.effort.as_str().into(),
+            Provider::OpenRouter => {
+                body["reasoning"] = serde_json::json!({ "effort": config.effort });
+                body["provider"] = serde_json::json!({ "require_parameters": true });
+            }
+            Provider::Custom => {}
+        }
+    }
     body[config.provider.token_limit_field()] = max_tokens.into();
     body
 }
@@ -432,6 +467,22 @@ async fn complete(
         .connect_timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?;
+    if let Some(session) = &config.chatgpt {
+        let key = session.access_token().await?;
+        let body = chatgpt_request(config, messages);
+        let response = client
+            .post("https://api.openai.com/v1/responses")
+            .bearer_auth(key)
+            .json(&body)
+            .send().await.map_err(|_| "Could not reach ChatGPT.")?;
+        let status = response.status();
+        let text = response.text().await.map_err(|_| "Could not read the ChatGPT response.")?;
+        if !status.is_success() {
+            return Err(failure(status.as_u16(), &text));
+        }
+        return chatgpt_answer(&text);
+    }
+
     let send = |max_tokens: u32| {
         client
             .post(format!("{endpoint}/chat/completions"))
@@ -461,6 +512,43 @@ async fn complete(
     let value: Value = serde_json::from_str(&text)
         .map_err(|_| "The AI endpoint returned a non-JSON response.".to_string())?;
     answer(&value)
+}
+
+fn chatgpt_request(config: &SummaryConfig, mut messages: Value) -> Value {
+    if let Some(messages) = messages.as_array_mut() {
+        for message in messages {
+            if message["role"] == "system" {
+                message["role"] = "developer".into();
+            }
+        }
+    }
+    // ChatGPT plan requests require streaming and reject max_output_tokens.
+    let mut body = serde_json::json!({
+        "model": config.model,
+        "input": messages,
+        "stream": true,
+        "store": false,
+    });
+    if config.provider.efforts(&config.model).contains(&config.effort.as_str()) {
+        body["reasoning"] = serde_json::json!({ "effort": config.effort });
+    }
+    body
+}
+
+fn chatgpt_answer(events: &str) -> Result<String, String> {
+    let mut text = String::new();
+    for line in events.lines().filter_map(|line| line.strip_prefix("data:")) {
+        let Ok(event) = serde_json::from_str::<Value>(line.trim()) else { continue };
+        match event["type"].as_str() {
+            Some("response.output_text.delta") => text.push_str(event["delta"].as_str().unwrap_or_default()),
+            Some("response.completed") if !text.trim().is_empty() => return Ok(text),
+            Some("response.failed" | "response.incomplete" | "error") => {
+                return Err("ChatGPT ended the response before completing it.".into());
+            }
+            _ => {}
+        }
+    }
+    Err("ChatGPT did not return a complete text response.".into())
 }
 
 /// The allowances asked for again, in turn, when a model refuses the larger one.
@@ -510,7 +598,11 @@ pub async fn list_models(config: &SummaryConfig) -> Result<Vec<ModelInfo>, Strin
     if endpoint.is_empty() {
         return Err("Set an API endpoint first.".into());
     }
-    let key = config.key.trim();
+    let session_key = match &config.chatgpt {
+        Some(session) => Some(session.access_token().await?),
+        None => None,
+    };
+    let key = session_key.as_deref().unwrap_or(config.key.trim());
     if key.is_empty() && config.provider != Provider::OpenRouter {
         return Err("Enter an API key first; the list of models needs it.".into());
     }
@@ -535,6 +627,17 @@ pub async fn list_models(config: &SummaryConfig) -> Result<Vec<ModelInfo>, Strin
     }
     let value: Value =
         serde_json::from_str(&text).map_err(|_| "The AI endpoint returned a non-JSON response.".to_string())?;
+    if config.chatgpt.is_some() {
+        return Ok(value["models"].as_array().into_iter().flatten().filter_map(|model| {
+            (model["visibility"] == "list").then_some(())?;
+            Some(ModelInfo {
+                id: model["slug"].as_str()?.to_string(),
+                name: model["display_name"].as_str().unwrap_or_default().to_string(),
+                context: None,
+                price: None,
+            })
+        }).collect());
+    }
     Ok(parse_models(config.provider, &value))
 }
 
@@ -641,7 +744,48 @@ mod tests {
             endpoint: "http://localhost:8080/v1/".into(),
             model: provider.default_model().into(),
             key: "key".into(),
+            effort: String::new(),
+            chatgpt: None,
         }
+    }
+
+    #[test]
+    fn selected_model_and_effort_follow_the_provider_request_format() {
+        for provider in [Provider::OpenAi, Provider::OpenRouter, Provider::Groq] {
+            let mut settings = config(provider);
+            settings.model = if provider == Provider::Groq { "openai/gpt-oss-20b" } else { "chosen-model" }.into();
+            settings.effort = "high".into();
+            let request = request_body(&settings, serde_json::json!([]), 1_000);
+            assert_eq!(request["model"], settings.model);
+            match provider {
+                Provider::OpenAi | Provider::Groq => assert_eq!(request["reasoning_effort"], "high"),
+                Provider::OpenRouter => assert_eq!(request["reasoning"]["effort"], "high"),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn chatgpt_plan_requests_use_responses_fields() {
+        let mut settings = config(Provider::OpenAi);
+        settings.effort = "xhigh".into();
+        let body = chatgpt_request(&settings, serde_json::json!([
+            {"role": "system", "content": "Use the transcript."},
+            {"role": "user", "content": "Summarize."}
+        ]));
+        assert_eq!(body["input"][0]["role"], "developer");
+        assert_eq!(body["reasoning"]["effort"], "xhigh");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["store"], false);
+        assert!(body.get("max_output_tokens").is_none());
+    }
+
+    #[test]
+    fn chatgpt_answer_requires_completion() {
+        let delta = concat!(r#"data: {"type":"response.output_text.delta","delta":"Hello"}"#, "\n");
+        assert!(chatgpt_answer(delta).is_err());
+        let complete = [delta, r#"data: {"type":"response.completed"}"#].concat();
+        assert_eq!(chatgpt_answer(&complete).as_deref(), Ok("Hello"));
     }
 
     #[test]
