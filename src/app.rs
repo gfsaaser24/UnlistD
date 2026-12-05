@@ -5861,8 +5861,6 @@ impl App {
             return;
         }
         let center = ctx.screen_rect().center().x;
-        let field_width = 430.0;
-        let group_width = 28.0 + 8.0 + field_width + 8.0 + 28.0;
         // On Windows the caption buttons own this corner, so the rest of the
         // bar's right-hand controls keep clear of them.
         let reserved = if cfg!(windows) {
@@ -5882,18 +5880,34 @@ impl App {
             )
             .show(ctx, |ui| {
                 ui.set_opacity(reveal);
+                // Freeze the chrome bounds before the search row can expand the UI.
+                let bar = ui.max_rect();
+                let caption_left = bar.right() - reserved;
+                let toggle_right = caption_left - if cfg!(windows) { 8.0 } else { 0.0 };
+                let toggle_left = toggle_right - 28.0;
+                let mut group_min = bar.left();
+                if cfg!(target_os = "macos") && self.sidebar_reveal < 0.01 && !self.sidebar_visible {
+                    group_min += 64.0;
+                }
+                let group_limit = toggle_left - 8.0;
+                let navigation_width = 28.0 + 8.0 + 8.0 + 28.0;
+                let field_width = (group_limit - group_min - navigation_width).clamp(0.0, 430.0);
+                let group_width = navigation_width + field_width;
+                let group_left = (center - group_width / 2.0)
+                    .min(group_limit - group_width)
+                    .max(group_min);
+                let group_right = if field_width >= 40.0 {
+                    group_left + group_width
+                } else {
+                    group_min
+                };
                 ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    // The macOS traffic lights sit over the content when the
-                    // titlebar is integrated; keep the navigation clear of them.
-                    #[cfg(target_os = "macos")]
-                    if self.sidebar_reveal < 0.01 && !self.sidebar_visible {
-                        // Only needed when the top bar starts at the window
-                        // edge; a docked sidebar already covers them.
-                        ui.add_space(64.0);
+                    if field_width < 40.0 {
+                        self.search_rect = None;
+                        self.search_focused = false;
+                        return;
                     }
-
-                    let group_left = center - group_width / 2.0;
+                    ui.spacing_mut().item_spacing.x = 0.0;
                     ui.add_space((group_left - ui.cursor().min.x).max(0.0));
 
                     let can_go_back = !self.stack.is_empty();
@@ -5971,14 +5985,18 @@ impl App {
 
                 // Update notice beside the toggle: clear of the centred group
                 // and of the drag zone below it.
-                if let Some(release) = self.update.installable().cloned() {
+                let mut right_controls_left = toggle_left;
+                if let Some(release) = self.update.installable().cloned().filter(|_| {
+                    toggle_left - 104.0 >= group_right + t::SPACE_2
+                }) {
                     let pill = Rect::from_min_size(
                         egui::pos2(
-                            ui.max_rect().right() - reserved - 136.0,
-                            ui.max_rect().center().y - 13.0,
+                            toggle_left - 104.0,
+                            bar.center().y - 13.0,
                         ),
                         Vec2::new(96.0, 26.0),
                     );
+                    right_controls_left = pill.left();
                     let response = ui
                         .interact(pill, ui.id().with("update-pill"), Sense::click())
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -5998,17 +6016,17 @@ impl App {
 
                 // The update pill owns this corner when there is one, so the
                 // sync chip only draws when it cannot collide with it.
-                let group_right = center + group_width / 2.0;
                 if self.update.installable().is_none() {
                     let chip = Rect::from_min_size(
                         egui::pos2(
-                            ui.max_rect().right() - reserved - 158.0,
-                            ui.max_rect().center().y - 13.0,
+                            toggle_left - 126.0,
+                            bar.center().y - 13.0,
                         ),
                         Vec2::new(118.0, 26.0),
                     );
                     // In a narrow window it would sit on the search field.
                     if chip.left() >= group_right + t::SPACE_2 {
+                        right_controls_left = chip.left();
                         self.sync_chip(ui, chip);
                     }
                 }
@@ -6017,8 +6035,8 @@ impl App {
                 // only when the pointer enters the top-right corner zone.
                 let toggle_rect = Rect::from_min_size(
                     egui::pos2(
-                        ui.max_rect().right() - reserved - 28.0,
-                        ui.max_rect().center().y - 14.0,
+                        toggle_left,
+                        bar.center().y - 14.0,
                     ),
                     Vec2::splat(28.0),
                 );
@@ -6070,28 +6088,16 @@ impl App {
                 // buttons, so the bar draws them. Like the macOS traffic
                 // lights they stay hidden until the pointer comes near.
                 if cfg!(windows) {
-                    self.caption_buttons(ui, ctx);
+                    self.caption_buttons(ui, ctx, bar);
                 }
 
                 // The native titlebar is hidden, so empty top-bar space moves
                 // the window explicitly. Restrict the drag zones to the left
                 // and right of the centered controls so the search field and
                 // navigation never have a click stolen by the drag surface.
-                let bar = ui.max_rect();
-                #[cfg(target_os = "macos")]
-                let drag_left = bar.left() + 64.0;
-                #[cfg(not(target_os = "macos"))]
-                let drag_left = bar.left();
-                let group_left = center - group_width / 2.0;
-                let group_right = center + group_width / 2.0;
+                let drag_left = group_min;
                 let right_start = (group_right + 8.0).max(bar.left());
-                // Leave the update pill its own clickable space.
-                let pill_width = if self.update.installable().is_some() {
-                    144.0
-                } else {
-                    60.0
-                };
-                let right_end = (bar.right() - reserved - pill_width).max(right_start);
+                let right_end = (right_controls_left - 8.0).max(right_start);
                 let zones = [
                     (
                         "window-drag-left",
@@ -6169,8 +6175,7 @@ impl App {
     /// Minimize, maximize/restore and close for the undecorated Windows window.
     /// They appear only over the top-right corner, so they stay out of the way
     /// exactly like the macOS traffic lights, unless the top bar is pinned.
-    fn caption_buttons(&self, ui: &mut Ui, ctx: &egui::Context) {
-        let bar = ui.max_rect();
+    fn caption_buttons(&self, ui: &mut Ui, ctx: &egui::Context, bar: Rect) {
         let near = self.top_bar_pinned || ctx.pointer_hover_pos().is_some_and(|pos| {
             let screen = ctx.screen_rect();
             pos.x >= screen.right() - t::WINDOW_BUTTONS_WIDTH - CAPTION_HOT_PAD
@@ -6805,7 +6810,13 @@ impl App {
     }
 
     fn side_bar(&mut self, ctx: &egui::Context) {
-        let width = (t::SIDEBAR_WIDTH * self.sidebar_reveal).clamp(0.0, t::SIDEBAR_WIDTH);
+        let max_width = if cfg!(windows) {
+            (ctx.screen_rect().width() - t::WINDOW_BUTTONS_WIDTH - 28.0 - 8.0 - 40.0)
+                .clamp(0.0, t::SIDEBAR_WIDTH)
+        } else {
+            t::SIDEBAR_WIDTH
+        };
+        let width = (max_width * self.sidebar_reveal).clamp(0.0, max_width);
         if width < 0.5 {
             return;
         }

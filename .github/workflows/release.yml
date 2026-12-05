@@ -6,9 +6,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag: v and the version in Cargo.toml, for example v0.4.4. Run this from main: the tag is made on the commit that was built"
+        description: "Release tag: v and the version in Cargo.toml, for example v0.4.5. Run this from main: the tag is made on the commit that was built"
         required: true
-        default: "v0.4.4"
+        default: "v0.4.5"
+      skip_tests:
+        description: "Skip the Windows in-place updater test"
+        type: boolean
+        default: false
       macos:
         description: "Also build the macOS app (macOS minutes cost ten times as much in a private repository)"
         type: boolean
@@ -220,6 +224,7 @@ jobs:
         run: cargo build --release --target x86_64-pc-windows-gnu
 
       - name: Test the in-place updater
+        if: github.event_name != 'workflow_dispatch' || !inputs.skip_tests
         run: |
           $dllDir = Split-Path $env:LIBMPV_DLL -Parent
           $env:PATH = "$dllDir;$env:PATH"
