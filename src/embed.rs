@@ -73,6 +73,7 @@ const MPV_FORMAT_DOUBLE: c_int = 5;
 const MPV_EVENT_END_FILE: c_int = 7;
 const MPV_EVENT_FILE_LOADED: c_int = 8;
 const MPV_EVENT_COMMAND_REPLY: c_int = 5;
+const MPV_EVENT_PLAYBACK_RESTART: c_int = 21;
 /// What `mpv_wait_event` returns when its wait ran out with nothing to report.
 const MPV_EVENT_NONE: c_int = 0;
 const MPV_EVENT_SHUTDOWN: c_int = 1;
@@ -349,6 +350,61 @@ struct RenderUpdate {
 unsafe impl Send for RenderState {}
 unsafe impl Sync for RenderState {}
 
+#[derive(Default)]
+struct StartupSeek {
+    next_request: u64,
+    pending: Option<PendingStartup>,
+}
+
+struct PendingStartup {
+    request: u64,
+    accepted: bool,
+    loaded: bool,
+    target: Option<f64>,
+}
+
+impl StartupSeek {
+    fn begin(&mut self, preserve_target: bool) -> u64 {
+        let target = if preserve_target {
+            self.pending.take().and_then(|startup| startup.target)
+        } else {
+            None
+        };
+        self.next_request += 1;
+        self.pending = Some(PendingStartup {
+            request: self.next_request,
+            accepted: false,
+            loaded: false,
+            target,
+        });
+        self.next_request
+    }
+
+    fn reply(&mut self, request: u64, succeeded: bool) {
+        if let Some(startup) = self.pending.as_mut().filter(|startup| startup.request == request) {
+            if succeeded {
+                startup.accepted = true;
+            } else {
+                self.pending = None;
+            }
+        }
+    }
+
+    fn loaded(&mut self) {
+        if let Some(startup) = self.pending.as_mut().filter(|startup| startup.accepted) {
+            startup.loaded = true;
+        }
+    }
+
+    fn restart(&mut self) -> Option<f64> {
+        if self.pending.as_ref().is_some_and(|startup| startup.loaded) {
+            self.pending.take().and_then(|startup| startup.target)
+        } else {
+            None
+        }
+    }
+}
+
 struct Inner {
     mpv: Handle,
     render: Mutex<RenderState>,
@@ -356,6 +412,7 @@ struct Inner {
     snapshot: Mutex<Snapshot>,
     active_decoder: Mutex<Option<&'static str>>,
     fallback: Mutex<Option<(String, f64)>>,
+    startup_seek: Mutex<StartupSeek>,
     error: Mutex<Option<String>>,
     render_update: Arc<RenderUpdate>,
     /// Debounce for the picture-stall detector, which mpv itself cannot report.
@@ -377,32 +434,42 @@ unsafe impl Sync for Inner {}
 
 impl Inner {
     fn command(&self, args: &[&str]) {
+        self.queue_command(0, args);
+    }
+
+    fn queue_command(&self, request: u64, args: &[&str]) -> bool {
         let cstrings: Vec<CString> = args
             .iter()
             .filter_map(|a| CString::new(*a).ok())
             .collect();
         if cstrings.len() != args.len() {
-            return;
+            return false;
         }
         let mut pointers: Vec<*const c_char> = cstrings.iter().map(|c| c.as_ptr()).collect();
         pointers.push(ptr::null());
         // SAFETY: mpv copies the arguments before returning. Queueing the
         // command avoids waiting for playback on the egui/render thread.
-        let status = unsafe { mpv_command_async(self.mpv, 0, pointers.as_mut_ptr()) };
+        let status = unsafe { mpv_command_async(self.mpv, request, pointers.as_mut_ptr()) };
         if status < 0 {
             if let Ok(mut error) = self.error.lock() {
                 *error = Some("Could not queue a player command.".into());
             }
             self.render_update.ctx.request_repaint();
         }
+        status >= 0
     }
 
-    fn load_file(&self, video: &str, audio: Option<&str>, start: f64) {
+    fn load_file(&self, video: &str, audio: Option<&str>, start: f64, preserve_seek: bool) {
         let options = file_options(audio, start);
-        if options.is_empty() {
-            self.command(&["loadfile", video, "replace"]);
+        let Ok(mut seek) = self.startup_seek.lock() else { return };
+        let request = seek.begin(preserve_seek);
+        let queued = if options.is_empty() {
+            self.queue_command(request, &["loadfile", video, "replace"])
         } else {
-            self.command(&["loadfile", video, "replace", "-1", &options]);
+            self.queue_command(request, &["loadfile", video, "replace", "-1", &options])
+        };
+        if !queued {
+            seek.reply(request, false);
         }
     }
 
@@ -570,7 +637,7 @@ impl Player {
         let speed = self.speed.to_string();
         inner.command(&["set", "speed", &speed]);
         inner.command(&["set", "mute", if self.muted { "yes" } else { "no" }]);
-        inner.load_file(video, audio, start_at);
+        inner.load_file(video, audio, start_at, false);
     }
 
     pub fn toggle_pause(&mut self) {
@@ -595,7 +662,13 @@ impl Player {
 
     pub fn seek_to(&mut self, seconds: f64) {
         if let Some(inner) = &self.inner {
-            inner.seek(seconds);
+            if let Ok(mut seek) = inner.startup_seek.lock() {
+                if let Some(startup) = seek.pending.as_mut() {
+                    startup.target = Some(seconds);
+                } else {
+                    inner.seek(seconds);
+                }
+            }
         }
     }
 
@@ -641,7 +714,10 @@ impl Player {
             if let Ok(mut fallback) = inner.fallback.lock() {
                 *fallback = None;
             }
-            inner.command(&["stop"]);
+            if let Ok(mut seek) = inner.startup_seek.lock() {
+                seek.pending = None;
+                inner.command(&["stop"]);
+            }
             inner.frame_ready.store(false, Ordering::Relaxed);
             if let Ok(mut snapshot) = inner.snapshot.lock() {
                 *snapshot = Snapshot::default();
@@ -910,6 +986,7 @@ impl Inner {
             snapshot: Mutex::new(Snapshot::default()),
             active_decoder: Mutex::new(None),
             fallback: Mutex::new(None),
+            startup_seek: Mutex::new(StartupSeek::default()),
             error: Mutex::new(None),
             render_update: Arc::new(RenderUpdate {
                 ctx,
@@ -984,7 +1061,22 @@ impl Inner {
                         .to_string();
                     self.on_property(&name, property);
                 }
+                MPV_EVENT_COMMAND_REPLY if event.reply_userdata != 0 => {
+                    if let Ok(mut seek) = self.startup_seek.lock() {
+                        seek.reply(event.reply_userdata, event.error >= 0);
+                    }
+                }
+                MPV_EVENT_PLAYBACK_RESTART => {
+                    if let Ok(mut seek) = self.startup_seek.lock() {
+                        if let Some(target) = seek.restart() {
+                            self.seek(target);
+                        }
+                    }
+                }
                 MPV_EVENT_FILE_LOADED => {
+                    if let Ok(mut seek) = self.startup_seek.lock() {
+                        seek.loaded();
+                    }
                     if let Ok(mut snapshot) = self.snapshot.lock() {
                         snapshot.started = false;
                     }
@@ -1003,7 +1095,7 @@ impl Inner {
                     if reason == 4 {
                         let fallback = self.fallback.lock().ok().and_then(|mut slot| slot.take());
                         if let Some((url, start)) = fallback {
-                            self.load_file(&url, None, start);
+                            self.load_file(&url, None, start, true);
                         } else if let Ok(mut snapshot) = self.snapshot.lock() {
                             snapshot.ended = true;
                         }
@@ -1090,7 +1182,7 @@ impl Inner {
         if let Ok(mut fallback) = self.fallback.lock() {
             *fallback = Some((format!("https://www.youtube.com/watch?v={}", media.video_id), position));
         }
-        self.load_file(&media.video, media.audio.as_deref(), position);
+        self.load_file(&media.video, media.audio.as_deref(), position, false);
     }
 
     fn on_property(&self, name: &str, property: &MpvEventProperty) {
@@ -1543,6 +1635,25 @@ unsafe fn compile_program(gl: &glow::Context) -> Option<glow::Program> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn latest_chapter_seek_waits_for_the_active_load_to_restart() {
+        let mut seek = StartupSeek::default();
+        let previous = seek.begin(false);
+        let current = seek.begin(false);
+        seek.pending.as_mut().unwrap().target = Some(13.0);
+        seek.pending.as_mut().unwrap().target = Some(15.0);
+
+        seek.reply(previous, true);
+        seek.loaded();
+        assert_eq!(seek.restart(), None);
+        seek.reply(current, true);
+        assert_eq!(seek.restart(), None);
+        seek.loaded();
+        assert_eq!(seek.restart(), Some(15.0));
+        assert_eq!(seek.restart(), None);
+    }
+
 
     #[test]
     fn separate_audio_and_resume_are_options_on_the_same_load() {
