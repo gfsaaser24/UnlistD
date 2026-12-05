@@ -362,17 +362,26 @@ fn lock(control: &Mutex<Control>) -> MutexGuard<'_, Control> {
 
 /// Run one download on a thread of its own. `report` is called from that
 /// thread with every progress line and, last, with how the download ended.
-pub fn start(request: Request, report: impl Fn(Event) + Send + 'static) -> Handle {
+pub fn start(
+    request: Request,
+    record_local_file: impl Fn(&Path) -> bool + Send + 'static,
+    report: impl Fn(Event) + Send + 'static,
+) -> Handle {
     let handle = Handle(Arc::new(Mutex::new(Control::default())));
     let control = Arc::clone(&handle.0);
     std::thread::spawn(move || {
-        let outcome = run(&request, &control, &report);
+        let outcome = run(&request, &control, &record_local_file, &report);
         report(Event::Finished(outcome));
     });
     handle
 }
 
-fn run(request: &Request, control: &Mutex<Control>, report: &impl Fn(Event)) -> Outcome {
+fn run(
+    request: &Request,
+    control: &Mutex<Control>,
+    record_local_file: &impl Fn(&Path) -> bool,
+    report: &impl Fn(Event),
+) -> Outcome {
     let temp = temp_dir(&request.folder, request.row_id);
     let args = match ytdlp_args(
         &request.video_id,
@@ -460,6 +469,9 @@ fn run(request: &Request, control: &Mutex<Control>, report: &impl Fn(Event)) -> 
             }
             if !may_open(&file, &request.folder) {
                 return Outcome::UploadFailed(file, "The downloaded file is outside the download folder.".into());
+            }
+            if !record_local_file(&file) {
+                return Outcome::UploadFailed(file, "Could not record the local file before upload.".into());
             }
             report(Event::Progress(Progress { percent: 100.0, speed: "Uploading to cloud".into(), eta: String::new() }));
             match upload(&file, &request.cloud_destination, control) {
@@ -939,7 +951,7 @@ mod tests {
                 ffmpeg,
                 cloud_destination: String::new(),
             };
-            let handle = super::start(request, move |event| {
+            let handle = super::start(request, |_| true, move |event| {
                 let _ = sender.send(event);
             });
             RealDownload { folder, handle, events }

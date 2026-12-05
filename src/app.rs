@@ -1820,6 +1820,7 @@ pub struct App {
     ai_auth_busy: bool,
     openrouter_session_key: Option<String>,
     chatgpt_session: Option<Arc<crate::summary_auth::ChatGptSession>>,
+    chatgpt_model: String,
     /// The model picker: the provider's list and what filters it.
     /// Keyed by the provider and, for a custom one, the address asked.
     ai_models: Option<(crate::summary::Provider, String, Load<Vec<crate::summary::ModelInfo>>)>,
@@ -2199,6 +2200,7 @@ impl App {
             ai_auth_busy: false,
             openrouter_session_key: None,
             chatgpt_session: None,
+            chatgpt_model: String::new(),
             ai_models: None,
             ai_model_search: String::new(),
             account: SessionState::Private,
@@ -2463,13 +2465,32 @@ impl App {
     /// What a summary request needs, from the settings as they are shown: the
     /// chosen provider, its model, and the key typed in or else the one
     /// stored for that provider. `None` when there is no key.
+    fn using_chatgpt(&self) -> bool {
+        self.settings.ai_provider == crate::summary::Provider::OpenAi
+            && self.chatgpt_session.is_some()
+            && self.settings.ai_key.trim().is_empty()
+    }
+
+    fn effective_ai_model(&self) -> &str {
+        if self.using_chatgpt() {
+            match self.chatgpt_model.trim() {
+                "" => "gpt-6.2-sol",
+                model => model,
+            }
+        } else {
+            match self.settings.ai_model.trim() {
+                "" => self.settings.ai_provider.default_model(),
+                model => model,
+            }
+        }
+    }
+
     fn ai_config(&self) -> Option<crate::summary::SummaryConfig> {
         let provider = self.settings.ai_provider;
         let typed = self.settings.ai_key.trim();
         let session_key = self.openrouter_session_key.as_deref()
             .filter(|_| provider == crate::summary::Provider::OpenRouter);
-        let chatgpt = self.chatgpt_session.clone()
-            .filter(|_| provider == crate::summary::Provider::OpenAi && typed.is_empty());
+        let chatgpt = self.chatgpt_session.clone().filter(|_| self.using_chatgpt());
         let key = if chatgpt.is_some() {
             String::new()
         } else if !typed.is_empty() {
@@ -2482,17 +2503,10 @@ impl App {
         if key.trim().is_empty() && chatgpt.is_none() {
             return None;
         }
-        // A blank model field shows the provider's default as its hint, so
-        // that is the model asked for.
-        let model = match self.settings.ai_model.trim() {
-            "" if chatgpt.is_some() => "gpt-6.2-sol",
-            "" => provider.default_model(),
-            typed => typed,
-        };
         Some(crate::summary::SummaryConfig {
             provider,
             endpoint: self.settings.ai_endpoint.trim().to_string(),
-            model: model.to_string(),
+            model: self.effective_ai_model().to_string(),
             key,
             effort: self.settings.ai_effort.clone(),
             chatgpt,
@@ -2855,7 +2869,12 @@ impl App {
             let id = next.id;
             let tx = self.tx.clone();
             let ctx = self.ctx.clone();
-            let handle = downloads::start(request, move |event| {
+            let db = Arc::clone(&self.db);
+            let handle = downloads::start(request, move |file| {
+                db.lock().ok().is_some_and(|conn| {
+                    db::set_download_state(&conn, id, DownloadState::Running, &file.to_string_lossy(), "", db::now_ms()).is_ok()
+                })
+            }, move |event| {
                 let _ = tx.send(Msg::Download(id, event));
                 ctx.request_repaint();
             });
@@ -5143,7 +5162,7 @@ impl App {
                         self.chatgpt_session = Some(Arc::new(session));
                         if self.settings.ai_provider == crate::summary::Provider::OpenAi {
                             self.settings.ai_key.clear();
-                            self.settings.ai_model.clear();
+                            self.chatgpt_model.clear();
                             self.ai_models = None;
                         }
                         self.toast("ChatGPT connected for this session");
@@ -12448,12 +12467,13 @@ impl App {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(RichText::new("Model").size(12.0).color(t::dim()));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.settings.ai_model).margin(t::FIELD_MARGIN)
-                            .hint_text(if provider == crate::summary::Provider::OpenAi
-                                && self.chatgpt_session.is_some() { "gpt-6.2-sol" } else { provider.default_model() })
-                            .desired_width(220.0),
-                    );
+                    let (model, default) = if self.using_chatgpt() {
+                        (&mut self.chatgpt_model, "gpt-6.2-sol")
+                    } else {
+                        (&mut self.settings.ai_model, provider.default_model())
+                    };
+                    ui.add(egui::TextEdit::singleline(model).margin(t::FIELD_MARGIN)
+                        .hint_text(default).desired_width(220.0));
                 });
                 ui.vertical(|ui| {
                     ui.label(RichText::new("API key").size(12.0).color(t::dim()));
@@ -12474,8 +12494,7 @@ impl App {
             ui.add_space(8.0);
             self.ai_model_picker(ui, provider);
             use crate::summary::Provider;
-            let model = self.settings.ai_model.trim();
-            let efforts = provider.efforts(if model.is_empty() { provider.default_model() } else { model });
+            let efforts = provider.efforts(self.effective_ai_model());
             if !efforts.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Reasoning effort");
@@ -12625,7 +12644,7 @@ impl App {
                             || model.name.to_ascii_lowercase().contains(&search)
                     });
                     for model in matching {
-                        let chosen = self.settings.ai_model.trim() == model.id;
+                        let chosen = self.effective_ai_model() == model.id;
                         let title = if model.name.is_empty() { model.id.clone() } else { format!("{}  ·  {}", model.name, model.id) };
                         let mut facts = Vec::new();
                         if let Some(context) = model.context {
@@ -12650,7 +12669,11 @@ impl App {
             }
         }
         if let Some(id) = picked {
-            self.settings.ai_model = id;
+            if self.using_chatgpt() {
+                self.chatgpt_model = id;
+            } else {
+                self.settings.ai_model = id;
+            }
         }
     }
 

@@ -1657,7 +1657,10 @@ pub fn set_download_state(
 /// or running was cut short when it ended.
 pub fn interrupt_downloads(conn: &Connection, now: i64) -> rusqlite::Result<()> {
     conn.execute(
-        "UPDATE downloads SET state = 'interrupted', updated_at = ?1 WHERE state IN ('queued', 'running')",
+        "UPDATE downloads SET
+            state = CASE WHEN state = 'running' AND file_path <> '' THEN 'done' ELSE 'interrupted' END,
+            error = CASE WHEN state = 'running' AND file_path <> '' THEN 'Cloud upload was interrupted.' ELSE error END,
+            updated_at = ?1 WHERE state IN ('queued', 'running')",
         params![now],
     )?;
     Ok(())
@@ -4631,6 +4634,22 @@ mod tests {
         assert_eq!((rows[0].id, rows[0].state), (id, DownloadState::Queued));
         assert_eq!(rows[0].file_path, "");
         assert_eq!((rows[0].created_at, rows[0].updated_at), (100, 600));
+    }
+
+    #[test]
+    fn an_interrupted_cloud_upload_keeps_the_completed_local_file() {
+        let conn = memory_db();
+        let video = "running0001";
+        assert!(queue_download(&conn, video, "Title", "Channel", 100).unwrap());
+        let id = download(&conn, video).id;
+        set_download_state(&conn, id, DownloadState::Running, "D:/Videos/Done.mp4", "", 200).unwrap();
+
+        interrupt_downloads(&conn, 900).unwrap();
+
+        let row = download(&conn, video);
+        assert_eq!(row.state, DownloadState::Done);
+        assert_eq!(row.file_path, "D:/Videos/Done.mp4");
+        assert_eq!(row.error, "Cloud upload was interrupted.");
     }
 
     #[test]

@@ -58,6 +58,7 @@ struct MiniLast {
 struct PopOutWindow {
     /// It was shown in the last frame.
     shown: bool,
+    audio_controls: Option<(i32, bool)>,
     /// Where it opens: where it was when it last closed. It does not change
     /// while the window is open, because egui moves a window back to a
     /// builder position that changed.
@@ -656,7 +657,11 @@ impl App {
             tx: self.tx.clone(),
             capture: self.away.popout.capture.clone(),
         };
+        let audio_controls = (view.volume, view.muted);
         ctx.show_viewport_deferred(popout_id(), builder, move |ctx, _| view.show(ctx));
+        if self.away.popout.audio_controls.replace(audio_controls) != Some(audio_controls) {
+            ctx.request_repaint_of(popout_id());
+        }
     }
 
     /// UNLISTD_SHOT for the pop-out window: read its picture back from its

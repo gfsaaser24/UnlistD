@@ -159,6 +159,9 @@ impl Provider {
     /// Accepted wire values for a provider, with model-specific limits for Groq.
     pub fn efforts(self, model: &str) -> &'static [&'static str] {
         match self {
+            Self::OpenAi if ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol"]
+                .iter().any(|family| model == *family || model.strip_prefix(family).is_some_and(|suffix| suffix.starts_with('-'))) =>
+                &["low", "medium", "high", "xhigh"],
             Self::OpenAi | Self::OpenRouter => &["none", "minimal", "low", "medium", "high", "xhigh"],
             Self::Groq => match model {
                 "openai/gpt-oss-20b" | "openai/gpt-oss-120b" => &["low", "medium", "high"],
@@ -780,6 +783,16 @@ mod tests {
                 _ => unreachable!(),
             }
         }
+    }
+
+    #[test]
+    fn chatgpt_sol_omits_unsupported_saved_effort() {
+        let mut settings = config(Provider::OpenAi);
+        settings.model = "gpt-6.2-sol".into();
+        settings.effort = "none".into();
+        assert!(!settings.provider.efforts(&settings.model).contains(&"none"));
+        let body = chatgpt_request(&settings, serde_json::json!([]));
+        assert!(body.get("reasoning").is_none());
     }
 
     #[test]
