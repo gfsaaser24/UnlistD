@@ -1308,6 +1308,7 @@ impl Backend {
         channel_name: &str,
         duration_hint: i64,
     ) -> Result<(), String> {
+        self.last_seek = None;
         if self.is_external() {
             self.ensure_external();
             if let Some(external) = &mut self.external {
@@ -1416,6 +1417,7 @@ impl Backend {
     }
 
     fn stop(&mut self) {
+        self.last_seek = None;
         if self.is_external() {
             if let Some(external) = &mut self.external {
                 external.stop();
@@ -15731,13 +15733,12 @@ fn watch_progress(live: bool, duration_hint: i64, position: f64, reported: f64) 
     }
 }
 
-/// Where a looked-up stream starts. A first start uses its own start point;
-/// a video reopened while it plays (a quality change, a stalled picture) goes
-/// to a seek made during the lookup, else on from where it has played to.
+/// An explicit seek during stream lookup wins. Otherwise a first load uses
+/// its saved start, and an active reload continues from the playback clock.
 fn arrival_start(pending: &PendingPlay, last_seek: Option<f64>, snapshot: crate::embed::Snapshot) -> f64 {
     match (pending.reopen, last_seek) {
-        (false, _) => pending.start_at,
-        (true, Some(seek)) => seek,
+        (_, Some(seek)) => seek,
+        (false, None) => pending.start_at,
         (true, None) if snapshot.started => snapshot.position,
         (true, None) => pending.start_at,
     }
@@ -15777,8 +15778,10 @@ mod tests {
     }
 
     #[test]
-    fn a_first_start_uses_its_own_start_point() {
-        assert_eq!(arrival_start(&reopening(false), Some(300.0), played_to(130.0)), 120.0);
+    fn a_seek_during_first_load_lookup_overrides_the_saved_start() {
+        assert_eq!(arrival_start(&reopening(false), Some(300.0), played_to(0.0)), 300.0);
+        assert_eq!(arrival_start(&reopening(false), Some(0.0), played_to(0.0)), 0.0);
+        assert_eq!(arrival_start(&reopening(false), None, played_to(0.0)), 120.0);
     }
 
     fn memory_library() -> Mutex<Connection> {
