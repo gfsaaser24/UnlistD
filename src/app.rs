@@ -5179,8 +5179,7 @@ impl App {
             }
             Msg::Transcript(id, result) => {
                 if let Ok((label, text)) = &result {
-                    self.projects.indexing.insert(id.clone());
-                    projects::index_background(self.db_path.clone(), self.tx.clone(), self.ctx.clone(), id.clone(), label.clone(), text.clone());
+                    self.queue_transcript_index(&id, label, text);
                 }
                 self.transcripts.insert(id, match result {
                     Ok((label, text)) => Load::Ready(TranscriptView::new(label, text)),
@@ -10528,7 +10527,7 @@ impl App {
             }
         }
         if let Some(quote) = quote {
-            let thread = self.projects.selected_thread(id).to_owned();
+            let thread = self.projects.selected_thread(self.watch_chat_scope(id)).to_owned();
             let draft = if self.chat_for == thread {
                 &mut self.ai_prompt
             } else {

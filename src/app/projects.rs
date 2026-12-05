@@ -178,13 +178,31 @@ pub(super) async fn answer(
 }
 
 impl App {
+    pub(super) fn queue_transcript_index(&mut self, id: &str, label: &str, text: &str) {
+        if self.projects.indexing.insert(id.to_owned()) {
+            index_background(
+                self.db_path.clone(),
+                self.tx.clone(),
+                self.ctx.clone(),
+                id.to_owned(),
+                label.to_owned(),
+                text.to_owned(),
+            );
+        }
+    }
+
     pub(super) fn request_transcript(&mut self, id: &str, retry: bool) {
-        if matches!(
-            self.transcripts.get(id),
-            Some(Load::Loading | Load::Ready(_))
-        ) || (!retry && matches!(self.transcripts.get(id), Some(Load::Failed(_))))
-        {
-            return;
+        match self.transcripts.get(id) {
+            Some(Load::Loading) => return,
+            Some(Load::Ready(transcript)) => {
+                if retry && !self.projects.indexing.contains(id) {
+                    let (label, text) = (transcript.label.clone(), transcript.stamped.clone());
+                    self.queue_transcript_index(id, &label, &text);
+                }
+                return;
+            }
+            Some(Load::Failed(_)) if !retry => return,
+            _ => {}
         }
         if !retry {
             let cached = self
@@ -281,11 +299,27 @@ impl App {
         .and_then(|card| serde_json::from_str(&card).ok())
     }
 
-    pub(super) fn watch_chat_project(&mut self, ui: &mut Ui, video: &str) -> Option<String> {
-        let memberships = self.with_db(|conn| -> rusqlite::Result<Vec<(String, String)>> {
+    fn watch_chat_memberships(&self, video: &str) -> Vec<(String, String)> {
+        self.with_db(|conn| -> rusqlite::Result<Vec<(String, String)>> {
             conn.prepare("SELECT p.id, p.name FROM watch_projects p JOIN watch_project_videos v ON p.id = v.project WHERE v.video = ?1 ORDER BY p.name")?
                 .query_map([video], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
-        }).and_then(Result::ok).unwrap_or_default();
+        }).and_then(Result::ok).unwrap_or_default()
+    }
+
+    pub(super) fn watch_chat_scope<'a>(&'a self, video: &'a str) -> &'a str {
+        self.projects
+            .watch_project
+            .as_deref()
+            .filter(|project| {
+                self.watch_chat_memberships(video)
+                    .iter()
+                    .any(|(id, _)| id == project)
+            })
+            .unwrap_or(video)
+    }
+
+    pub(super) fn watch_chat_project(&mut self, ui: &mut Ui, video: &str) -> Option<String> {
+        let memberships = self.watch_chat_memberships(video);
         if !memberships
             .iter()
             .any(|(id, _)| Some(id) == self.projects.watch_project.as_ref())
@@ -434,7 +468,15 @@ impl App {
                 }
                 if !indexed && !self.projects.indexing.contains(&card.id) {
                     if self.transcripts.get(&card.id).is_none()
-                        || ui.button("Retry captions").clicked()
+                        || ui
+                            .button(
+                                if matches!(self.transcripts.get(&card.id), Some(Load::Ready(_))) {
+                                    "Retry indexing"
+                                } else {
+                                    "Retry captions"
+                                },
+                            )
+                            .clicked()
                     {
                         self.request_transcript(&card.id, true);
                     }
