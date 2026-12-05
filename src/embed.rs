@@ -360,11 +360,12 @@ struct PendingStartup {
     request: u64,
     accepted: bool,
     loaded: bool,
+    start: f64,
     target: Option<f64>,
 }
 
 impl StartupSeek {
-    fn begin(&mut self, preserve_target: bool) -> u64 {
+    fn begin(&mut self, start: f64, preserve_target: bool) -> u64 {
         let target = if preserve_target {
             self.pending.take().and_then(|startup| startup.target)
         } else {
@@ -375,6 +376,7 @@ impl StartupSeek {
             request: self.next_request,
             accepted: false,
             loaded: false,
+            start,
             target,
         });
         self.next_request
@@ -396,13 +398,18 @@ impl StartupSeek {
         }
     }
 
-    fn restart(&mut self) -> Option<f64> {
-        if self.pending.as_ref().is_some_and(|startup| startup.loaded) {
-            self.pending.take().and_then(|startup| startup.target)
+    fn restart(&mut self) -> Option<(u64, f64)> {
+        let startup = self.pending.as_mut().filter(|startup| startup.loaded)?;
+        if let Some(target) = startup.target.take() {
+            // Keep automatic skipping suspended until this seek restarts too.
+            startup.start = target;
+            Some((startup.request, target))
         } else {
+            self.pending = None;
             None
         }
     }
+
 }
 
 struct Inner {
@@ -462,7 +469,7 @@ impl Inner {
     fn load_file(&self, video: &str, audio: Option<&str>, start: f64, preserve_seek: bool) {
         let options = file_options(audio, start);
         let Ok(mut seek) = self.startup_seek.lock() else { return };
-        let request = seek.begin(preserve_seek);
+        let request = seek.begin(start, preserve_seek);
         let queued = if options.is_empty() {
             self.queue_command(request, &["loadfile", video, "replace"])
         } else {
@@ -658,6 +665,11 @@ impl Player {
             // silently, which made pause and volume look dead.
             inner.command(&["set", "pause", if paused { "yes" } else { "no" }]);
         }
+    }
+
+    pub fn startup_position(&self) -> Option<f64> {
+        let startup = self.inner.as_ref()?.startup_seek.lock().ok()?;
+        startup.pending.as_ref().map(|pending| pending.target.unwrap_or(pending.start))
     }
 
     pub fn seek_to(&mut self, seconds: f64) {
@@ -1068,8 +1080,10 @@ impl Inner {
                 }
                 MPV_EVENT_PLAYBACK_RESTART => {
                     if let Ok(mut seek) = self.startup_seek.lock() {
-                        if let Some(target) = seek.restart() {
-                            self.seek(target);
+                        if let Some((request, target)) = seek.restart() {
+                            if !self.queue_command(request, &["seek", &target.to_string(), "absolute"]) {
+                                seek.reply(request, false);
+                            }
                         }
                     }
                 }
@@ -1639,8 +1653,8 @@ mod tests {
     #[test]
     fn latest_chapter_seek_waits_for_the_active_load_to_restart() {
         let mut seek = StartupSeek::default();
-        let previous = seek.begin(false);
-        let current = seek.begin(false);
+        let previous = seek.begin(12.0, false);
+        let current = seek.begin(12.0, false);
         seek.pending.as_mut().unwrap().target = Some(13.0);
         seek.pending.as_mut().unwrap().target = Some(15.0);
 
@@ -1650,7 +1664,8 @@ mod tests {
         seek.reply(current, true);
         assert_eq!(seek.restart(), None);
         seek.loaded();
-        assert_eq!(seek.restart(), Some(15.0));
+        assert_eq!(seek.restart(), Some((current, 15.0)));
+        assert!(seek.pending.is_some(), "automatic skips wait for the explicit seek");
         assert_eq!(seek.restart(), None);
     }
 

@@ -2652,19 +2652,8 @@ impl App {
                     gilrs::Button::South => self.player.toggle_pause(),
                     gilrs::Button::West => self.set_muted(!self.player.muted),
                     gilrs::Button::North => self.toggle_fullscreen(ctx),
-                    gilrs::Button::DPadLeft => {
-                        let position = self.player.snapshot().position;
-                        self.player.seek_to((position - 10.0).max(0.0));
-                    }
-                    gilrs::Button::DPadRight => {
-                        let snapshot = self.player.snapshot();
-                        let limit = if snapshot.duration > 0.0 {
-                            snapshot.duration
-                        } else {
-                            f64::MAX
-                        };
-                        self.player.seek_to((snapshot.position + 10.0).min(limit));
-                    }
+                    gilrs::Button::DPadLeft => self.seek_by(-10.0),
+                    gilrs::Button::DPadRight => self.seek_by(10.0),
                     gilrs::Button::DPadUp => self.set_volume(self.player.volume() + 5),
                     gilrs::Button::DPadDown => self.set_volume(self.player.volume() - 5),
                     gilrs::Button::LeftTrigger2 => self.set_speed(self.player.speed - 0.25),
@@ -4871,13 +4860,24 @@ impl App {
         self.resolve(&card.id, height, stream::Intent::Play);
     }
 
+    fn seek_by(&mut self, delta: f64) {
+        let snapshot = self.player.snapshot();
+        let start = self.pending_play.as_ref().filter(|pending| !pending.reopen)
+            .map(|pending| self.player.last_seek.unwrap_or(pending.start_at))
+            .or_else(|| (!self.player.is_external()).then(|| self.player.embedded.startup_position()).flatten());
+        let limit = if snapshot.duration > 0.0 { snapshot.duration } else { f64::MAX };
+        self.player.seek_to(relative_seek_target(snapshot.position, start, delta, limit));
+    }
+
     fn account_watch(&mut self) {
         if !self.player.is_active() {
             return;
         }
         let snapshot = self.player.snapshot();
         let delta = snapshot.position - self.last_pos;
-        if snapshot.started && !snapshot.paused && delta > 0.0 && delta < 2.5 {
+        let starting = self.pending_play.is_some()
+            || (!self.player.is_external() && self.player.embedded.startup_position().is_some());
+        if !starting && snapshot.started && !snapshot.paused && delta > 0.0 && delta < 2.5 {
             self.watch_acc += delta;
         }
         self.last_pos = snapshot.position;
@@ -4895,7 +4895,7 @@ impl App {
             }
         }
 
-        if self.settings.sponsor_enabled && snapshot.started && !snapshot.paused {
+        if !starting && self.settings.sponsor_enabled && snapshot.started && !snapshot.paused {
             // Segments can have arrived before the video was found to be live.
             let recorded = self.player.now().map(|now| now.video_id.clone()).filter(|id| !self.is_live(id));
             if let Some(id) = recorded {
@@ -15733,6 +15733,10 @@ fn watch_progress(live: bool, duration_hint: i64, position: f64, reported: f64) 
     }
 }
 
+fn relative_seek_target(position: f64, pending: Option<f64>, delta: f64, limit: f64) -> f64 {
+    (pending.unwrap_or(position) + delta).clamp(0.0, limit)
+}
+
 /// An explicit seek during stream lookup wins. Otherwise a first load uses
 /// its saved start, and an active reload continues from the playback clock.
 fn arrival_start(pending: &PendingPlay, last_seek: Option<f64>, snapshot: crate::embed::Snapshot) -> f64 {
@@ -15775,6 +15779,12 @@ mod tests {
     fn a_reopened_stream_without_a_seek_goes_on_from_where_it_played_to() {
         assert_eq!(arrival_start(&reopening(true), None, played_to(130.0)), 130.0);
         assert_eq!(arrival_start(&reopening(true), None, played_to(0.0)), 120.0);
+    }
+
+    #[test]
+    fn relative_shortcut_uses_the_pending_resume_before_the_clock_starts() {
+        assert_eq!(relative_seek_target(0.0, Some(120.0), 10.0, f64::MAX), 130.0);
+        assert_eq!(relative_seek_target(0.0, Some(130.0), 10.0, f64::MAX), 140.0);
     }
 
     #[test]

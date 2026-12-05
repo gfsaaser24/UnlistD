@@ -188,6 +188,7 @@ impl AwayState {
 pub(super) enum Action {
     TogglePause,
     SeekTo(f64),
+    SeekBy(f64),
     ToggleMute,
     Volume(i32),
     OpenPage,
@@ -280,6 +281,7 @@ impl App {
         match action {
             Action::TogglePause => self.player.toggle_pause(),
             Action::SeekTo(seconds) => self.player.seek_to(seconds),
+            Action::SeekBy(delta) => self.seek_by(delta),
             Action::ToggleMute => self.set_muted(!self.player.muted),
             Action::Volume(volume) => self.set_volume(volume),
             Action::OpenPage => {
@@ -700,8 +702,7 @@ impl App {
     /// Space or K, J, L, the arrows and M, as on the watch page. The pop-out
     /// window takes them too, with its own keyboard input.
     pub(super) fn transport_keys(&mut self, ctx: &egui::Context) {
-        let snapshot = self.player.snapshot();
-        for action in transport_actions(ctx, snapshot, self.player.volume()) {
+        for action in transport_actions(ctx, self.player.volume()) {
             self.act(action);
         }
     }
@@ -1021,7 +1022,7 @@ impl PopOutView {
         let mut actions = if ctx.wants_keyboard_input() {
             Vec::new()
         } else {
-            transport_actions(ctx, snapshot, self.volume)
+            transport_actions(ctx, self.volume)
         };
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(t::scrim(255)))
@@ -1220,19 +1221,18 @@ impl PopOutView {
 
 }
 
-fn transport_actions(ctx: &egui::Context, snapshot: crate::embed::Snapshot, volume: i32) -> Vec<Action> {
+fn transport_actions(ctx: &egui::Context, volume: i32) -> Vec<Action> {
     ctx.input(|input| {
         let mut actions = Vec::new();
         if input.key_pressed(egui::Key::Space) || input.key_pressed(egui::Key::K) {
             actions.push(Action::TogglePause);
         }
-        let limit = if snapshot.duration > 0.0 { snapshot.duration } else { f64::MAX };
         for (key, change) in [
             (egui::Key::J, -10.0), (egui::Key::L, 10.0),
             (egui::Key::ArrowLeft, -5.0), (egui::Key::ArrowRight, 5.0),
         ] {
             if input.key_pressed(key) {
-                actions.push(Action::SeekTo((snapshot.position + change).clamp(0.0, limit)));
+                actions.push(Action::SeekBy(change));
             }
         }
         if input.key_pressed(egui::Key::ArrowUp) {

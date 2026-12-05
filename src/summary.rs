@@ -165,7 +165,7 @@ impl Provider {
             Self::OpenAi if ["gpt-6-luna", "gpt-6.1-terra", "gpt-6-sol"]
                 .iter().any(|family| model == *family || model.strip_prefix(family).is_some_and(|suffix| suffix.starts_with('-'))) =>
                 &["none", "low", "medium", "high", "xhigh", "max"],
-            Self::OpenAi if model == "gpt-5.4-mini" || model.starts_with("gpt-5.4-mini-") =>
+            Self::OpenAi if matches!(model, "gpt-5.4" | "gpt-5.4-2026-03-05" | "gpt-5.4-mini") || model.starts_with("gpt-5.4-mini-") =>
                 &["none", "low", "medium", "high", "xhigh"],
             Self::OpenAi | Self::OpenRouter => &[],
             Self::Groq => match model {
@@ -846,6 +846,16 @@ mod tests {
         assert!(request_body(&settings, serde_json::json!([]), 1000).get("reasoning").is_none());
         settings.effort = "high".into();
         assert_eq!(request_body(&settings, serde_json::json!([]), 1000)["reasoning"]["effort"], "high");
+    }
+
+    #[test]
+    fn openai_gpt_5_4_and_snapshot_honor_saved_high_effort() {
+        let mut settings = config(Provider::OpenAi);
+        settings.effort = "high".into();
+        for model in ["gpt-5.4", "gpt-5.4-2026-03-05"] {
+            settings.model = model.into();
+            assert_eq!(request_body(&settings, serde_json::json!([]), 1000)["reasoning_effort"], "high");
+        }
     }
 
     #[test]
