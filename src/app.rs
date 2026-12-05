@@ -1671,6 +1671,7 @@ pub struct App {
     /// The video whose card save menu is open, if any, so that its save
     /// button stays shown while the menu is.
     card_picker: Option<String>,
+    card_download_menu: Option<(String, egui::Id)>,
     /// Which parts of the pages the Views tab leaves in.
     views: ViewPrefs,
     /// The ids in Saved, kept in step by `store_saved`, so a card knows
@@ -2068,6 +2069,7 @@ impl App {
             playback_menu_open: false,
             bookmark_menu_open: false,
             card_picker: None,
+            card_download_menu: None,
             views,
             saved_ids,
             scrubbing: false,
@@ -12812,17 +12814,23 @@ impl App {
         }
         let row_height = (card_width * 0.5625).round() + 8.0 + spacing + text_height;
 
+        if self.card_download_menu.as_ref().is_some_and(|(_, popup)| {
+            !egui::Popup::is_id_open(ui.ctx(), *popup)
+        }) {
+            self.card_download_menu = None;
+        }
         for row in cards.chunks(columns) {
             let row_width = card_width * row.len() as f32 + gap * (row.len() - 1) as f32;
             let row_rect = Rect::from_min_size(
                 ui.next_widget_position(),
                 Vec2::new(row_width, row_height),
             );
-            let menu_open = self
-                .card_picker
-                .as_ref()
-                .is_some_and(|id| row.iter().any(|card| &card.id == id));
-            if !ui.is_rect_visible(row_rect) && !menu_open {
+            if !ui.is_rect_visible(row_rect)
+                && !row.iter().any(|card| {
+                    self.card_picker.as_ref() == Some(&card.id)
+                        || self.card_download_menu.as_ref().is_some_and(|(id, _)| id == &card.id)
+                })
+            {
                 // Keep the scroll extent and subsequent widget IDs stable
                 // without laying out or fetching images for offscreen cards.
                 ui.advance_cursor_after_rect(row_rect);
@@ -13058,9 +13066,11 @@ impl App {
             .on_hover_cursor(egui::CursorIcon::PointingHand)
         });
         // The card's menu: a right-click on the picture or the title.
-        response.context_menu(|ui| self.download_entry(ui, card, false));
-        if let Some(title) = &title {
-            title.context_menu(|ui| self.download_entry(ui, card, false));
+        for owner in std::iter::once(&response).chain(title.iter()) {
+            if owner.context_menu(|ui| self.download_entry(ui, card, false)).is_some() {
+                self.card_download_menu =
+                    Some((card.id.clone(), egui::Popup::default_response_id(owner)));
+            }
         }
         // Live cards carry no meaningful publish date; they used to show
         // "0 seconds ago" instead of saying what they are.
