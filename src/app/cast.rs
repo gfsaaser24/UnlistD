@@ -66,10 +66,11 @@ pub(super) struct Remote {
     /// its own, ended or stopped; and the device still has the video
     /// before, so a pause or a seek waits for this one's load.
     awaiting_load: bool,
-    /// Paused, as asked while the video starts: sent with its load when its
-    /// stream was still being found, and shown until the device says how
-    /// the video stands.
-    start_paused: bool,
+    /// Paused or playing, as the app last asked, until the device's status
+    /// says so. The status comes a frame or more after a command, and a
+    /// video still starting, or reloaded at another quality meanwhile, is to
+    /// load as the app shows it.
+    asked_paused: Option<bool>,
     /// The volume the app last asked for, and when.
     asked_volume: Option<(i32, Instant)>,
     /// A volume asked for and not sent yet, and when one was last sent.
@@ -88,7 +89,7 @@ impl Remote {
             now: None,
             status,
             awaiting_load: false,
-            start_paused: false,
+            asked_paused: None,
             asked_volume: None,
             unsent_volume: None,
             volume_sent: None,
@@ -107,13 +108,9 @@ impl Remote {
         }
     }
 
-    /// Paused on the device, or asked to be while the video starts.
+    /// Paused as the app last asked, or else as the device last said.
     fn is_paused(&self) -> bool {
-        match self.status.phase {
-            Phase::Paused => true,
-            Phase::Starting => self.start_paused,
-            _ => false,
-        }
+        self.asked_paused.unwrap_or(self.status.phase == Phase::Paused)
     }
 
     /// The device's volume, in the player's percent: what the app just
@@ -135,7 +132,7 @@ impl Remote {
         self.status.duration = (now.duration_hint > 0).then_some(now.duration_hint as f64);
         self.now = Some(now);
         self.recoveries = 0;
-        self.start_paused = false;
+        self.asked_paused = None;
         self.await_load(0.0);
     }
 
@@ -155,9 +152,16 @@ impl Remote {
         let status = self.session.status();
         if status.is_over() || (self.session.is_settled() && !self.awaiting_load) {
             self.status = status;
-            // The device has said how the video stands.
-            if self.status.phase != Phase::Starting {
-                self.start_paused = false;
+            // What was asked for holds until the device agrees, or has no
+            // video to pause or play.
+            let agrees = match self.status.phase {
+                Phase::Paused => self.asked_paused == Some(true),
+                Phase::Playing => self.asked_paused == Some(false),
+                Phase::Connecting | Phase::Starting | Phase::Buffering => false,
+                Phase::Idle | Phase::Finished | Phase::Failed(_) | Phase::Ended(_) => true,
+            };
+            if agrees {
+                self.asked_paused = None;
             }
         }
         if self.volume_sent.is_none_or(|sent| sent.elapsed() >= VOLUME_EVERY) {
@@ -181,7 +185,8 @@ impl Remote {
     }
 
     /// What the device is to load for the current video, from `start`, at
-    /// `rate`: paused, when the user paused while it started.
+    /// `rate`: paused when the app shows it paused, as after a pause while
+    /// it started, or before a reload at another quality.
     fn video(&self, stream: &Resolved, start: f64, rate: f64) -> Option<Video> {
         let now = self.now.as_ref()?;
         Some(Video {
@@ -197,7 +202,7 @@ impl Remote {
             start,
             duration: (now.duration_hint > 0).then_some(now.duration_hint as f64),
             rate,
-            paused: self.start_paused,
+            paused: self.is_paused(),
         })
     }
 
@@ -208,9 +213,7 @@ impl Remote {
     /// Pauses or plays. A video whose stream is still being found takes it
     /// with its load.
     pub(super) fn set_paused(&mut self, paused: bool) {
-        if self.status.phase == Phase::Starting {
-            self.start_paused = paused;
-        }
+        self.asked_paused = Some(paused);
         if !self.awaiting_load {
             self.session.send(if paused { Command::Pause } else { Command::Play });
         }
@@ -258,6 +261,7 @@ impl Remote {
     pub(super) fn stop(&mut self) {
         self.now = None;
         self.awaiting_load = false;
+        self.asked_paused = None;
         self.status.phase = Phase::Idle;
         self.session.send(Command::StopVideo);
     }
@@ -358,9 +362,11 @@ impl App {
                     remote.recoveries += 1;
                     remote.await_load(position);
                 }
-                self.recover_stall(position, false);
+                self.recover_stall(position);
             }
-            Phase::Failed(failure) => {
+            // A failure while no video is on, which the user stopped, is
+            // about that video and says nothing more.
+            Phase::Failed(failure) if playing.is_some() => {
                 let message = failure_message(&device, &failure);
                 self.stop_casting();
                 self.toast(message);
@@ -719,6 +725,47 @@ mod tests {
 
         assert!(remote.session.is_settled());
         assert_eq!(remote.snapshot().position, 42.0);
+    }
+
+    #[test]
+    fn a_video_paused_on_the_device_reloads_paused_at_another_quality() {
+        let runtime = idle_runtime();
+        let mut remote = remote(&runtime);
+        remote.begin(zoo());
+        remote.load(&found(), 0.0, 1.0);
+        // As the device reports it.
+        remote.status.phase = Phase::Paused;
+
+        assert!(remote.video(&found(), 30.0, 1.0).is_some_and(|video| video.paused));
+    }
+
+    #[test]
+    fn a_play_on_a_paused_cast_carries_into_a_reload_before_the_device_says_so() {
+        let runtime = idle_runtime();
+        let mut remote = remote(&runtime);
+        remote.begin(zoo());
+        remote.load(&found(), 0.0, 1.0);
+        remote.status.phase = Phase::Paused;
+
+        remote.set_paused(false);
+
+        // The stream at the new quality, found before the next status.
+        assert!(remote.video(&found(), 30.0, 1.0).is_some_and(|video| !video.paused));
+        assert!(!remote.snapshot().paused);
+    }
+
+    #[test]
+    fn a_pause_on_a_playing_cast_carries_into_a_reload_before_the_device_says_so() {
+        let runtime = idle_runtime();
+        let mut remote = remote(&runtime);
+        remote.begin(zoo());
+        remote.load(&found(), 0.0, 1.0);
+        remote.status.phase = Phase::Playing;
+
+        remote.set_paused(true);
+
+        assert!(remote.video(&found(), 30.0, 1.0).is_some_and(|video| video.paused));
+        assert!(remote.snapshot().paused);
     }
 
     #[test]
