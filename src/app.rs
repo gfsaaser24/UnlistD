@@ -1112,7 +1112,6 @@ struct PendingPlay {
     card: VideoCard,
     start_at: f64,
     height: u32,
-    restore_pause: bool,
     /// The video is already playing and is being reopened (a quality change,
     /// a stalled picture): it goes on from where it is when the new stream
     /// arrives, not from `start_at`.
@@ -4741,7 +4740,6 @@ impl App {
                 card: card.clone(),
                 start_at,
                 height,
-                restore_pause: false,
                 reopen: false,
             });
             self.resolve(&card.id, height, stream::Intent::Play);
@@ -5030,9 +5028,7 @@ impl App {
             let _ = self.with_db(|conn| db::set_setting(conn, "quality", quality.setting()));
             return;
         };
-        let snapshot = self.player.snapshot();
-        let position = snapshot.position;
-        let restore_pause = snapshot.paused;
+        let position = self.player.snapshot().position;
         self.player.set_quality(quality);
         self.settings.quality = quality.setting().to_string();
         let _ = self.with_db(|conn| db::set_setting(conn, "quality", quality.setting()));
@@ -5044,7 +5040,6 @@ impl App {
                 card: card.clone(),
                 start_at: position,
                 height: quality.height(),
-                restore_pause,
                 reopen: true,
             });
             self.resolve(&card.id, quality.height(), stream::Intent::Play);
@@ -5090,7 +5085,7 @@ impl App {
     /// addresses most likely stopped answering. Fetches fresh ones and reopens
     /// the video where it was, the way a quality change does; a video that
     /// cannot be found again reopens the addresses mpv already has.
-    fn recover_stall(&mut self, position: f64, restore_pause: bool) {
+    fn recover_stall(&mut self, position: f64) {
         let Some(now) = self.player.now().cloned() else {
             return;
         };
@@ -5102,7 +5097,7 @@ impl App {
         self.flush_watch();
         self.player.last_seek = None;
         self.streams.clear_cache(&card.id);
-        self.pending_play = Some(PendingPlay { card: card.clone(), start_at: position, height, restore_pause, reopen: true });
+        self.pending_play = Some(PendingPlay { card: card.clone(), start_at: position, height, reopen: true });
         self.resolve(&card.id, height, stream::Intent::Play);
     }
 
@@ -5130,7 +5125,7 @@ impl App {
         self.last_pos = snapshot.position;
 
         if let Some(position) = self.player.take_stall() {
-            self.recover_stall(position, snapshot.paused);
+            self.recover_stall(position);
         }
 
         if let Some(deadline) = self.sleep_deadline {
@@ -5521,9 +5516,13 @@ impl App {
                                 // fetched is kept; without one, the video
                                 // goes on from where it has played to.
                                 let snapshot = self.player.snapshot();
+                                // A reopened video goes on paused or playing
+                                // as it is now: a pause or a play while its
+                                // stream was found again counts.
+                                let paused = pending.reopen && snapshot.paused;
                                 let start_at = arrival_start(&pending, self.player.last_seek, snapshot);
                                 self.load_stream(&pending.card.id, &stream, start_at);
-                                if pending.restore_pause {
+                                if paused {
                                     self.player.set_paused(true);
                                 }
                             }
@@ -16517,7 +16516,6 @@ mod tests {
             card: App::stored_card("abc", "", "", "", 0),
             start_at: 120.0,
             height: 1080,
-            restore_pause: false,
             reopen,
         }
     }

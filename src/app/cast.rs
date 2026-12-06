@@ -181,7 +181,8 @@ impl Remote {
     }
 
     /// What the device is to load for the current video, from `start`, at
-    /// `rate`: paused, when the user paused while it started.
+    /// `rate`: paused, when the user paused while it started, or a video
+    /// reloaded at another quality was paused.
     fn video(&self, stream: &Resolved, start: f64, rate: f64) -> Option<Video> {
         let now = self.now.as_ref()?;
         Some(Video {
@@ -197,7 +198,7 @@ impl Remote {
             start,
             duration: (now.duration_hint > 0).then_some(now.duration_hint as f64),
             rate,
-            paused: self.start_paused,
+            paused: self.is_paused(),
         })
     }
 
@@ -358,7 +359,7 @@ impl App {
                     remote.recoveries += 1;
                     remote.await_load(position);
                 }
-                self.recover_stall(position, false);
+                self.recover_stall(position);
             }
             Phase::Failed(failure) => {
                 let message = failure_message(&device, &failure);
@@ -719,6 +720,18 @@ mod tests {
 
         assert!(remote.session.is_settled());
         assert_eq!(remote.snapshot().position, 42.0);
+    }
+
+    #[test]
+    fn a_video_paused_on_the_device_reloads_paused_at_another_quality() {
+        let runtime = idle_runtime();
+        let mut remote = remote(&runtime);
+        remote.begin(zoo());
+        remote.load(&found(), 0.0, 1.0);
+        // As the device reports it.
+        remote.status.phase = Phase::Paused;
+
+        assert!(remote.video(&found(), 30.0, 1.0).is_some_and(|video| video.paused));
     }
 
     #[test]
