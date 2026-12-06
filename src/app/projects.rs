@@ -505,7 +505,7 @@ impl App {
                                 toggle = Some((id.clone(), inside));
                             }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.add(egui::Label::new(RichText::new(name).size(14.0)).truncate());
+                                t::cut_label(ui, RichText::new(name).size(14.0));
                             });
                         });
                     });
