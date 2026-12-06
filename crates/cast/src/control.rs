@@ -549,6 +549,13 @@ impl Control {
         if self.loading && !self.answers_load(request_id) {
             return Vec::new();
         }
+        // A failed load stays failed until the next load, whatever the
+        // device says afterwards: a status that still calls it loading, or
+        // one about the video before it, must not hide the failure from the
+        // app.
+        if matches!(self.status.phase, Phase::Failed(_)) {
+            return Vec::new();
+        }
         if statuses.is_empty() {
             // No media session: nothing is loaded.
             self.media_session = None;
@@ -1435,6 +1442,34 @@ mod tests {
         control.heartbeat(now + Duration::from_secs(61));
 
         assert_eq!(control.status().phase, Phase::Failed(Failure::Refused("the device did not start the video".to_owned())));
+    }
+
+    #[test]
+    fn a_load_past_its_deadline_stays_failed_when_the_device_still_says_it_loads() {
+        let now = Instant::now();
+        let mut control = Control::new(now);
+        control.receive(&receiver_status("s-1", "web-5"), now);
+        let sent = control.load(media(), 0.0, now);
+        let loading = json!({ "mediaSessionId": 3, "playerState": "IDLE", "extendedStatus": { "playerState": "LOADING", "mediaSessionId": 3 } });
+        control.receive(&answer_with(&sent, loading.clone()), now);
+        let later = now + Duration::from_secs(61);
+        control.heartbeat(later);
+
+        // The answer to the heartbeat's GET_STATUS.
+        control.receive(&from_device("web-5", MEDIA, json!({ "type": "MEDIA_STATUS", "requestId": 9, "status": [loading] })), later);
+
+        assert_eq!(control.status().phase, Phase::Failed(Failure::Refused("the device did not start the video".to_owned())));
+    }
+
+    #[test]
+    fn a_video_refused_before_loading_is_not_hidden_by_the_one_before_it() {
+        let now = Instant::now();
+        let mut control = playing(now);
+        control.refuse(Failure::Declined("its picture and sound come as two files".to_owned()));
+
+        control.receive(&media_status("PLAYING", 5.0), now);
+
+        assert!(matches!(control.status().phase, Phase::Failed(Failure::Declined(_))), "{:?}", control.status().phase);
     }
 
     #[test]
