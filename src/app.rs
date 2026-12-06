@@ -7319,12 +7319,7 @@ impl App {
                             ui.add_space(10.0);
                             ui.vertical(|ui| {
                                 ui.set_width((width - 150.0).max(120.0));
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&playlist.title).size(14.0),
-                                    )
-                                    .truncate(),
-                                );
+                                t::cut_label(ui, RichText::new(&playlist.title).size(14.0));
                                 ui.label(
                                     RichText::new(format!(
                                         "{} · {} videos",
@@ -8420,8 +8415,8 @@ impl App {
             let note_width = if row.subscribed { 0.0 } else { 104.0 };
             let name_width = (ui.available_width() - note_width).max(40.0);
             ui.allocate_ui_with_layout(Vec2::new(name_width, 22.0), Layout::left_to_right(Align::Center), |ui| {
-                let name = egui::Label::new(RichText::new(&row.name).size(13.0)).truncate().sense(Sense::click());
-                clicked |= ui.add(name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+                let name = t::cut_label_with(ui, RichText::new(&row.name).size(13.0), |label| label.sense(Sense::click()));
+                clicked |= name.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
             });
             if !row.subscribed {
                 ui.label(RichText::new("not subscribed").size(11.0).color(t::dim_2()));
@@ -8911,7 +8906,7 @@ impl App {
             ui.allocate_ui_with_layout(
                 Vec2::new(room.min(112.0), 38.0),
                 Layout::left_to_right(Align::Center),
-                |ui| { ui.add(egui::Label::new(time).truncate().selectable(false)); },
+                |ui| { t::cut_label_with(ui, time, |label| label.selectable(false)); },
             );
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -9128,7 +9123,7 @@ impl App {
             ui.set_width(240.0);
             ui.spacing_mut().item_spacing.y = t::SPACE_1;
             ui.label(RichText::new("Share").font(t::semibold(14.0)).color(t::text()));
-            ui.add(egui::Label::new(RichText::new(&link).size(12.0).color(t::dim())).truncate());
+            t::cut_label(ui, RichText::new(&link).size(12.0).color(t::dim()));
             ui.add_space(2.0);
             let mut copied = None;
             if t::menu_item(ui, "Copy link").clicked() {
@@ -9219,7 +9214,7 @@ impl App {
             t::sunken_fields(ui);
             ui.label(RichText::new("Save video").font(t::semibold(15.0)));
             if !compact {
-                ui.add(egui::Label::new(RichText::new(&card.title).size(12.0).color(t::dim())).truncate());
+                t::cut_label(ui, RichText::new(&card.title).size(12.0).color(t::dim()));
                 ui.add_space(4.0);
             }
             let saved = self.saved_ids.contains(&card.id);
@@ -9388,13 +9383,9 @@ impl App {
                     menu_list(ui, QUEUE_MENU_AROUND).show(ui, |ui| {
                         for (index, queued) in self.queue.iter().enumerate() {
                             ui.horizontal(|ui| {
-                                let title = ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&queued.title).size(12.0),
-                                    )
-                                    .truncate()
-                                    .sense(Sense::click()),
-                                );
+                                let title = t::cut_label_with(ui, RichText::new(&queued.title).size(12.0), |label| {
+                                    label.sense(Sense::click())
+                                });
                                 if title.clicked() {
                                     play = Some(index);
                                 }
@@ -9514,12 +9505,7 @@ impl App {
                                 if ui.link(t::format_clock(note.seconds)).clicked() {
                                     seek = Some(note.seconds);
                                 }
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&note.note).size(12.0),
-                                    )
-                                    .truncate(),
-                                );
+                                t::cut_label(ui, RichText::new(&note.note).size(12.0));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if ui.small_button("×").clicked() {
                                         delete = Some(note.id.clone());
@@ -10012,10 +9998,11 @@ impl App {
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(text).layout(Layout::top_down(Align::Min)));
         child.spacing_mut().item_spacing.y = 3.0;
         let title = if row.item.video.title.is_empty() { &row.item.video.video_id } else { &row.item.video.title };
-        child.add(egui::Label::new(RichText::new(title).size(14.0).color(t::text())).truncate().selectable(false));
-        child.add(egui::Label::new(RichText::new(&row.meta).size(11.3).color(t::dim_2())).truncate().selectable(false));
+        let fixed = |label: egui::Label| label.selectable(false);
+        t::cut_label_with(&mut child, RichText::new(title).size(14.0).color(t::text()), fixed);
+        t::cut_label_with(&mut child, RichText::new(&row.meta).size(11.3).color(t::dim_2()), fixed);
         if !row.excerpt.is_empty() {
-            child.add(egui::Label::new(RichText::new(&row.excerpt).size(12.0).color(t::dim())).truncate().selectable(false));
+            t::cut_label_with(&mut child, RichText::new(&row.excerpt).size(12.0).color(t::dim()), fixed);
         }
         if !row.item.tags.is_empty() {
             child.horizontal(|ui| {
@@ -10164,10 +10151,7 @@ impl App {
                             if time.inner {
                                 seek = Some(chapter.seconds);
                             }
-                            ui.add(
-                                egui::Label::new(RichText::new(&chapter.title).size(12.0))
-                                    .truncate(),
-                            );
+                            t::cut_label(ui, RichText::new(&chapter.title).size(12.0));
                         });
                     }
                 });
@@ -11192,13 +11176,10 @@ impl App {
                     ui.add_space(8.0);
                     ui.vertical(|ui| {
                         ui.set_width((width - 142.0).max(80.0));
-                        let title = ui
-                            .add(
-                                egui::Label::new(RichText::new(&video.title).size(13.0))
-                                    .truncate()
-                                    .sense(Sense::click()),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let title = t::cut_label_with(ui, RichText::new(&video.title).size(13.0), |label| {
+                            label.sense(Sense::click())
+                        })
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
                         open_title |= title.clicked();
                         title_hovered = title.hovered();
                         ui.label(
@@ -11325,20 +11306,11 @@ impl App {
                                 ui.add_space(10.0);
                                 ui.vertical(|ui| {
                                     ui.set_width((width - 210.0).max(120.0));
-                                    let title = ui
-                                        .add(
-                                            egui::Label::new(
-                                                RichText::new(if item.title.is_empty() {
-                                                    "Untitled"
-                                                } else {
-                                                    &item.title
-                                                })
-                                                .size(14.0),
-                                            )
-                                            .truncate()
-                                            .sense(Sense::click()),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    let title = if item.title.is_empty() { "Untitled" } else { &item.title };
+                                    let title = t::cut_label_with(ui, RichText::new(title).size(14.0), |label| {
+                                        label.sense(Sense::click())
+                                    })
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
                                     open_title |= title.clicked();
                                     title_hovered = title.hovered();
                                     ui.label(
@@ -11488,19 +11460,9 @@ impl App {
                     ui.vertical(|ui| {
                         ui.set_width((width - 450.0).max(160.0));
                         let title = if row.title.is_empty() { "Untitled" } else { &row.title };
-                        ui.add(egui::Label::new(RichText::new(title).size(14.0)).truncate());
+                        t::cut_label(ui, RichText::new(title).size(14.0));
                         let (status, color) = download_status(row, cancelling);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!("{} · {status}", row.channel_name))
-                                    .size(12.0)
-                                    .color(color),
-                            )
-                            .truncate()
-                            // Its own tooltip says more than the cut line.
-                            .show_tooltip_when_elided(false),
-                        )
-                        .hint(status);
+                        t::cut_label(ui, RichText::new(format!("{} · {status}", row.channel_name)).size(12.0).color(color));
                         if row.state == DownloadState::Running && !cancelling {
                             let fraction = progress
                                 .as_ref()
@@ -11681,7 +11643,7 @@ impl App {
                             toggle = Some((playlist.playlist_id.clone(), inside));
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add(egui::Label::new(RichText::new(&playlist.name).size(14.0)).truncate());
+                            t::cut_label(ui, RichText::new(&playlist.name).size(14.0));
                         });
                     });
                 });
@@ -11767,13 +11729,10 @@ impl App {
                     ui.vertical(|ui| {
                         ui.set_width((width - 210.0).max(120.0));
                         let title = if title.is_empty() { "Untitled" } else { title };
-                        let title = ui
-                            .add(
-                                egui::Label::new(RichText::new(title).size(14.0))
-                                    .truncate()
-                                    .sense(Sense::click()),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let title = t::cut_label_with(ui, RichText::new(title).size(14.0), |label| {
+                            label.sense(Sense::click())
+                        })
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
                         open |= title.clicked();
                         title_hovered = title.hovered();
                         ui.label(
@@ -11970,13 +11929,10 @@ impl App {
                 self.delete_playlist_armed.as_deref() == Some(playlist.playlist_id.as_str());
             let row = ui
                 .horizontal(|ui| {
-                    let name = ui
-                        .add(
-                            egui::Label::new(RichText::new(&playlist.name).size(14.0))
-                                .truncate()
-                                .sense(Sense::click()),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let name = t::cut_label_with(ui, RichText::new(&playlist.name).size(14.0), |label| {
+                        label.sense(Sense::click())
+                    })
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
                     ui.label(
                         RichText::new(format!(
                             "{} video{} · {} watched",
@@ -12448,7 +12404,7 @@ impl App {
                     ui.allocate_ui_with_layout(Vec2::new(170.0, 16.0), Layout::left_to_right(Align::Center), |ui| {
                         ui.set_width(170.0);
                         let name = if channel.channel_name.is_empty() { &channel.channel_id } else { &channel.channel_name };
-                        ui.add(egui::Label::new(RichText::new(name).size(13.0)).truncate());
+                        t::cut_label(ui, RichText::new(name).size(13.0));
                     });
                     ui.add_space(gap);
                     let width = (ui.available_width() - value_width - gap * 2.0)
@@ -12825,14 +12781,7 @@ impl App {
                     self.apply_icon_skin(ui.ctx(), true);
                 }
                 let path = skins_dir().display().to_string();
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("Folder: {path}"))
-                            .size(11.0)
-                            .color(t::dim_2()),
-                    )
-                    .truncate(),
-                );
+                t::cut_label(ui, RichText::new(format!("Folder: {path}")).size(11.0).color(t::dim_2()));
             });
             ui.label(
                 RichText::new(
@@ -13591,10 +13540,7 @@ impl App {
                         [110.0, 16.0],
                         egui::Label::new(RichText::new(label).size(12.0).color(t::dim_2())),
                     );
-                    ui.add(
-                        egui::Label::new(RichText::new(value).size(12.0).color(t::dim()))
-                            .truncate(),
-                    );
+                    t::cut_label(ui, RichText::new(value).size(12.0).color(t::dim()));
                 });
             }
             ui.add_space(10.0);
@@ -13850,12 +13796,8 @@ impl App {
                         t::accent(),
                     );
                 }
-                let title = ui
-                    .add(
-                        egui::Label::new(RichText::new(&entry.title).size(13.0))
-                            .truncate()
-                            .sense(Sense::click()),
-                    );
+                let title =
+                    t::cut_label_with(ui, RichText::new(&entry.title).size(13.0), |label| label.sense(Sense::click()));
                 clicked |= title.clicked() || (response.clicked() && !over_save);
                 // The history does not know which of its videos are live.
                 if response.hovered() || title.hovered() {
@@ -13957,12 +13899,8 @@ impl App {
         ui.add_space(8.0);
         ui.set_max_width(width);
         let title = titled.then(|| {
-            ui.add(
-                egui::Label::new(RichText::new(&card.title).font(t::medium(14.0)))
-                    .truncate()
-                    .sense(Sense::click()),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            t::cut_label_with(ui, RichText::new(&card.title).font(t::medium(14.0)), |label| label.sense(Sense::click()))
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
         });
         // The card's menu: a right-click on the picture or the title.
         for owner in std::iter::once(&response).chain(title.iter()) {
@@ -13972,10 +13910,10 @@ impl App {
             }
         }
         let channel = if card.channel_name.is_empty() { "Unknown" } else { &card.channel_name };
-        ui.add(egui::Label::new(RichText::new(channel).font(t::regular(13.0)).color(t::dim())).truncate());
+        t::cut_label(ui, RichText::new(channel).font(t::regular(13.0)).color(t::dim()));
         // On a line of its own, so a long channel name never cuts off when
         // the video was uploaded.
-        ui.add(egui::Label::new(RichText::new(card_meta(card)).font(t::regular(13.0)).color(t::dim())).truncate());
+        t::cut_label(ui, RichText::new(card_meta(card)).font(t::regular(13.0)).color(t::dim()));
 
         let title_clicked = title.is_some_and(|title| title.clicked());
         if (response.clicked() && !over_save) || title_clicked {

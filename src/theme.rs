@@ -547,8 +547,8 @@ pub fn panel_menu_frame() -> egui::Frame {
 /// explains, or over it, or from one of its edges where the window ends
 /// there, in the popup frame `apply` styles. egui's `on_hover_text` hangs
 /// it from the left edge, off centre under an icon; a test keeps that out
-/// of the app. A label cut short with `truncate` shows its whole text by
-/// itself: a hint on it stacks a second tooltip under that one.
+/// of the app. A line that may be cut short is a `cut_label`, whose whole
+/// text is its tooltip while it is cut.
 pub trait Hint: Sized {
     /// The tooltip while the pointer rests on an enabled control.
     fn hint(self, text: impl Into<WidgetText>) -> Self;
@@ -566,24 +566,26 @@ static HINT_ALIGNS: [RectAlign; 5] =
 
 impl Hint for Response {
     fn hint(self, text: impl Into<WidgetText>) -> Self {
-        show_hint(egui::Tooltip::for_enabled(&self), text.into());
+        show_hint(egui::Tooltip::for_enabled(&self), text);
         self
     }
 
     fn disabled_hint(self, text: impl Into<WidgetText>) -> Self {
-        show_hint(egui::Tooltip::for_disabled(&self), text.into());
+        show_hint(egui::Tooltip::for_disabled(&self), text);
         self
     }
 
     fn hint_at(self, part: Rect, text: impl Into<WidgetText>) -> Self {
         let mut tooltip = egui::Tooltip::for_enabled(&self);
         tooltip.popup = tooltip.popup.anchor(part);
-        show_hint(tooltip, text.into());
+        show_hint(tooltip, text);
         self
     }
 }
 
-fn show_hint(mut tooltip: egui::Tooltip<'_>, text: WidgetText) {
+/// The text becomes a `WidgetText` inside the tooltip, so a control whose
+/// tooltip is not showing pays nothing for it on a frame.
+fn show_hint(mut tooltip: egui::Tooltip<'_>, text: impl Into<WidgetText>) {
     tooltip.popup = tooltip.popup.align(RectAlign::BOTTOM).align_alternatives(&HINT_ALIGNS);
     tooltip.show(|ui| {
         // As `on_hover_text` does, so the last tooltip's width cannot
@@ -591,6 +593,40 @@ fn show_hint(mut tooltip: egui::Tooltip<'_>, text: WidgetText) {
         ui.set_max_width(ui.spacing().tooltip_width);
         ui.add(egui::Label::new(text));
     });
+}
+
+/// A line of text cut short with an ellipsis where it has no room. While it
+/// is cut, its whole text is its tooltip, placed like every other (`Hint`):
+/// egui's own tooltip for a cut label hangs from its left edge, in the
+/// label's type.
+pub fn cut_label(ui: &mut Ui, text: impl Into<WidgetText>) -> Response {
+    cut_label_with(ui, text, |label| label)
+}
+
+/// `cut_label`, with `label` adding what the label needs besides its text:
+/// a sense, or no selecting.
+pub fn cut_label_with(
+    ui: &mut Ui,
+    text: impl Into<WidgetText>,
+    label: impl FnOnce(egui::Label) -> egui::Label,
+) -> Response {
+    // Laid out here as a truncated `Label` lays itself out, to know whether
+    // it was cut; the label then draws this galley as it is.
+    let mut job = Arc::unwrap_or_clone(text.into().into_layout_job(
+        ui.style(),
+        egui::FontSelection::Default,
+        ui.text_valign(),
+    ));
+    job.wrap = egui::text::TextWrapping::truncate_at_width(ui.available_width());
+    job.halign = ui.layout().horizontal_placement();
+    job.justify = ui.layout().horizontal_justify();
+    let galley = ui.fonts(|fonts| fonts.layout_job(job));
+    let response = ui.add(label(egui::Label::new(galley.clone())).show_tooltip_when_elided(false));
+    if galley.elided {
+        response.hint(galley.text())
+    } else {
+        response
+    }
 }
 
 /// Inside a raised layer (a menu, a card), fields and tick boxes sink to
@@ -1856,10 +1892,89 @@ mod tests {
         assert_eq!(style.visuals.menu_corner_radius, CornerRadius::same(RADIUS_POPUP));
     }
 
+    /// Rests the pointer on what `add` draws in `place`, in an 800 by 600
+    /// window, until egui shows its tooltips. Returns where it was drawn
+    /// and where each tooltip shown was.
+    fn hover(place: Rect, add: impl Fn(&mut Ui) -> Response) -> (Rect, Vec<Rect>) {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let mut target = Rect::NOTHING;
+        for frame in 0..10 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                time: Some(f64::from(frame) * 0.4),
+                ..Default::default()
+            };
+            if frame == 2 {
+                input.events.push(egui::Event::PointerMoved(target.center()));
+            }
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let layout = egui::Layout::top_down(egui::Align::Min);
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(place).layout(layout));
+                    target = add(&mut child).rect;
+                });
+            });
+        }
+        let tooltips = ctx
+            .memory(|mem| mem.areas().visible_layer_ids())
+            .into_iter()
+            .filter(|layer| layer.order == egui::Order::Tooltip)
+            .filter_map(|layer| egui::containers::AreaState::load(&ctx, layer.id))
+            .map(|area| area.rect())
+            .collect();
+        (target, tooltips)
+    }
+
+    const LONG_TITLE: &str = "Why Every Modern Programming Language Is Converging on the Same Ideas";
+
+    fn centred_under(tooltip: Rect, target: Rect) -> bool {
+        (tooltip.center().x - target.center().x).abs() <= 1.0
+    }
+
+    #[test]
+    fn a_cut_label_shows_its_whole_text_once_centred_under_it() {
+        let place = Rect::from_min_size(egui::pos2(300.0, 100.0), Vec2::new(160.0, 20.0));
+        let (label, tooltips) = hover(place, |ui| cut_label(ui, LONG_TITLE));
+        assert!(label.width() <= 160.0, "cut to its room");
+        assert_eq!(tooltips.len(), 1, "one tooltip, without egui's own for a cut label: {tooltips:?}");
+        let tooltip = tooltips[0];
+        assert!(centred_under(tooltip, label), "{tooltip:?} under {label:?}");
+        assert!(tooltip.top() >= label.bottom(), "below it");
+        assert!(tooltip.width() <= TOOLTIP_WIDTH + POPUP_MARGIN.sum().x + 2.0, "wrapped at the tooltip width");
+    }
+
+    #[test]
+    fn at_the_bottom_of_the_window_a_tooltip_goes_above() {
+        let place = Rect::from_min_size(egui::pos2(300.0, 575.0), Vec2::new(160.0, 20.0));
+        let (label, tooltips) = hover(place, |ui| cut_label(ui, LONG_TITLE));
+        assert_eq!(tooltips.len(), 1);
+        assert!(tooltips[0].bottom() <= label.top(), "{:?} over {label:?}", tooltips[0]);
+        assert!(centred_under(tooltips[0], label));
+    }
+
+    #[test]
+    fn a_label_with_room_for_its_text_has_no_tooltip() {
+        let place = Rect::from_min_size(egui::pos2(300.0, 100.0), Vec2::new(400.0, 20.0));
+        let (_, tooltips) = hover(place, |ui| cut_label(ui, "Short title"));
+        assert!(tooltips.is_empty(), "{tooltips:?}");
+    }
+
+    #[test]
+    fn a_hint_is_centred_under_its_control() {
+        let place = Rect::from_min_size(egui::pos2(300.0, 100.0), Vec2::new(200.0, 40.0));
+        let (button, tooltips) =
+            hover(place, |ui| quiet_button(ui, "Delete tab").hint("Deletes the tab only. Your subscriptions stay."));
+        assert_eq!(tooltips.len(), 1);
+        assert!(centred_under(tooltips[0], button), "{:?} under {button:?}", tooltips[0]);
+        assert!(tooltips[0].top() >= button.bottom());
+    }
+
     #[test]
     fn every_tooltip_in_the_app_is_a_hint() {
         // egui's own calls hang a tooltip from the left edge of what it
-        // explains; `Hint` centres it. This keeps them from coming back.
+        // explains, and a truncated label adds egui's own tooltip; `Hint`
+        // and `cut_label` centre theirs. This keeps them from coming back.
         fn sources(dir: &Path, found: &mut Vec<PathBuf>) {
             for entry in std::fs::read_dir(dir).expect("the source folder").flatten() {
                 let path = entry.path();
@@ -1881,6 +1996,8 @@ mod tests {
                     let call = format!(".{name}(");
                     assert!(!line.contains(&call), "{}:{}: give it a tooltip with `Hint`, not `{call}`", file.display(), number + 1);
                 }
+                let cut = format!(".{}()", "truncate");
+                assert!(!line.contains(&cut), "{}:{}: a line cut short is a `cut_label`", file.display(), number + 1);
             }
         }
     }
