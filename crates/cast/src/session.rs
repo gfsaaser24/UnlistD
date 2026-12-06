@@ -242,10 +242,12 @@ async fn drive(
                 handled = command.is_some();
                 let command = command.unwrap_or(Command::End);
                 let messages = match command {
-                    Command::Load(video) => {
-                        let (media, start) = publish_video(relay, local, *video, served);
-                        control.load(media, start, Instant::now())
-                    }
+                    Command::Load(video) => match publish_video(relay, local, *video, served) {
+                        Some((media, start)) => control.load(media, start, Instant::now()),
+                        None => control.refuse(Failure::Declined(
+                            "its picture and sound come as two files, which a Cast device cannot play together".to_owned(),
+                        )),
+                    },
                     Command::Play => control.play(Instant::now()),
                     Command::Pause => control.pause(Instant::now()),
                     Command::Seek(seconds) => control.seek(seconds, Instant::now()),
@@ -301,12 +303,12 @@ async fn connect(device: SocketAddr) -> Result<(TlsStream<TcpStream>, IpAddr), S
 
 /// Publishes a video's stream and still on the relay, in place of the ones
 /// before, and describes them for a LOAD. The device fetches both from this
-/// computer, never from YouTube.
-fn publish_video(relay: &Relay, local: IpAddr, video: Video, served: &mut Option<Served>) -> (MediaInfo, f64) {
+/// computer, never from YouTube. `None` for a stream no Cast device plays.
+fn publish_video(relay: &Relay, local: IpAddr, video: Video, served: &mut Option<Served>) -> Option<(MediaInfo, f64)> {
     if let Some(earlier) = served.take() {
         earlier.withdraw(relay);
     }
-    let (entry, extension, content_type, hls_segments) = describe(&video.stream);
+    let Relayed { entry, extension, content_type, hls_segments } = describe(&video.stream)?;
     let stream = relay.publish(entry, extension);
     let url = relay::url(local, relay.port(), &stream.path);
     let image = video.thumbnail.map(|thumbnail| relay.publish(Entry::Upstream(thumbnail), "jpg"));
@@ -323,12 +325,27 @@ fn publish_video(relay: &Relay, local: IpAddr, video: Video, served: &mut Option
         rate: video.rate,
         hls_segments,
     };
-    (media, video.start)
+    Some((media, video.start))
 }
 
 /// What the relay serves for a stream, and how the device is to read it.
-fn describe(stream: &Stream) -> (Entry, &'static str, &'static str, Option<(String, String)>) {
+#[derive(Debug)]
+struct Relayed {
+    entry: Entry,
+    /// What the entry's path ends in, for players that go by names.
+    extension: &'static str,
+    content_type: &'static str,
+    /// How the HLS segments are packed, audio then video, when the device
+    /// has to be told.
+    hls_segments: Option<(String, String)>,
+}
+
+/// How a stream is relayed. `None` for picture and sound in two single
+/// files: a Cast device's media player plays one file, and has nothing that
+/// would join two.
+fn describe(stream: &Stream) -> Option<Relayed> {
     const HLS: &str = "application/x-mpegurl";
+    let hls = |entry, hls_segments| Relayed { entry, extension: "m3u8", content_type: HLS, hls_segments };
     if let Some(variant) = &stream.variant {
         let master = crate::hls::master(variant, &stream.video, stream.audio.as_deref());
         // The device's HLS player assumes MPEG-TS unless told. YouTube's
@@ -336,12 +353,21 @@ fn describe(stream: &Stream) -> (Entry, &'static str, &'static str, Option<(Stri
         // and its sound renditions packed AAC with an ID3 time stamp.
         let video = if variant.contains("avc1") { "mpeg2_ts" } else { "fmp4" };
         let segments = stream.audio.is_some().then(|| ("aac".to_owned(), video.to_owned()));
-        return (Entry::Playlist(master), "m3u8", HLS, segments);
+        return Some(hls(Entry::Playlist(master), segments));
     }
-    if is_hls(&stream.video) {
-        return (Entry::Upstream(stream.video.clone()), "m3u8", HLS, None);
+    match (&stream.audio, is_hls(&stream.video)) {
+        // Two playlists with nothing known of them: a master with the least
+        // a variant has to say keeps the sound with the picture.
+        (Some(audio), true) => Some(hls(Entry::Playlist(crate::hls::master("", &stream.video, Some(audio))), None)),
+        (Some(_), false) => None,
+        (None, true) => Some(hls(Entry::Upstream(stream.video.clone()), None)),
+        (None, false) => Some(Relayed {
+            entry: Entry::Upstream(stream.video.clone()),
+            extension: "mp4",
+            content_type: "video/mp4",
+            hls_segments: None,
+        }),
     }
-    (Entry::Upstream(stream.video.clone()), "mp4", "video/mp4", None)
 }
 
 /// Whether an address is an HLS playlist, by the names YouTube and
@@ -425,53 +451,80 @@ mod tests {
 
     #[test]
     fn a_picked_h264_variant_is_served_as_a_master_with_its_segment_formats() {
-        let (entry, extension, content_type, segments) = describe(&stream(
+        let relayed = described(&stream(
             Some("BANDWIDTH=4420000,CODECS=\"avc1.640028,mp4a.40.2\",RESOLUTION=1920x1080"),
             "https://manifest.googlevideo.com/api/manifest/hls_playlist/v/index.m3u8",
             Some("https://manifest.googlevideo.com/api/manifest/hls_playlist/a/index.m3u8"),
         ));
 
-        assert!(matches!(entry, Entry::Playlist(_)));
-        assert_eq!((extension, content_type), ("m3u8", "application/x-mpegurl"));
-        assert_eq!(segments, Some(("aac".to_owned(), "mpeg2_ts".to_owned())));
+        assert!(matches!(relayed.entry, Entry::Playlist(_)));
+        assert_eq!((relayed.extension, relayed.content_type), ("m3u8", "application/x-mpegurl"));
+        assert_eq!(relayed.hls_segments, Some(("aac".to_owned(), "mpeg2_ts".to_owned())));
     }
 
     #[test]
     fn a_vp9_variant_is_said_to_come_in_fragmented_mp4() {
-        let (_, _, _, segments) = describe(&stream(
+        let relayed = described(&stream(
             Some("BANDWIDTH=9000000,CODECS=\"vp09.00.50.08,mp4a.40.2\",RESOLUTION=3840x2160"),
             "https://manifest.googlevideo.com/api/manifest/hls_playlist/v/index.m3u8",
             Some("https://manifest.googlevideo.com/api/manifest/hls_playlist/a/index.m3u8"),
         ));
 
-        assert_eq!(segments, Some(("aac".to_owned(), "fmp4".to_owned())));
+        assert_eq!(relayed.hls_segments, Some(("aac".to_owned(), "fmp4".to_owned())));
     }
 
     #[test]
     fn a_variant_with_its_own_sound_names_no_segment_formats() {
-        let (_, _, _, segments) = describe(&stream(
+        let relayed = described(&stream(
             Some("BANDWIDTH=1000000,CODECS=\"avc1.4d401f,mp4a.40.2\",RESOLUTION=1280x720"),
             "https://manifest.googlevideo.com/api/manifest/hls_playlist/v/index.m3u8",
             None,
         ));
 
-        assert_eq!(segments, None);
+        assert_eq!(relayed.hls_segments, None);
     }
 
     #[test]
     fn a_streamlink_playlist_is_relayed_as_it_is() {
-        let (entry, _, content_type, _) =
-            describe(&stream(None, "https://manifest.googlevideo.com/api/manifest/hls_playlist/x/index.m3u8", None));
+        let relayed =
+            described(&stream(None, "https://manifest.googlevideo.com/api/manifest/hls_playlist/x/index.m3u8", None));
 
-        assert!(matches!(entry, Entry::Upstream(_)));
-        assert_eq!(content_type, "application/x-mpegurl");
+        assert!(matches!(relayed.entry, Entry::Upstream(_)));
+        assert_eq!(relayed.content_type, "application/x-mpegurl");
     }
 
     #[test]
     fn a_direct_file_is_relayed_as_mp4() {
-        let (_, extension, content_type, _) =
-            describe(&stream(None, "https://rr1.googlevideo.com/videoplayback?itag=18&expire=1", None));
+        let relayed = described(&stream(None, "https://rr1.googlevideo.com/videoplayback?itag=18&expire=1", None));
 
-        assert_eq!((extension, content_type), ("mp4", "video/mp4"));
+        assert_eq!((relayed.extension, relayed.content_type), ("mp4", "video/mp4"));
+    }
+
+    #[test]
+    fn two_playlists_without_a_variant_keep_the_sound_in_a_master() {
+        let relayed = described(&stream(
+            None,
+            "https://manifest.googlevideo.com/api/manifest/hls_playlist/v/index.m3u8",
+            Some("https://manifest.googlevideo.com/api/manifest/hls_playlist/a/index.m3u8"),
+        ));
+
+        let Entry::Playlist(master) = relayed.entry else { panic!("relayed as one playlist: {relayed:?}") };
+        assert!(master.contains("TYPE=AUDIO") && master.contains("/a/index.m3u8"), "{master}");
+    }
+
+    #[test]
+    fn picture_and_sound_in_two_single_files_cannot_be_cast() {
+        let split = stream(
+            None,
+            "https://rr1.googlevideo.com/videoplayback?itag=137",
+            Some("https://rr1.googlevideo.com/videoplayback?itag=140"),
+        );
+
+        assert!(describe(&split).is_none());
+    }
+
+    /// What a stream that can be cast is relayed as.
+    fn described(stream: &Stream) -> Relayed {
+        describe(stream).expect("a stream that can be cast")
     }
 }

@@ -140,7 +140,9 @@ pub struct Control {
     heard: bool,
     /// A load waiting for the media player to start.
     waiting: Option<(MediaInfo, f64)>,
-    /// When the load in flight, or the launch before it, was asked for.
+    /// When the load in flight, or the launch before it, was asked for:
+    /// kept until the video starts or the load ends, since a device can say
+    /// it is loading for as long as it likes.
     load_asked: Option<Instant>,
     /// The video of the current load has played, so a failure now is it
     /// breaking off rather than not starting.
@@ -205,9 +207,7 @@ impl Control {
     /// changes, and the position shown runs on the computer's clock between.
     /// A launch or load that has taken over a minute is given up.
     pub fn heartbeat(&mut self, now: Instant) -> Vec<CastMessage> {
-        if (self.loading || self.launching)
-            && self.load_asked.is_some_and(|asked| now.saturating_duration_since(asked) > LOAD_TIME)
-        {
+        if self.load_asked.is_some_and(|asked| now.saturating_duration_since(asked) > LOAD_TIME) {
             self.loading = false;
             self.launching = false;
             self.waiting = None;
@@ -248,6 +248,16 @@ impl Control {
         }
         self.waiting = Some((media, start));
         self.launch_for_waiting()
+    }
+
+    /// A load the app asked for that could not be put to the device, for
+    /// `failure`: the app hears it as it would a load the device refused.
+    pub fn refuse(&mut self, failure: Failure) -> Vec<CastMessage> {
+        self.waiting = None;
+        self.loading = false;
+        self.load_asked = None;
+        self.status.phase = Phase::Failed(failure);
+        Vec::new()
     }
 
     /// Launches the media player for a load that waits for it, once the
@@ -333,6 +343,7 @@ impl Control {
     pub fn stop_video(&mut self) -> Vec<CastMessage> {
         self.pause_on_arrival = false;
         self.seek_on_arrival = None;
+        self.load_asked = None;
         self.status.phase = Phase::Idle;
         if self.waiting.take().is_some() {
             // The load waited for the media player and never left.
@@ -399,6 +410,7 @@ impl Control {
                 self.launching = false;
                 self.waiting = None;
                 self.loading = false;
+                self.load_asked = None;
                 self.status.phase = Phase::Failed(Failure::Declined(format!(
                     "its media player did not start: {}",
                     reason.as_deref().unwrap_or("no reason given")
@@ -409,6 +421,7 @@ impl Control {
             // of it, so it is not left loading.
             (MEDIA, Incoming::InvalidRequest { reason }) if self.loading => {
                 self.loading = false;
+                self.load_asked = None;
                 self.status.phase = Phase::Failed(Failure::Declined(format!(
                     "it refused the request: {}",
                     reason.as_deref().unwrap_or("no reason given")
@@ -418,6 +431,7 @@ impl Control {
             (MEDIA, Incoming::MediaStatus { status }) => self.media_status(status, now),
             (MEDIA, Incoming::LoadFailed { detailed_error_code }) => {
                 self.loading = false;
+                self.load_asked = None;
                 self.status.phase = Phase::Failed(Failure::Refused(match detailed_error_code {
                     Some(code) => format!("the device could not load the video (error {code})"),
                     None => "the device could not load the video".to_owned(),
@@ -525,7 +539,6 @@ impl Control {
         }
         let arrived = self.loading;
         self.loading = false;
-        self.load_asked = None;
         self.media_session = Some(status.media_session_id);
         // A seek made during the load counts, not the start the device
         // reports before it has carried it out.
@@ -563,6 +576,11 @@ impl Control {
         if matches!(self.status.phase, Phase::Playing | Phase::Paused) {
             self.played = true;
         }
+        // The load is over once the video plays, or ends one way or
+        // another; until then its deadline stands.
+        if !matches!(self.status.phase, Phase::Starting | Phase::Buffering) {
+            self.load_asked = None;
+        }
         if !arrived {
             return Vec::new();
         }
@@ -594,6 +612,7 @@ impl Control {
         self.waiting = None;
         self.media_session = None;
         self.loading = false;
+        self.load_asked = None;
     }
 
     fn request(&mut self) -> u32 {
@@ -1189,6 +1208,50 @@ mod tests {
         control.heartbeat(now + Duration::from_secs(61));
 
         assert_eq!(control.status().phase, Phase::Failed(Failure::Refused("the device did not start the video".to_owned())));
+    }
+
+    #[test]
+    fn a_device_that_keeps_saying_it_is_loading_fails_after_a_minute() {
+        let now = Instant::now();
+        let mut control = Control::new(now);
+        control.receive(&receiver_status("s-1", "web-5"), now);
+        control.load(media(), 0.0, now);
+        let still_loading = from_device(
+            "web-5",
+            MEDIA,
+            json!({ "type": "MEDIA_STATUS", "status": [{ "mediaSessionId": 3, "playerState": "IDLE", "extendedStatus": { "playerState": "LOADING", "mediaSessionId": 3 } }] }),
+        );
+        control.receive(&still_loading, now);
+
+        control.heartbeat(now + Duration::from_secs(61));
+
+        assert_eq!(control.status().phase, Phase::Failed(Failure::Refused("the device did not start the video".to_owned())));
+    }
+
+    #[test]
+    fn a_video_that_started_is_not_failed_by_its_load_deadline() {
+        let now = Instant::now();
+        let mut control = playing(now);
+
+        control.heartbeat(now + Duration::from_secs(61));
+
+        assert_eq!(control.status().phase, Phase::Playing);
+    }
+
+    #[test]
+    fn a_failed_load_keeps_its_own_reason_past_the_deadline() {
+        let now = Instant::now();
+        let mut control = Control::new(now);
+        control.receive(&receiver_status("s-1", "web-5"), now);
+        control.load(media(), 0.0, now);
+        control.receive(&from_device("web-5", MEDIA, json!({ "type": "LOAD_FAILED", "requestId": 2 })), now);
+
+        control.heartbeat(now + Duration::from_secs(61));
+
+        assert_eq!(
+            control.status().phase,
+            Phase::Failed(Failure::Refused("the device could not load the video".to_owned()))
+        );
     }
 
     #[test]
