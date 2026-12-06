@@ -408,7 +408,7 @@ impl App {
             Some(remote) => format!("Casting to {}", remote.device.name),
             None => "Cast to a device".to_owned(),
         };
-        let response = t::player_icon_button(ui, icon, 34.0).on_hover_text(hint);
+        let response = t::player_icon_button(ui, icon, 34.0).hint(hint);
         // Clear of the whole control bar, as the playback settings.
         self.cast_menu(&response, 34.0);
     }
@@ -420,7 +420,7 @@ impl App {
             Some(remote) => format!("On {}", remote.device.name),
             None => "Cast".to_owned(),
         };
-        let response = t::quiet_button(ui, &label).on_hover_text("Play on a device on this network");
+        let response = t::quiet_button(ui, &label).hint("Play on a device on this network");
         self.cast_menu(&response, t::SPACE_2);
     }
 

@@ -16,7 +16,8 @@
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Rect,
-    Response, RichText, Sense, Stroke, TextStyle, Ui, Vec2, emath::TSTransform, epaint::Shadow,
+    RectAlign, Response, RichText, Sense, Stroke, TextStyle, Ui, Vec2, WidgetText, emath::TSTransform,
+    epaint::Shadow,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -215,6 +216,17 @@ pub const RADIUS_SMALL: u8 = 4;
 pub const RADIUS_CARD: u8 = 12;
 /// Floating layers: dialogs, large menus, the mini player.
 pub const RADIUS_FLOAT: u8 = 16;
+/// Tooltips, and the small menus egui draws itself: a combo box's list, a
+/// context menu, a submenu. Under a third of a one-line tooltip's height,
+/// so it reads as a soft box, not a pill with its text against the ends.
+pub const RADIUS_POPUP: u8 = 6;
+/// The room around a tooltip's text, and inside egui's small menus: more
+/// at the sides than above and below, as a line of text needs.
+pub const POPUP_MARGIN: Margin = Margin::symmetric(10, 6);
+/// The widest a tooltip grows before its text wraps: about 45 characters of
+/// body text, a line read at a glance. egui's 500 turned a long tooltip
+/// into a wide, flat strip.
+pub const TOOLTIP_WIDTH: f32 = 320.0;
 /// How small a button is drawn while the pointer holds it down.
 const PRESS_SCALE: f32 = 0.97;
 /// The keyboard focus ring: two points of the accent, inside the control.
@@ -242,6 +254,16 @@ pub const PANEL_SECONDS: f32 = 0.24;
 /// the layer sinks into the black behind it instead of glowing.
 pub fn float_shadow() -> Shadow {
     Shadow { offset: [0, 16], blur: 40, spread: 0, color: Color32::from_black_alpha(if APPEARANCE.get() == Appearance::UnlistDLight { 48 } else { 200 }) }
+}
+
+/// The shadow of a tooltip or a small menu: short and close. egui widens a
+/// shadow's corners by half its blur, and on a shape shorter than that the
+/// corners cross: `float_shadow` under a one-line tooltip drew diagonal
+/// streaks from its corners and a smear over the picture below. This one
+/// fits: `RADIUS_POPUP` and half the blur stay within half a tooltip's
+/// height, which a test keeps true.
+pub fn popup_shadow() -> Shadow {
+    Shadow { offset: [0, 4], blur: 12, spread: 0, color: Color32::from_black_alpha(if APPEARANCE.get() == Appearance::UnlistDLight { 28 } else { 150 }) }
 }
 pub const TOP_BAR_HEIGHT: f32 = 56.0;
 pub const SIDEBAR_WIDTH: f32 = 240.0;
@@ -328,6 +350,11 @@ pub fn apply(ctx: &egui::Context) {
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.button_padding = Vec2::new(12.0, 6.0);
     style.spacing.interact_size = Vec2::new(40.0, 30.0);
+    // egui draws every tooltip, its own included (the whole text of a label
+    // cut short), and its small menus in one popup frame, from these and
+    // `menu_corner_radius` and `popup_shadow` in `visuals`.
+    style.spacing.menu_margin = POPUP_MARGIN;
+    style.spacing.tooltip_width = TOOLTIP_WIDTH;
 
     let mut scroll = egui::style::ScrollStyle::floating();
     scroll.bar_width = 8.0;
@@ -394,7 +421,7 @@ fn visuals() -> egui::Visuals {
     v.window_fill = panel_2();
     v.window_stroke = Stroke::new(1.0_f32, line());
     v.window_shadow = float_shadow();
-    v.popup_shadow = float_shadow();
+    v.popup_shadow = popup_shadow();
     v.extreme_bg_color = panel_2();
     // A field is the raised plane on the canvas, edged by a hairline.
     v.text_edit_bg_color = Some(panel_2());
@@ -443,7 +470,7 @@ fn visuals() -> egui::Visuals {
     v.widgets.open.weak_bg_fill = panel_3();
 
     v.window_corner_radius = CornerRadius::same(RADIUS_FLOAT);
-    v.menu_corner_radius = CornerRadius::same(RADIUS_CARD);
+    v.menu_corner_radius = CornerRadius::same(RADIUS_POPUP);
     v
 }
 
@@ -501,6 +528,105 @@ pub fn float_frame(radius: u8) -> egui::Frame {
         .corner_radius(CornerRadius::same(radius))
         .shadow(float_shadow())
         .inner_margin(Margin::same(12))
+}
+
+/// A menu that is a small panel, with a heading, fields and lists: the save
+/// menu, the queue, the notes, a channel's tabs. It keeps the floating
+/// layer's radius and shadow, which its height has room for; egui's own
+/// popup frame is cut for tooltips.
+pub fn panel_menu_frame() -> egui::Frame {
+    egui::Frame::NONE
+        .fill(panel_2())
+        .stroke(Stroke::new(1.0_f32, line()))
+        .corner_radius(CornerRadius::same(RADIUS_CARD))
+        .shadow(float_shadow())
+        .inner_margin(Margin::same(6))
+}
+
+/// The app's one way to give something a tooltip: centred under what it
+/// explains, or over it, or from one of its edges where the window ends
+/// there, in the popup frame `apply` styles. egui's `on_hover_text` hangs
+/// it from the left edge, off centre under an icon; a test keeps that out
+/// of the app. A line that may be cut short is a `cut_label`, whose whole
+/// text is its tooltip while it is cut.
+pub trait Hint: Sized {
+    /// The tooltip while the pointer rests on an enabled control.
+    fn hint(self, text: impl Into<WidgetText>) -> Self;
+    /// The tooltip while the pointer rests on a disabled control: why it is.
+    fn disabled_hint(self, text: impl Into<WidgetText>) -> Self;
+    /// The tooltip of one `part` of something wide, centred on that part: a
+    /// chart's bar, rather than the middle of the chart.
+    fn hint_at(self, part: Rect, text: impl Into<WidgetText>) -> Self;
+}
+
+/// Where a tooltip goes when centred below does not fit: centred above,
+/// then from either edge, below and above.
+static HINT_ALIGNS: [RectAlign; 5] =
+    [RectAlign::TOP, RectAlign::BOTTOM_START, RectAlign::BOTTOM_END, RectAlign::TOP_START, RectAlign::TOP_END];
+
+impl Hint for Response {
+    fn hint(self, text: impl Into<WidgetText>) -> Self {
+        show_hint(egui::Tooltip::for_enabled(&self), text);
+        self
+    }
+
+    fn disabled_hint(self, text: impl Into<WidgetText>) -> Self {
+        show_hint(egui::Tooltip::for_disabled(&self), text);
+        self
+    }
+
+    fn hint_at(self, part: Rect, text: impl Into<WidgetText>) -> Self {
+        let mut tooltip = egui::Tooltip::for_enabled(&self);
+        tooltip.popup = tooltip.popup.anchor(part);
+        show_hint(tooltip, text);
+        self
+    }
+}
+
+/// The text becomes a `WidgetText` inside the tooltip, so a control whose
+/// tooltip is not showing pays nothing for it on a frame.
+fn show_hint(mut tooltip: egui::Tooltip<'_>, text: impl Into<WidgetText>) {
+    tooltip.popup = tooltip.popup.align(RectAlign::BOTTOM).align_alternatives(&HINT_ALIGNS);
+    tooltip.show(|ui| {
+        // As `on_hover_text` does, so the last tooltip's width cannot
+        // narrow the next one (egui issue 5167).
+        ui.set_max_width(ui.spacing().tooltip_width);
+        ui.add(egui::Label::new(text));
+    });
+}
+
+/// A line of text cut short with an ellipsis where it has no room. While it
+/// is cut, its whole text is its tooltip, placed like every other (`Hint`):
+/// egui's own tooltip for a cut label hangs from its left edge, in the
+/// label's type.
+pub fn cut_label(ui: &mut Ui, text: impl Into<WidgetText>) -> Response {
+    cut_label_with(ui, text, |label| label)
+}
+
+/// `cut_label`, with `label` adding what the label needs besides its text:
+/// a sense, or no selecting.
+pub fn cut_label_with(
+    ui: &mut Ui,
+    text: impl Into<WidgetText>,
+    label: impl FnOnce(egui::Label) -> egui::Label,
+) -> Response {
+    // Laid out here as a truncated `Label` lays itself out, to know whether
+    // it was cut; the label then draws this galley as it is.
+    let mut job = Arc::unwrap_or_clone(text.into().into_layout_job(
+        ui.style(),
+        egui::FontSelection::Default,
+        ui.text_valign(),
+    ));
+    job.wrap = egui::text::TextWrapping::truncate_at_width(ui.available_width());
+    job.halign = ui.layout().horizontal_placement();
+    job.justify = ui.layout().horizontal_justify();
+    let galley = ui.fonts(|fonts| fonts.layout_job(job));
+    let response = ui.add(label(egui::Label::new(galley.clone())).show_tooltip_when_elided(false));
+    if galley.elided {
+        response.hint(galley.text())
+    } else {
+        response
+    }
 }
 
 /// Inside a raised layer (a menu, a card), fields and tick boxes sink to
@@ -867,7 +993,7 @@ pub fn remove_button(ui: &mut Ui, hint: &str) -> Response {
     paint_chrome_button(ui, rect, &response, true, |painter, rect, color| {
         painter.text(rect.center(), Align2::CENTER_CENTER, "×", regular(14.0), color);
     });
-    response.on_hover_text(hint).on_hover_cursor(egui::CursorIcon::PointingHand)
+    response.hint(hint).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// `rect` shrunk about its centre to `scale` of its size.
@@ -1774,6 +1900,142 @@ mod tests {
             }
         }
         APPEARANCE.set(before);
+    }
+
+    #[test]
+    fn the_popup_shadow_fits_a_one_line_tooltip() {
+        // egui widens a shadow's corners by half its blur. Past half the
+        // tooltip's height they cross, and the shadow streaks.
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let body = ctx.style().text_styles[&TextStyle::Body].clone();
+        let height = ctx.fonts(|fonts| fonts.row_height(&body)) + POPUP_MARGIN.sum().y;
+        let before = APPEARANCE.get();
+        for appearance in Appearance::ALL {
+            APPEARANCE.set(appearance);
+            let shadow = visuals().popup_shadow;
+            assert!(
+                f32::from(RADIUS_POPUP) + f32::from(shadow.blur) / 2.0 + f32::from(shadow.spread) <= height / 2.0,
+                "a {height} point tooltip"
+            );
+        }
+        APPEARANCE.set(before);
+        // A tooltip and egui's small menus are drawn from these.
+        let style = ctx.style();
+        assert_eq!(style.spacing.menu_margin, POPUP_MARGIN);
+        assert_eq!(style.spacing.tooltip_width, TOOLTIP_WIDTH);
+        assert_eq!(style.visuals.menu_corner_radius, CornerRadius::same(RADIUS_POPUP));
+    }
+
+    /// Rests the pointer on what `add` draws in `place`, in an 800 by 600
+    /// window, until egui shows its tooltips. Returns where it was drawn
+    /// and where each tooltip shown was.
+    fn hover(place: Rect, add: impl Fn(&mut Ui) -> Response) -> (Rect, Vec<Rect>) {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let mut target = Rect::NOTHING;
+        for frame in 0..10 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                time: Some(f64::from(frame) * 0.4),
+                ..Default::default()
+            };
+            if frame == 2 {
+                input.events.push(egui::Event::PointerMoved(target.center()));
+            }
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let layout = egui::Layout::top_down(egui::Align::Min);
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(place).layout(layout));
+                    target = add(&mut child).rect;
+                });
+            });
+        }
+        let tooltips = ctx
+            .memory(|mem| mem.areas().visible_layer_ids())
+            .into_iter()
+            .filter(|layer| layer.order == egui::Order::Tooltip)
+            .filter_map(|layer| egui::containers::AreaState::load(&ctx, layer.id))
+            .map(|area| area.rect())
+            .collect();
+        (target, tooltips)
+    }
+
+    const LONG_TITLE: &str = "Why Every Modern Programming Language Is Converging on the Same Ideas";
+
+    fn centred_under(tooltip: Rect, target: Rect) -> bool {
+        (tooltip.center().x - target.center().x).abs() <= 1.0
+    }
+
+    #[test]
+    fn a_cut_label_shows_its_whole_text_once_centred_under_it() {
+        let place = Rect::from_min_size(egui::pos2(300.0, 100.0), Vec2::new(160.0, 20.0));
+        let (label, tooltips) = hover(place, |ui| cut_label(ui, LONG_TITLE));
+        assert!(label.width() <= 160.0, "cut to its room");
+        assert_eq!(tooltips.len(), 1, "one tooltip, without egui's own for a cut label: {tooltips:?}");
+        let tooltip = tooltips[0];
+        assert!(centred_under(tooltip, label), "{tooltip:?} under {label:?}");
+        assert!(tooltip.top() >= label.bottom(), "below it");
+        assert!(tooltip.width() <= TOOLTIP_WIDTH + POPUP_MARGIN.sum().x + 2.0, "wrapped at the tooltip width");
+    }
+
+    #[test]
+    fn at_the_bottom_of_the_window_a_tooltip_goes_above() {
+        let place = Rect::from_min_size(egui::pos2(300.0, 575.0), Vec2::new(160.0, 20.0));
+        let (label, tooltips) = hover(place, |ui| cut_label(ui, LONG_TITLE));
+        assert_eq!(tooltips.len(), 1);
+        assert!(tooltips[0].bottom() <= label.top(), "{:?} over {label:?}", tooltips[0]);
+        assert!(centred_under(tooltips[0], label));
+    }
+
+    #[test]
+    fn a_label_with_room_for_its_text_has_no_tooltip() {
+        let place = Rect::from_min_size(egui::pos2(300.0, 100.0), Vec2::new(400.0, 20.0));
+        let (_, tooltips) = hover(place, |ui| cut_label(ui, "Short title"));
+        assert!(tooltips.is_empty(), "{tooltips:?}");
+    }
+
+    #[test]
+    fn a_hint_is_centred_under_its_control() {
+        let place = Rect::from_min_size(egui::pos2(300.0, 100.0), Vec2::new(200.0, 40.0));
+        let (button, tooltips) =
+            hover(place, |ui| quiet_button(ui, "Delete tab").hint("Deletes the tab only. Your subscriptions stay."));
+        assert_eq!(tooltips.len(), 1);
+        assert!(centred_under(tooltips[0], button), "{:?} under {button:?}", tooltips[0]);
+        assert!(tooltips[0].top() >= button.bottom());
+    }
+
+    #[test]
+    fn every_tooltip_in_the_app_is_a_hint() {
+        // egui's own calls hang a tooltip from the left edge of what it
+        // explains, and a truncated label adds egui's own tooltip; `Hint`
+        // and `cut_label` centre theirs. This keeps them from coming back.
+        fn sources(dir: &Path, found: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("the source folder").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    sources(&path, found);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    found.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        assert!(files.len() > 10, "found the sources");
+        for file in files {
+            let text = std::fs::read_to_string(&file).expect("a source file");
+            for (number, line) in text.lines().enumerate() {
+                // Named without the call's dot, so this file does not match itself.
+                for name in ["on_hover_text", "on_hover_ui", "on_disabled_hover_text", "on_disabled_hover_ui", "on_hover_text_at_pointer"] {
+                    let call = format!(".{name}(");
+                    assert!(!line.contains(&call), "{}:{}: give it a tooltip with `Hint`, not `{call}`", file.display(), number + 1);
+                }
+                let cut = format!(".{}()", "truncate");
+                assert!(!line.contains(&cut), "{}:{}: a line cut short is a `cut_label`", file.display(), number + 1);
+            }
+        }
     }
 
     #[test]
