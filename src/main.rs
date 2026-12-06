@@ -41,7 +41,7 @@ fn main() -> eframe::Result<()> {
     // buttons, so the frame is dropped and the bar draws its own.
     let viewport = egui::ViewportBuilder::default()
         .with_inner_size(window_size())
-        .with_min_inner_size([900.0, 560.0])
+        .with_min_inner_size(app::MIN_WINDOW_SIZE)
         .with_title("UnlistD")
         .with_app_id("unlistd")
         .with_fullsize_content_view(true)
@@ -95,12 +95,16 @@ fn round_window_corners(cc: &eframe::CreationContext<'_>) {
     }
 }
 
-/// The window's first size: 1200 by 740, or for a capture the size
-/// `UNLISTD_WINDOW=<width>x<height>` names, so a frame can be taken at the
-/// smallest and at a large size. The minimum size still applies.
+/// The window's first size: the one it last closed with on this device, or
+/// for a capture 1200 by 740 or the size `UNLISTD_WINDOW=<width>x<height>`
+/// names, so a frame can be taken at the smallest and at a large size. The
+/// minimum size still applies.
 fn window_size() -> [f32; 2] {
-    std::env::var_os("UNLISTD_SHOT")
-        .and_then(|_| std::env::var("UNLISTD_WINDOW").ok())
+    if std::env::var_os("UNLISTD_SHOT").is_none() {
+        return app::saved_window_size();
+    }
+    std::env::var("UNLISTD_WINDOW")
+        .ok()
         .and_then(|value| {
             let (width, height) = value.trim().split_once('x')?;
             Some([width.parse().ok()?, height.parse().ok()?])

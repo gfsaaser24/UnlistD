@@ -1171,6 +1171,10 @@ pub enum Icon {
     Pin,
     /// Closes a player surface.
     Close,
+    /// Shares the video's YouTube link.
+    Share,
+    /// Copies the video's YouTube link.
+    Copy,
 }
 
 impl Icon {
@@ -1197,6 +1201,8 @@ impl Icon {
             Icon::Expand => "expand",
             Icon::Pin => "pin",
             Icon::Close => "close",
+            Icon::Share => "share",
+            Icon::Copy => "copy",
         }
     }
 }
@@ -1286,7 +1292,7 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: &Icon, color: Color
         Expand => Some(("maximize-2", &include_bytes!("../assets/lucide/maximize-2.png")[..])),
         Pin => Some(("pin", &include_bytes!("../assets/lucide/pin.png")[..])),
         Close => Some(("x", &include_bytes!("../assets/lucide/x.png")[..])),
-        Back | Forward | Sidebar => None,
+        Back | Forward | Sidebar | Share | Copy => None,
     };
     if let Some((name, bytes)) = asset {
         let ctx = painter.ctx();
@@ -1345,6 +1351,38 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: &Icon, color: Color
                     color,
                 );
             }
+        }
+        Icon::Share => {
+            // Three nodes joined by two lines, as Lucide's share-2.
+            let stroke = Stroke::new(1.8_f32, color);
+            let top = egui::pos2(c.x + s * 0.5, c.y - s * 0.62);
+            let left = egui::pos2(c.x - s * 0.5, c.y);
+            let bottom = egui::pos2(c.x + s * 0.5, c.y + s * 0.62);
+            let radius = s * 0.22;
+            painter.line_segment([left, top], stroke);
+            painter.line_segment([left, bottom], stroke);
+            for node in [top, left, bottom] {
+                painter.circle_filled(node, radius + 1.0, color);
+            }
+        }
+        Icon::Copy => {
+            // Two overlapping sheets, as Lucide's copy: the back one stops
+            // where the front one covers it.
+            let stroke = Stroke::new(1.8_f32, color);
+            let side = s * 1.05;
+            let back = Rect::from_min_size(egui::pos2(c.x - s * 0.62, c.y - s * 0.62), Vec2::splat(side));
+            let front = back.translate(Vec2::splat(s * 0.4));
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(front.left(), back.bottom()),
+                    back.left_bottom(),
+                    back.left_top(),
+                    back.right_top(),
+                    egui::pos2(back.right(), front.top()),
+                ],
+                stroke,
+            ));
+            painter.rect_stroke(front, CornerRadius::same((s * 0.15) as u8), stroke, egui::StrokeKind::Middle);
         }
         _ => unreachable!("player icons have bundled assets"),
     }
