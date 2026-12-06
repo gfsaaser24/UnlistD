@@ -161,10 +161,11 @@ pub struct Control {
     /// before it.
     load_request: Option<u32>,
     /// What the app asked for while the device was still loading: paused or
-    /// playing, and where to seek, carried out once the load has a media
-    /// session.
+    /// playing, where to seek and at what speed, carried out once the load
+    /// has a media session.
     paused_on_arrival: Option<bool>,
     seek_on_arrival: Option<f64>,
+    rate_on_arrival: Option<f64>,
     /// The video was stopped before its load arrived.
     stop_on_arrival: bool,
     /// Pings sent, so the media status is asked for every other one.
@@ -190,6 +191,7 @@ impl Control {
             load_request: None,
             paused_on_arrival: None,
             seek_on_arrival: None,
+            rate_on_arrival: None,
             stop_on_arrival: false,
             pings: 0,
         }
@@ -248,6 +250,7 @@ impl Control {
         // A media player may start a load asked for paused all the same.
         self.paused_on_arrival = (!media.autoplay).then_some(true);
         self.seek_on_arrival = None;
+        self.rate_on_arrival = None;
         self.stop_on_arrival = false;
         if let Some(transport) = self.app.as_ref().map(|app| app.transport_id.clone()) {
             let mut messages = self.join(&transport);
@@ -335,10 +338,14 @@ impl Control {
 
     /// Plays at `rate`, as near as the media player goes.
     pub fn set_rate(&mut self, rate: f64) -> Vec<CastMessage> {
+        let rate = rate.clamp(RATES.0, RATES.1);
+        if self.loading {
+            self.rate_on_arrival = Some(rate);
+            return Vec::new();
+        }
         let (Some(transport), Some(session)) = (self.joined.clone(), self.media_session) else {
             return Vec::new();
         };
-        let rate = rate.clamp(RATES.0, RATES.1);
         let request = self.request();
         vec![message(&transport, MEDIA, &protocol::set_playback_rate(request, session, rate))]
     }
@@ -363,6 +370,7 @@ impl Control {
     pub fn stop_video(&mut self) -> Vec<CastMessage> {
         self.paused_on_arrival = None;
         self.seek_on_arrival = None;
+        self.rate_on_arrival = None;
         self.load_asked = None;
         self.status.phase = Phase::Idle;
         if self.waiting.take().is_some() {
@@ -632,6 +640,9 @@ impl Control {
         let mut messages = Vec::new();
         if let Some(seconds) = self.seek_on_arrival.take() {
             messages.extend(self.seek(seconds, now));
+        }
+        if let Some(rate) = self.rate_on_arrival.take() {
+            messages.extend(self.set_rate(rate));
         }
         match self.paused_on_arrival.take() {
             Some(true) if self.status.phase != Phase::Paused => messages.extend(self.pause(now)),
@@ -1030,6 +1041,21 @@ mod tests {
         let messages = control.receive(&answer(&sent, "BUFFERING", 0.0), now);
 
         assert_eq!(types(&messages), [("web-5".to_owned(), "SEEK".to_owned())]);
+    }
+
+    #[test]
+    fn a_speed_set_during_the_load_is_sent_once_the_video_arrives() {
+        let now = Instant::now();
+        let mut control = Control::new(now);
+        control.load(media(), 0.0, now);
+        let sent = control.receive(&receiver_status("s-1", "web-5"), now);
+        control.set_rate(1.5);
+
+        let messages = control.receive(&answer(&sent, "BUFFERING", 0.0), now);
+
+        let Payload::Text(text) = &messages[0].payload else { panic!("binary speed") };
+        let value: Value = serde_json::from_str(text).unwrap();
+        assert_eq!((&value["type"], &value["playbackRate"]), (&json!("SET_PLAYBACK_RATE"), &json!(1.5)));
     }
 
     #[test]
