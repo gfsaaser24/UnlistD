@@ -566,8 +566,17 @@ impl Control {
         // A failed load stays failed until the next load, whatever the
         // device says afterwards: a status that still calls it loading, or
         // one about the video before it, must not hide the failure from the
-        // app.
+        // app. Another media session that plays is another sender's,
+        // though, which ends the cast as it would at any other time, so that
+        // ending it does not stop theirs.
         if matches!(self.status.phase, Phase::Failed(_)) {
+            let known = [self.media_session, self.replaced];
+            let theirs = statuses.iter().any(|status| {
+                !known.contains(&Some(status.media_session_id)) && status.player_state != Some(PlayerState::Idle)
+            });
+            if theirs {
+                self.end(Ended::Closed);
+            }
             return Vec::new();
         }
         if statuses.is_empty() {
@@ -1582,6 +1591,22 @@ mod tests {
         control.receive(&media_status("PLAYING", 5.0), now);
 
         assert!(matches!(control.status().phase, Phase::Failed(Failure::Declined(_))), "{:?}", control.status().phase);
+    }
+
+    #[test]
+    fn another_senders_video_after_a_failed_load_ends_the_cast() {
+        let now = Instant::now();
+        let mut control = playing(now);
+        control.refuse(Failure::Declined("its picture and sound come as two files".to_owned()));
+        let theirs = from_device(
+            "web-5",
+            MEDIA,
+            json!({ "type": "MEDIA_STATUS", "requestId": 0, "status": [{ "mediaSessionId": 9, "playerState": "PLAYING" }] }),
+        );
+
+        control.receive(&theirs, now);
+
+        assert_eq!(control.status().phase, Phase::Ended(Ended::Closed));
     }
 
     #[test]
