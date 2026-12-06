@@ -466,15 +466,24 @@ impl App {
     /// or Remove for this video, and a field that makes a new one with the
     /// video in it. The list scrolls within `height`, so the playlists under
     /// it keep their room. With no `height` for even one row, as in a short
-    /// window, it is one "Add to project" button that opens the list.
+    /// window, it is one Projects button that opens all of it beside the menu.
     pub(super) fn project_picker_panel(&mut self, ui: &mut Ui, card: &VideoCard, compact: bool, height: f32) {
         if height <= 0.0 {
-            self.add_video_to_project(ui, card);
+            ui.menu_button("Projects", |ui| {
+                ui.set_width(BOOKMARK_MENU_WIDTH);
+                self.project_rows(ui, card, BOOKMARK_PROJECTS_HEIGHT);
+            });
             return;
         }
         if !compact {
             ui.label(RichText::new("Projects").font(t::semibold(13.0)));
         }
+        self.project_rows(ui, card, height);
+    }
+
+    /// The projects with Add or Remove, in a list that scrolls within
+    /// `height`, and the field that makes a new one with the video in it.
+    fn project_rows(&mut self, ui: &mut Ui, card: &VideoCard, height: f32) {
         let names = self.cached_project_names();
         let memberships = self.watch_chat_memberships(&card.id);
         let mut toggle: Option<(String, bool)> = None;
