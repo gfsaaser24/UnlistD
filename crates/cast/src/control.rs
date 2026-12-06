@@ -590,7 +590,7 @@ impl Control {
             }
             let known = [self.media_session, self.replaced];
             let theirs = statuses.iter().any(|status| {
-                !known.contains(&Some(status.media_session_id)) && status.player_state != Some(PlayerState::Idle)
+                !known.contains(&Some(status.media_session_id)) && has_media(status)
             });
             if theirs {
                 self.end(Ended::Closed);
@@ -616,10 +616,10 @@ impl Control {
         };
         if !self.loading && self.media_session.is_none_or(|session| session != status.media_session_id) {
             // Another media session that is idle is the end of something
-            // else. One that plays is another sender's load in its place,
-            // and so is any that plays while the cast has no media of its own
-            // on the device, as after a load that failed unanswered.
-            if status.player_state != Some(PlayerState::Idle) {
+            // else. One that plays or loads is another sender's load in its
+            // place, and so is any while the cast has no media of its own on
+            // the device, as after a load that failed unanswered.
+            if has_media(&status) {
                 self.end(Ended::Closed);
             }
             return Vec::new();
@@ -734,6 +734,12 @@ fn still_loading(status: &MediaStatus) -> bool {
         && status
             .extended_status
             .is_some_and(|extended| extended.player_state == Some(PlayerState::Loading))
+}
+
+/// The media session has media: playing, paused, buffering or still
+/// loading, not done with.
+fn has_media(status: &MediaStatus) -> bool {
+    status.player_state != Some(PlayerState::Idle) || still_loading(status)
 }
 
 /// The device has loaded the media far enough to take commands: it plays
@@ -1161,6 +1167,21 @@ mod tests {
         control.receive(&answer_of(&sent, "LOAD_FAILED"), now);
 
         control.receive(&from_device("web-5", MEDIA, json!({ "type": "MEDIA_STATUS", "requestId": 0, "status": [{ "mediaSessionId": 9, "playerState": "PLAYING" }] })), now);
+
+        assert_eq!(control.status().phase, Phase::Ended(Ended::Closed));
+    }
+
+    #[test]
+    fn another_senders_video_still_loading_after_a_stopped_load_failed_ends_the_cast() {
+        let now = Instant::now();
+        let mut control = Control::new(now);
+        control.receive(&receiver_status("s-1", "web-5"), now);
+        let sent = control.load(media(), 0.0, now);
+        control.stop_video();
+        control.receive(&answer_of(&sent, "LOAD_FAILED"), now);
+        let theirs = json!({ "mediaSessionId": 9, "playerState": "IDLE", "extendedStatus": { "playerState": "LOADING" } });
+
+        control.receive(&from_device("web-5", MEDIA, json!({ "type": "MEDIA_STATUS", "requestId": 0, "status": [theirs] })), now);
 
         assert_eq!(control.status().phase, Phase::Ended(Ended::Closed));
     }
