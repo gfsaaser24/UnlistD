@@ -666,9 +666,11 @@ impl Control {
         if let Some(rate) = self.rate_on_arrival.take() {
             messages.extend(self.set_rate(rate));
         }
+        // Buffering says nothing of play or pause: a player starts by
+        // buffering a video loaded paused too.
         match self.paused_on_arrival.take() {
-            Some(true) if self.status.phase != Phase::Paused => messages.extend(self.pause(now)),
-            Some(false) if self.status.phase == Phase::Paused => messages.extend(self.play(now)),
+            Some(true) if matches!(self.status.phase, Phase::Playing | Phase::Buffering) => messages.extend(self.pause(now)),
+            Some(false) if matches!(self.status.phase, Phase::Paused | Phase::Buffering) => messages.extend(self.play(now)),
             _ => {}
         }
         messages
@@ -1050,6 +1052,19 @@ mod tests {
         control.receive(&still_loading_answer(&sent), now);
 
         let messages = control.receive(&media_status("PAUSED", 0.0), now);
+
+        assert_eq!(types(&messages), [("web-5".to_owned(), "PLAY".to_owned())]);
+    }
+
+    #[test]
+    fn a_play_during_a_paused_load_outlasts_the_device_buffering_it() {
+        let now = Instant::now();
+        let (mut control, sent) = loading_paused(now);
+        control.play(now);
+        control.receive(&still_loading_answer(&sent), now);
+
+        let mut messages = control.receive(&media_status("BUFFERING", 0.0), now);
+        messages.extend(control.receive(&media_status("PAUSED", 0.0), now));
 
         assert_eq!(types(&messages), [("web-5".to_owned(), "PLAY".to_owned())]);
     }
