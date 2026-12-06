@@ -149,10 +149,11 @@ impl Relay {
         let port = listener.local_addr()?.port();
         // No compression is asked for, whatever features the app turns on
         // for its own client: what YouTube sends is handed on byte for byte,
-        // with its own length.
+        // with its own length. HTTPS only, redirects included.
         let client = reqwest::Client::builder()
             .user_agent(user_agent)
             .connect_timeout(UPSTREAM_TIME)
+            .https_only(!plain_upstream)
             .no_gzip()
             .no_brotli()
             .no_deflate()
@@ -729,6 +730,96 @@ mod tests {
         let segment = fetch(relay.port(), &format!("/{}/0.ts", published.token)).await;
 
         assert!(segment.contains("Access-Control-Allow-Origin: *\r\n"), "{segment}");
+    }
+
+    /// A server on this computer that serves one video as YouTube does: a
+    /// playlist of one segment for the picture and one for the sound, and
+    /// segments that answer a byte range with just those bytes.
+    async fn video_server() -> u16 {
+        const BYTES: &str = "0123456789";
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = [0u8; 4096];
+                let read = socket.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                let path = request.split(' ').nth(1).unwrap_or_default().to_owned();
+                let range = request.lines().find_map(|line| {
+                    let (start, end) = line.to_ascii_lowercase().strip_prefix("range: bytes=")?.split_once('-').map(
+                        |(start, end)| (start.trim().parse::<usize>(), end.trim().parse::<usize>()),
+                    )?;
+                    Some((start.ok()?, end.ok()?))
+                });
+                let playlist = |segment: &str| {
+                    let body = format!("#EXTM3U\n#EXTINF:5,\n{segment}\n#EXT-X-ENDLIST\n");
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let answer = match (path.as_str(), range) {
+                    ("/v/index.m3u8", _) => playlist("seg.ts"),
+                    ("/a/index.m3u8", _) => playlist("seg.aac"),
+                    (_, Some((start, end))) => format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp2t\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        BYTES.len(),
+                        end - start + 1,
+                        &BYTES[start..=end]
+                    ),
+                    (_, None) => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BYTES}",
+                        BYTES.len()
+                    ),
+                };
+                let _ = socket.write_all(answer.as_bytes()).await;
+            }
+        });
+        port
+    }
+
+    async fn fetch_range(port: u16, path: &str, range: &str) -> String {
+        let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+        socket
+            .write_all(format!("GET {path} HTTP/1.1\r\nHost: relay\r\nRange: {range}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        socket.read_to_string(&mut answer).await.unwrap();
+        answer
+    }
+
+    /// The body of an answer, after its head.
+    fn body(answer: &str) -> &str {
+        answer.split_once("\r\n\r\n").map_or("", |(_, body)| body)
+    }
+
+    #[tokio::test]
+    async fn a_device_gets_from_the_master_to_the_bytes_of_picture_and_sound() {
+        let server = video_server().await;
+        let relay = Relay::start_with(&tokio::runtime::Handle::current(), "test", true).unwrap();
+        let picture = hls::Variant {
+            attributes: "BANDWIDTH=4688074,CODECS=\"avc1.640028,mp4a.40.2\",RESOLUTION=1920x1080".to_owned(),
+            url: format!("http://127.0.0.1:{server}/v/index.m3u8"),
+        };
+        let master = hls::master(&[picture], Some(&format!("http://127.0.0.1:{server}/a/index.m3u8")));
+        let published = relay.publish(Entry::Playlist(master), "m3u8");
+        let port = relay.port();
+
+        let master = fetch(port, &published.path).await;
+        let picture = body(&master).lines().find(|line| line.starts_with('/')).unwrap().to_owned();
+        let sound = body(&master).split("URI=\"").nth(1).and_then(|rest| rest.split('"').next()).unwrap().to_owned();
+        let picture = fetch(port, &picture).await;
+        let sound = fetch(port, &sound).await;
+        let segment = |playlist: &str| body(playlist).lines().find(|line| line.starts_with('/')).unwrap().to_owned();
+        let picture = fetch(port, &segment(&picture)).await;
+        let sound = fetch_range(port, &segment(&sound), "bytes=2-5").await;
+
+        assert_eq!(body(&picture), "0123456789");
+        assert!(
+            sound.starts_with("HTTP/1.1 206 ") && sound.contains("Content-Range: bytes 2-5/10\r\n") && body(&sound) == "2345",
+            "{sound}"
+        );
     }
 
     #[tokio::test]

@@ -155,9 +155,15 @@ pub struct Control {
     replaced: Option<i64>,
     /// A load was sent and its media session is not known yet.
     loading: bool,
-    /// What the app asked for while the device was still loading: a pause,
-    /// and where to seek, sent once the load has a media session.
-    pause_on_arrival: bool,
+    /// The `requestId` of the LOAD in flight, which the device's answer to
+    /// it carries. Only that answer names the load's media session: the
+    /// device reports by itself on the media it replaces, and on loads sent
+    /// before it.
+    load_request: Option<u32>,
+    /// What the app asked for while the device was still loading: paused or
+    /// playing, and where to seek, carried out once the load has a media
+    /// session.
+    paused_on_arrival: Option<bool>,
     seek_on_arrival: Option<f64>,
     /// The video was stopped before its load arrived.
     stop_on_arrival: bool,
@@ -181,7 +187,8 @@ impl Control {
             media_session: None,
             replaced: None,
             loading: false,
-            pause_on_arrival: false,
+            load_request: None,
+            paused_on_arrival: None,
             seek_on_arrival: None,
             stop_on_arrival: false,
             pings: 0,
@@ -235,19 +242,32 @@ impl Control {
             self.replaced = Some(session);
         }
         self.loading = true;
+        self.load_request = None;
         self.played = false;
         self.load_asked = Some(now);
-        self.pause_on_arrival = false;
+        // A media player may start a load asked for paused all the same.
+        self.paused_on_arrival = (!media.autoplay).then_some(true);
         self.seek_on_arrival = None;
         self.stop_on_arrival = false;
         if let Some(transport) = self.app.as_ref().map(|app| app.transport_id.clone()) {
             let mut messages = self.join(&transport);
-            let request = self.request();
-            messages.push(message(&transport, MEDIA, &protocol::load(request, &media, start)));
+            messages.push(self.load_message(&transport, &media, start));
             return messages;
         }
         self.waiting = Some((media, start));
         self.launch_for_waiting()
+    }
+
+    /// The LOAD itself, whose request id its answer will carry.
+    fn load_message(&mut self, transport: &str, media: &MediaInfo, start: f64) -> CastMessage {
+        let request = self.request();
+        self.load_request = Some(request);
+        message(transport, MEDIA, &protocol::load(request, media, start))
+    }
+
+    /// Whether a message from the device answers the load in flight.
+    fn answers_load(&self, request_id: Option<i64>) -> bool {
+        self.loading && self.load_request.is_some_and(|load| request_id == Some(i64::from(load)))
     }
 
     /// A load the app asked for that could not be put to the device, for
@@ -273,7 +293,7 @@ impl Control {
 
     pub fn play(&mut self, now: Instant) -> Vec<CastMessage> {
         if self.loading {
-            self.pause_on_arrival = false;
+            self.paused_on_arrival = Some(false);
             return Vec::new();
         }
         if self.status.phase == Phase::Paused {
@@ -285,7 +305,7 @@ impl Control {
 
     pub fn pause(&mut self, now: Instant) -> Vec<CastMessage> {
         if self.loading {
-            self.pause_on_arrival = true;
+            self.paused_on_arrival = Some(true);
             return Vec::new();
         }
         if self.status.phase == Phase::Playing {
@@ -341,7 +361,7 @@ impl Control {
     /// Stops the video. The media player stays on the device, ready for the
     /// next one, and the cast goes on.
     pub fn stop_video(&mut self) -> Vec<CastMessage> {
-        self.pause_on_arrival = false;
+        self.paused_on_arrival = None;
         self.seek_on_arrival = None;
         self.load_asked = None;
         self.status.phase = Phase::Idle;
@@ -359,14 +379,15 @@ impl Control {
     }
 
     /// Ends the cast: the media player closes on the device, which goes
-    /// back to what it showed before.
+    /// back to what it showed before. A media player this app never loaded
+    /// anything on is left running: it was found running, for another
+    /// sender perhaps.
     pub fn end_cast(&mut self) -> Vec<CastMessage> {
         let mut messages = Vec::new();
-        if let Some(session_id) = self.app.as_ref().map(|app| app.session_id.clone()) {
+        let session_id = self.app.as_ref().map(|app| app.session_id.clone());
+        if let (Some(transport), Some(session_id)) = (self.joined.clone(), session_id) {
             let request = self.request();
-            if let Some(transport) = &self.joined {
-                messages.push(message(transport, CONNECTION, &protocol::close()));
-            }
+            messages.push(message(&transport, CONNECTION, &protocol::close()));
             messages.push(message(RECEIVER_ID, RECEIVER, &protocol::stop_app(request, &session_id)));
         }
         messages.push(message(RECEIVER_ID, CONNECTION, &protocol::close()));
@@ -417,34 +438,38 @@ impl Control {
                 )));
                 Vec::new()
             }
+            (MEDIA, Incoming::MediaStatus { request_id, status }) => self.media_status(request_id, status, now),
+            // Only the load in flight can fail. The answer to one sent before
+            // it, which it replaced, is passed over at the end.
+            //
             // The load itself was refused as asked for. Nothing else comes
             // of it, so it is not left loading.
-            (MEDIA, Incoming::InvalidRequest { reason }) if self.loading => {
-                self.loading = false;
-                self.load_asked = None;
-                self.status.phase = Phase::Failed(Failure::Declined(format!(
+            (MEDIA, Incoming::InvalidRequest { request_id, reason }) if self.answers_load(request_id) => {
+                self.fail_load(Failure::Declined(format!(
                     "it refused the request: {}",
                     reason.as_deref().unwrap_or("no reason given")
                 )));
                 Vec::new()
             }
-            (MEDIA, Incoming::MediaStatus { status }) => self.media_status(status, now),
-            (MEDIA, Incoming::LoadFailed { detailed_error_code }) => {
-                self.loading = false;
-                self.load_asked = None;
-                self.status.phase = Phase::Failed(Failure::Refused(match detailed_error_code {
+            (MEDIA, Incoming::LoadFailed { request_id, detailed_error_code }) if self.answers_load(request_id) => {
+                self.fail_load(Failure::Refused(match detailed_error_code {
                     Some(code) => format!("the device could not load the video (error {code})"),
                     None => "the device could not load the video".to_owned(),
                 }));
                 Vec::new()
             }
-            (MEDIA, Incoming::Error { detailed_error_code, reason }) => {
-                if self.media_session.is_none() {
-                    self.status.phase = Phase::Failed(Failure::Refused(format!(
-                        "the device could not play the video ({})",
-                        reason.or(detailed_error_code.map(|code| code.to_string())).unwrap_or_default()
-                    )));
-                }
+            (MEDIA, Incoming::Error { request_id, detailed_error_code, reason }) if self.answers_load(request_id) => {
+                self.fail_load(Failure::Refused(format!(
+                    "the device could not play the video ({})",
+                    reason.or(detailed_error_code.map(|code| code.to_string())).unwrap_or_default()
+                )));
+                Vec::new()
+            }
+            // A load from elsewhere took the media player before this one
+            // was done: another sender's, since this app's own replace the
+            // ones before them and never the one in flight.
+            (MEDIA, Incoming::LoadCancelled { request_id }) if self.answers_load(request_id) => {
+                self.end(Ended::Closed);
                 Vec::new()
             }
             // A command sent while nothing could take it, as a PAUSE
@@ -494,8 +519,7 @@ impl Control {
             return Vec::new();
         };
         let mut messages = self.join(&transport);
-        let request = self.request();
-        messages.push(message(&transport, MEDIA, &protocol::load(request, &media, start)));
+        messages.push(self.load_message(&transport, &media, start));
         messages
     }
 
@@ -508,25 +532,35 @@ impl Control {
         vec![message(transport, CONNECTION, &protocol::connect())]
     }
 
+    /// The load in flight failed, for `failure`.
+    fn fail_load(&mut self, failure: Failure) {
+        self.loading = false;
+        self.load_asked = None;
+        self.status.phase = Phase::Failed(failure);
+    }
+
     /// Takes in a media status. Each carries only what changed since the
     /// one before, so what it leaves out stands.
-    fn media_status(&mut self, statuses: Vec<MediaStatus>, now: Instant) -> Vec<CastMessage> {
+    fn media_status(&mut self, request_id: Option<i64>, statuses: Vec<MediaStatus>, now: Instant) -> Vec<CastMessage> {
+        // While a load is on its way, only its answer is taken: what the
+        // device reports meanwhile is about the media the load replaces, a
+        // load sent before it, or the load's own progress, and any of them
+        // could be taken for the load's media session.
+        if self.loading && !self.answers_load(request_id) {
+            return Vec::new();
+        }
         if statuses.is_empty() {
-            // No media session: nothing is loaded. A load on its way is
-            // still Starting.
+            // No media session: nothing is loaded.
             self.media_session = None;
             if !self.loading && !matches!(self.status.phase, Phase::Failed(_)) {
                 self.status.phase = Phase::Idle;
             }
             return Vec::new();
         }
-        let (replaced, loading) = (self.replaced, self.loading);
-        let Some(status) = statuses.into_iter().find(|status| {
-            // The media a load replaced reports its end, interrupted: the
-            // last one this app loaded, or another sender's.
-            Some(status.media_session_id) != replaced
-                && !(loading && status.idle_reason == Some(IdleReason::Interrupted))
-        }) else {
+        // The media a load replaced reports its end, interrupted: the last
+        // one this app loaded, or another sender's.
+        let replaced = self.replaced;
+        let Some(status) = statuses.into_iter().find(|status| Some(status.media_session_id) != replaced) else {
             return Vec::new();
         };
         if !self.loading && self.media_session.is_some_and(|session| session != status.media_session_id) {
@@ -592,8 +626,10 @@ impl Control {
         if let Some(seconds) = self.seek_on_arrival.take() {
             messages.extend(self.seek(seconds, now));
         }
-        if std::mem::take(&mut self.pause_on_arrival) {
-            messages.extend(self.pause(now));
+        match self.paused_on_arrival.take() {
+            Some(true) if self.status.phase != Phase::Paused => messages.extend(self.pause(now)),
+            Some(false) if self.status.phase == Phase::Paused => messages.extend(self.play(now)),
+            _ => {}
         }
         messages
     }
@@ -644,6 +680,7 @@ mod tests {
             image: None,
             duration: Some(19.0),
             rate: 1.0,
+            autoplay: true,
             hls_segments: None,
         }
     }
@@ -681,6 +718,7 @@ mod tests {
         )
     }
 
+    /// What the device reports by itself about media session 3.
     fn media_status(state: &str, time: f64) -> CastMessage {
         from_device(
             "web-5",
@@ -691,6 +729,36 @@ mod tests {
                 "status": [{ "mediaSessionId": 3, "playerState": state, "currentTime": time, "playbackRate": 1 }],
             }),
         )
+    }
+
+    /// The `requestId` of the LOAD among `sent`.
+    fn load_request(sent: &[CastMessage]) -> Value {
+        let load = sent.iter().find_map(|message| {
+            let Payload::Text(text) = &message.payload else { return None };
+            let value: Value = serde_json::from_str(text).unwrap();
+            (value["type"] == "LOAD").then(|| value["requestId"].clone())
+        });
+        load.expect("a LOAD among the messages sent")
+    }
+
+    /// The device's answer to the LOAD among `sent`, with `status`.
+    fn answer_with(sent: &[CastMessage], status: Value) -> CastMessage {
+        from_device(
+            "web-5",
+            MEDIA,
+            json!({ "type": "MEDIA_STATUS", "requestId": load_request(sent), "status": [status] }),
+        )
+    }
+
+    /// The device's answer to the LOAD among `sent`: its media session, 3,
+    /// in `state` at `time`.
+    fn answer(sent: &[CastMessage], state: &str, time: f64) -> CastMessage {
+        answer_with(sent, json!({ "mediaSessionId": 3, "playerState": state, "currentTime": time, "playbackRate": 1 }))
+    }
+
+    /// An answer of `kind` to the LOAD among `sent`, as LOAD_FAILED.
+    fn answer_of(sent: &[CastMessage], kind: &str) -> CastMessage {
+        from_device("web-5", MEDIA, json!({ "type": kind, "requestId": load_request(sent) }))
     }
 
     fn types(messages: &[CastMessage]) -> Vec<(String, String)> {
@@ -712,9 +780,18 @@ mod tests {
         let mut control = Control::new(now);
         control.open();
         control.load(media(), 0.0, now);
-        control.receive(&receiver_status("s-1", "web-5"), now);
-        control.receive(&media_status("PLAYING", 1.0), now);
+        let sent = control.receive(&receiver_status("s-1", "web-5"), now);
+        control.receive(&answer(&sent, "PLAYING", 1.0), now);
         control
+    }
+
+    /// A control whose media player runs, with a video loading on it that
+    /// was asked for paused.
+    fn loading_paused(now: Instant) -> (Control, Vec<CastMessage>) {
+        let mut control = Control::new(now);
+        control.receive(&receiver_status("s-1", "web-5"), now);
+        let sent = control.load(MediaInfo { autoplay: false, ..media() }, 0.0, now);
+        (control, sent)
     }
 
     #[test]
@@ -772,22 +849,139 @@ mod tests {
     fn the_end_of_the_video_a_load_replaced_is_not_taken_for_its_status() {
         let now = Instant::now();
         let mut control = playing(now);
-        control.load(media(), 0.0, now);
+        let sent = control.load(media(), 0.0, now);
         let interrupted = from_device(
             "web-5",
             MEDIA,
             json!({ "type": "MEDIA_STATUS", "status": [{ "mediaSessionId": 3, "playerState": "IDLE", "idleReason": "INTERRUPTED" }] }),
         );
-        let next = from_device(
-            "web-5",
-            MEDIA,
-            json!({ "type": "MEDIA_STATUS", "status": [{ "mediaSessionId": 4, "playerState": "PLAYING", "currentTime": 0.5 }] }),
-        );
 
         control.receive(&interrupted, now);
-        control.receive(&next, now);
+        control.receive(&answer_with(&sent, json!({ "mediaSessionId": 4, "playerState": "PLAYING", "currentTime": 0.5 })), now);
 
         assert_eq!(control.status().phase, Phase::Playing);
+    }
+
+    #[test]
+    fn the_replaced_video_ending_after_the_next_one_started_is_passed_over() {
+        let now = Instant::now();
+        let mut control = playing(now);
+        let sent = control.load(media(), 0.0, now);
+        control.receive(&answer_with(&sent, json!({ "mediaSessionId": 4, "playerState": "PLAYING", "currentTime": 0.5 })), now);
+
+        control.receive(&media_status("IDLE", 0.0), now);
+
+        assert_eq!(control.status().phase, Phase::Playing);
+    }
+
+    #[test]
+    fn of_two_loads_in_flight_the_second_is_the_one_playing() {
+        let now = Instant::now();
+        let mut control = playing(now);
+        let first = control.load(media(), 0.0, now);
+        let second = control.load(media(), 0.0, now);
+        let first_interrupted = from_device(
+            "web-5",
+            MEDIA,
+            json!({ "type": "MEDIA_STATUS", "requestId": 0, "status": [{ "mediaSessionId": 4, "playerState": "IDLE", "idleReason": "INTERRUPTED" }] }),
+        );
+
+        control.receive(&answer_with(&first, json!({ "mediaSessionId": 4, "playerState": "PLAYING" })), now);
+        control.receive(&first_interrupted, now);
+        control.receive(&answer_with(&second, json!({ "mediaSessionId": 5, "playerState": "PLAYING" })), now);
+
+        assert_eq!(control.status().phase, Phase::Playing);
+    }
+
+    #[test]
+    fn after_two_loads_in_flight_a_pause_goes_to_the_seconds_media_session() {
+        let now = Instant::now();
+        let mut control = playing(now);
+        let first = control.load(media(), 0.0, now);
+        let second = control.load(media(), 0.0, now);
+        control.receive(&answer_with(&first, json!({ "mediaSessionId": 4, "playerState": "PLAYING" })), now);
+        control.receive(&answer_with(&second, json!({ "mediaSessionId": 5, "playerState": "PLAYING" })), now);
+
+        let messages = control.pause(now);
+
+        let Payload::Text(text) = &messages[0].payload else { panic!("binary pause") };
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap()["mediaSessionId"], json!(5));
+    }
+
+    #[test]
+    fn an_earlier_load_failing_does_not_fail_the_one_in_flight() {
+        let now = Instant::now();
+        let mut control = playing(now);
+        let first = control.load(media(), 0.0, now);
+        control.load(media(), 0.0, now);
+
+        control.receive(&answer_of(&first, "LOAD_FAILED"), now);
+
+        assert_eq!(control.status().phase, Phase::Starting);
+    }
+
+    #[test]
+    fn an_earlier_load_cancelled_by_the_next_is_passed_over() {
+        let now = Instant::now();
+        let mut control = playing(now);
+        let first = control.load(media(), 0.0, now);
+        control.load(media(), 0.0, now);
+
+        control.receive(&answer_of(&first, "LOAD_CANCELLED"), now);
+
+        assert_eq!(control.status().phase, Phase::Starting);
+    }
+
+    #[test]
+    fn a_load_cancelled_by_someone_elses_ends_the_cast() {
+        let now = Instant::now();
+        let mut control = playing(now);
+        let sent = control.load(media(), 0.0, now);
+
+        control.receive(&answer_of(&sent, "LOAD_CANCELLED"), now);
+
+        assert_eq!(control.status().phase, Phase::Ended(Ended::Closed));
+    }
+
+    #[test]
+    fn a_load_asked_for_paused_tells_the_device_not_to_start() {
+        let now = Instant::now();
+
+        let (_, sent) = loading_paused(now);
+
+        let Payload::Text(text) = &sent[1].payload else { panic!("binary load") };
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap()["autoplay"], json!(false));
+    }
+
+    #[test]
+    fn a_load_asked_for_paused_that_arrives_paused_is_left_so() {
+        let now = Instant::now();
+        let (mut control, sent) = loading_paused(now);
+
+        let messages = control.receive(&answer(&sent, "PAUSED", 0.0), now);
+
+        assert_eq!((types(&messages), control.status().phase.clone()), (Vec::new(), Phase::Paused));
+    }
+
+    #[test]
+    fn a_load_asked_for_paused_that_the_device_starts_anyway_is_paused() {
+        let now = Instant::now();
+        let (mut control, sent) = loading_paused(now);
+
+        let messages = control.receive(&answer(&sent, "BUFFERING", 0.0), now);
+
+        assert_eq!(types(&messages), [("web-5".to_owned(), "PAUSE".to_owned())]);
+    }
+
+    #[test]
+    fn a_play_during_a_load_asked_for_paused_plays_once_it_arrives() {
+        let now = Instant::now();
+        let (mut control, sent) = loading_paused(now);
+        control.play(now);
+
+        let messages = control.receive(&answer(&sent, "PAUSED", 0.0), now);
+
+        assert_eq!(types(&messages), [("web-5".to_owned(), "PLAY".to_owned())]);
     }
 
     #[test]
@@ -810,10 +1004,10 @@ mod tests {
         let now = Instant::now();
         let mut control = Control::new(now);
         control.load(media(), 0.0, now);
-        control.receive(&receiver_status("s-1", "web-5"), now);
+        let sent = control.receive(&receiver_status("s-1", "web-5"), now);
         control.pause(now);
 
-        let messages = control.receive(&media_status("BUFFERING", 0.0), now);
+        let messages = control.receive(&answer(&sent, "BUFFERING", 0.0), now);
 
         assert_eq!(types(&messages), [("web-5".to_owned(), "PAUSE".to_owned())]);
     }
@@ -823,10 +1017,10 @@ mod tests {
         let now = Instant::now();
         let mut control = Control::new(now);
         control.load(media(), 0.0, now);
-        control.receive(&receiver_status("s-1", "web-5"), now);
+        let sent = control.receive(&receiver_status("s-1", "web-5"), now);
         control.seek(42.0, now);
 
-        let messages = control.receive(&media_status("BUFFERING", 0.0), now);
+        let messages = control.receive(&answer(&sent, "BUFFERING", 0.0), now);
 
         assert_eq!(types(&messages), [("web-5".to_owned(), "SEEK".to_owned())]);
     }
@@ -836,10 +1030,10 @@ mod tests {
         let now = Instant::now();
         let mut control = Control::new(now);
         control.load(media(), 0.0, now);
-        control.receive(&receiver_status("s-1", "web-5"), now);
+        let sent = control.receive(&receiver_status("s-1", "web-5"), now);
         control.seek(42.0, now);
 
-        control.receive(&media_status("BUFFERING", 0.0), now);
+        control.receive(&answer(&sent, "BUFFERING", 0.0), now);
 
         assert_eq!(control.status().position_at(now), 42.0);
     }
@@ -895,10 +1089,10 @@ mod tests {
         let now = Instant::now();
         let mut control = Control::new(now);
         control.load(media(), 0.0, now);
-        control.receive(&receiver_status("s-1", "web-5"), now);
+        let sent = control.receive(&receiver_status("s-1", "web-5"), now);
         control.stop_video();
 
-        let messages = control.receive(&media_status("BUFFERING", 0.0), now);
+        let messages = control.receive(&answer(&sent, "BUFFERING", 0.0), now);
 
         assert_eq!(types(&messages), [("web-5".to_owned(), "STOP".to_owned())]);
     }
@@ -1095,9 +1289,9 @@ mod tests {
     fn a_failed_load_is_reported_and_the_cast_goes_on() {
         let now = Instant::now();
         let mut control = playing(now);
-        let failed = from_device("web-5", MEDIA, json!({ "type": "LOAD_FAILED", "requestId": 5 }));
+        let sent = control.load(media(), 0.0, now);
 
-        control.receive(&failed, now);
+        control.receive(&answer_of(&sent, "LOAD_FAILED"), now);
 
         assert_eq!(
             control.status().phase,
@@ -1158,6 +1352,18 @@ mod tests {
     }
 
     #[test]
+    fn stopping_before_anything_loaded_leaves_a_running_media_player_alone() {
+        let now = Instant::now();
+        let mut control = Control::new(now);
+        control.open();
+        control.receive(&receiver_status("s-1", "web-5"), now);
+
+        let messages = control.end_cast();
+
+        assert_eq!(types(&messages), [("receiver-0".to_owned(), "CLOSE".to_owned())]);
+    }
+
+    #[test]
     fn a_launch_the_device_refuses_is_declined() {
         let now = Instant::now();
         let mut control = Control::new(now);
@@ -1190,8 +1396,12 @@ mod tests {
         let now = Instant::now();
         let mut control = Control::new(now);
         control.receive(&receiver_status("s-1", "web-5"), now);
-        control.load(media(), 0.0, now);
-        let refused = from_device("web-5", MEDIA, json!({ "type": "INVALID_REQUEST", "reason": "INVALID_PARAMS" }));
+        let sent = control.load(media(), 0.0, now);
+        let refused = from_device(
+            "web-5",
+            MEDIA,
+            json!({ "type": "INVALID_REQUEST", "requestId": load_request(&sent), "reason": "INVALID_PARAMS" }),
+        );
 
         control.receive(&refused, now);
 
@@ -1215,11 +1425,10 @@ mod tests {
         let now = Instant::now();
         let mut control = Control::new(now);
         control.receive(&receiver_status("s-1", "web-5"), now);
-        control.load(media(), 0.0, now);
-        let still_loading = from_device(
-            "web-5",
-            MEDIA,
-            json!({ "type": "MEDIA_STATUS", "status": [{ "mediaSessionId": 3, "playerState": "IDLE", "extendedStatus": { "playerState": "LOADING", "mediaSessionId": 3 } }] }),
+        let sent = control.load(media(), 0.0, now);
+        let still_loading = answer_with(
+            &sent,
+            json!({ "mediaSessionId": 3, "playerState": "IDLE", "extendedStatus": { "playerState": "LOADING", "mediaSessionId": 3 } }),
         );
         control.receive(&still_loading, now);
 
@@ -1243,8 +1452,8 @@ mod tests {
         let now = Instant::now();
         let mut control = Control::new(now);
         control.receive(&receiver_status("s-1", "web-5"), now);
-        control.load(media(), 0.0, now);
-        control.receive(&from_device("web-5", MEDIA, json!({ "type": "LOAD_FAILED", "requestId": 2 })), now);
+        let sent = control.load(media(), 0.0, now);
+        control.receive(&answer_of(&sent, "LOAD_FAILED"), now);
 
         control.heartbeat(now + Duration::from_secs(61));
 
@@ -1259,7 +1468,7 @@ mod tests {
         let now = Instant::now();
         let mut control = Control::new(now);
         control.receive(&receiver_status("s-1", "web-5"), now);
-        control.load(media(), 0.0, now);
+        let sent = control.load(media(), 0.0, now);
         let theirs_ending = from_device(
             "web-5",
             MEDIA,
@@ -1267,7 +1476,7 @@ mod tests {
         );
         control.receive(&theirs_ending, now);
 
-        control.receive(&media_status("PLAYING", 0.0), now);
+        control.receive(&answer(&sent, "PLAYING", 0.0), now);
 
         assert_eq!(control.status().phase, Phase::Playing);
     }

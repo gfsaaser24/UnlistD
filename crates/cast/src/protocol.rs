@@ -87,6 +87,9 @@ pub struct MediaInfo {
     pub duration: Option<f64>,
     /// The speed to play at, 1 being normal.
     pub rate: f64,
+    /// Whether the device starts playing once it has loaded, or waits
+    /// paused.
+    pub autoplay: bool,
     /// For HLS whose sound comes apart from the picture: how the audio
     /// segments are packed (`aac`, `ts`, `fmp4` …) and how the video ones
     /// are (`mpeg2_ts`, `fmp4`).
@@ -127,7 +130,7 @@ pub fn load(request_id: u32, media: &MediaInfo, start: f64) -> Value {
         "type": "LOAD",
         "requestId": request_id,
         "media": info,
-        "autoplay": true,
+        "autoplay": media.autoplay,
     });
     if media.stream_type == StreamType::Buffered && start > 0.0 {
         message["currentTime"] = json!(start);
@@ -163,6 +166,10 @@ pub fn set_playback_rate(request_id: u32, media_session_id: i64, rate: f64) -> V
 }
 
 /// A message from the device, by its `type`.
+///
+/// `request_id` is the `requestId` of the request a message answers. The
+/// device puts 0 on what it reports by itself, which it does for every
+/// media session, a replaced one included.
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(tag = "type")]
 pub enum Incoming {
@@ -182,25 +189,37 @@ pub enum Incoming {
     },
     #[serde(rename = "MEDIA_STATUS")]
     MediaStatus {
+        #[serde(default, rename = "requestId")]
+        request_id: Option<i64>,
         #[serde(default)]
         status: Vec<MediaStatus>,
     },
     #[serde(rename = "LOAD_FAILED")]
     LoadFailed {
+        #[serde(default, rename = "requestId")]
+        request_id: Option<i64>,
         #[serde(default, rename = "detailedErrorCode")]
         detailed_error_code: Option<i64>,
     },
+    /// A load another load replaced before it was done.
     #[serde(rename = "LOAD_CANCELLED")]
-    LoadCancelled,
+    LoadCancelled {
+        #[serde(default, rename = "requestId")]
+        request_id: Option<i64>,
+    },
     #[serde(rename = "INVALID_PLAYER_STATE")]
     InvalidPlayerState,
     #[serde(rename = "INVALID_REQUEST")]
     InvalidRequest {
+        #[serde(default, rename = "requestId")]
+        request_id: Option<i64>,
         #[serde(default)]
         reason: Option<String>,
     },
     #[serde(rename = "ERROR")]
     Error {
+        #[serde(default, rename = "requestId")]
+        request_id: Option<i64>,
         #[serde(default, rename = "detailedErrorCode")]
         detailed_error_code: Option<i64>,
         #[serde(default)]
@@ -319,6 +338,7 @@ mod tests {
             image: Some("https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg".to_owned()),
             duration: Some(19.0),
             rate: 1.0,
+            autoplay: true,
             hls_segments: Some(("aac".to_owned(), "mpeg2_ts".to_owned())),
         }
     }
@@ -369,6 +389,15 @@ mod tests {
         let message = load(1, &faster, 0.0);
 
         assert_eq!(message["playbackRate"], json!(1.5));
+    }
+
+    #[test]
+    fn a_load_asked_for_paused_waits_for_play() {
+        let paused = MediaInfo { autoplay: false, ..media() };
+
+        let message = load(1, &paused, 0.0);
+
+        assert_eq!(message["autoplay"], json!(false));
     }
 
     #[test]
@@ -423,6 +452,7 @@ mod tests {
         assert_eq!(
             incoming,
             Incoming::MediaStatus {
+                request_id: Some(0),
                 status: vec![MediaStatus {
                     media_session_id: 1,
                     player_state: Some(PlayerState::Playing),
@@ -440,7 +470,7 @@ mod tests {
     fn an_idle_status_says_why() {
         let text = r#"{"type":"MEDIA_STATUS","status":[{"mediaSessionId":1,"playerState":"IDLE","idleReason":"FINISHED"}]}"#;
 
-        let Ok(Incoming::MediaStatus { status }) = serde_json::from_str::<Incoming>(text) else {
+        let Ok(Incoming::MediaStatus { status, .. }) = serde_json::from_str::<Incoming>(text) else {
             panic!("not a media status: {text}");
         };
 

@@ -1,6 +1,6 @@
 //! HLS playlists as the relay hands them on: every address in them made to
-//! point back at the relay, and a master playlist written for the one
-//! picture and one sound that were chosen.
+//! point back at the relay, and a master playlist written for the pictures
+//! a device may choose from and the one sound that goes with them.
 
 /// Tags whose `URI` attribute names another resource (RFC 8216 and its
 /// low-latency additions). A line that is not a tag is an address as well.
@@ -46,32 +46,49 @@ pub fn rewrite(playlist: &str, base: &str, mut relay: impl FnMut(String) -> Stri
     out
 }
 
-/// A master playlist with one variant, `video`, and when the sound comes
-/// apart from the picture, one audio rendition, `audio`.
+/// A variant of a master playlist: a picture at one size, frame rate and
+/// codec.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Variant {
+    /// Its `#EXT-X-STREAM-INF` attribute list, as the master playlist has it
+    /// (`BANDWIDTH`, `CODECS`, `RESOLUTION` …).
+    pub attributes: String,
+    /// Its media playlist.
+    pub url: String,
+}
+
+/// A master playlist with `variants`, in their order, and when the sound
+/// comes apart from the picture, one audio rendition, `audio`, for all of
+/// them.
 ///
-/// `stream_inf` is the attribute list the variant had in the original master
-/// playlist. Its codecs, size, frame rate and bandwidth are kept; its audio,
-/// subtitle and caption groups are replaced, because only one rendition of
-/// sound and none of text comes along.
-pub fn master(stream_inf: &str, video: &str, audio: Option<&str>) -> String {
-    let mut attributes: Vec<String> = attribute_list(stream_inf)
-        .into_iter()
-        .filter(|(key, _)| !matches!(*key, "AUDIO" | "SUBTITLES" | "CLOSED-CAPTIONS") && !key.starts_with("YT-"))
-        .map(|(key, value)| format!("{key}={value}"))
-        .collect();
+/// Each variant keeps the codecs, size, frame rate and bandwidth it had in
+/// the original master playlist, which a device's player goes by to leave
+/// out what it cannot play. Its audio, subtitle and caption groups are
+/// replaced, because only one rendition of sound and none of text comes
+/// along.
+pub fn master(variants: &[Variant], audio: Option<&str>) -> String {
     let mut out = String::from("#EXTM3U\n#EXT-X-INDEPENDENT-SEGMENTS\n");
     if let Some(audio) = audio {
         out.push_str(&format!(
             "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"Default\",DEFAULT=YES,AUTOSELECT=YES,URI=\"{audio}\"\n"
         ));
-        attributes.push("AUDIO=\"audio\"".to_owned());
     }
-    if !attributes.iter().any(|attribute| attribute.starts_with("BANDWIDTH=")) {
-        // The one attribute a variant must have. Any figure will do for a
-        // playlist that offers nothing else to choose.
-        attributes.insert(0, "BANDWIDTH=5000000".to_owned());
+    for variant in variants {
+        let mut attributes: Vec<String> = attribute_list(&variant.attributes)
+            .into_iter()
+            .filter(|(key, _)| !matches!(*key, "AUDIO" | "SUBTITLES" | "CLOSED-CAPTIONS") && !key.starts_with("YT-"))
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect();
+        if audio.is_some() {
+            attributes.push("AUDIO=\"audio\"".to_owned());
+        }
+        if !attributes.iter().any(|attribute| attribute.starts_with("BANDWIDTH=")) {
+            // The one attribute a variant must have. Any figure will do for
+            // a variant nothing was known of.
+            attributes.insert(0, "BANDWIDTH=5000000".to_owned());
+        }
+        out.push_str(&format!("#EXT-X-STREAM-INF:{}\n{}\n", attributes.join(","), variant.url));
     }
-    out.push_str(&format!("#EXT-X-STREAM-INF:{}\n{video}\n", attributes.join(",")));
     out
 }
 
@@ -214,11 +231,15 @@ mod tests {
         assert_eq!(rewritten, "#EXTM3U\n#EXTINF:5,\n/t/0\n");
     }
 
+    fn variant(attributes: &str, url: &str) -> Variant {
+        Variant { attributes: attributes.to_owned(), url: url.to_owned() }
+    }
+
     #[test]
     fn the_master_keeps_the_variants_picture_and_pairs_it_with_one_sound() {
         let stream_inf = "#EXT-X-STREAM-INF:BANDWIDTH=4420000,CODECS=\"avc1.640028,mp4a.40.2\",RESOLUTION=1920x1080,FRAME-RATE=30,VIDEO-RANGE=SDR,YT-EXT-ABSOLUTE-LOUDNESS=-23.670,AUDIO=\"234\",SUBTITLES=\"vtt\",CLOSED-CAPTIONS=NONE";
 
-        let master = master(stream_inf, "https://v.example/v.m3u8", Some("https://v.example/a.m3u8"));
+        let master = master(&[variant(stream_inf, "https://v.example/v.m3u8")], Some("https://v.example/a.m3u8"));
 
         assert_eq!(
             master,
@@ -230,8 +251,28 @@ mod tests {
     }
 
     #[test]
+    fn the_master_offers_every_variant_in_order_with_the_one_sound() {
+        let variants = [
+            variant("BANDWIDTH=6321284,CODECS=\"avc1.64002A,mp4a.40.2\",RESOLUTION=1920x1080,FRAME-RATE=60,AUDIO=\"234\"", "1080p60.m3u8"),
+            variant("BANDWIDTH=4688074,CODECS=\"avc1.640028,mp4a.40.2\",RESOLUTION=1920x1080,FRAME-RATE=30,AUDIO=\"234\"", "1080p30.m3u8"),
+        ];
+
+        let master = master(&variants, Some("a.m3u8"));
+
+        assert_eq!(
+            master,
+            "#EXTM3U\n#EXT-X-INDEPENDENT-SEGMENTS\n\
+             #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"Default\",DEFAULT=YES,AUTOSELECT=YES,URI=\"a.m3u8\"\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=6321284,CODECS=\"avc1.64002A,mp4a.40.2\",RESOLUTION=1920x1080,FRAME-RATE=60,AUDIO=\"audio\"\n\
+             1080p60.m3u8\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=4688074,CODECS=\"avc1.640028,mp4a.40.2\",RESOLUTION=1920x1080,FRAME-RATE=30,AUDIO=\"audio\"\n\
+             1080p30.m3u8\n"
+        );
+    }
+
+    #[test]
     fn a_master_for_a_variant_with_its_own_sound_has_no_audio_rendition() {
-        let master = master("BANDWIDTH=1000,CODECS=\"avc1.4d401f,mp4a.40.2\"", "v.m3u8", None);
+        let master = master(&[variant("BANDWIDTH=1000,CODECS=\"avc1.4d401f,mp4a.40.2\"", "v.m3u8")], None);
 
         assert_eq!(
             master,
@@ -241,7 +282,7 @@ mod tests {
 
     #[test]
     fn a_variant_without_a_bandwidth_is_given_one() {
-        let master = master("RESOLUTION=1280x720", "v.m3u8", None);
+        let master = master(&[variant("RESOLUTION=1280x720", "v.m3u8")], None);
 
         assert!(master.contains("#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1280x720\n"), "{master}");
     }

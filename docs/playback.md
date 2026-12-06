@@ -115,8 +115,10 @@ the Cast menu, whether UnlistD may use private networks: allow it, or no
 device shows up and none can reach the relay (UnlistD says so when a device
 could not).
 
-Above 1080p YouTube offers VP9 only, which Chromecasts before the Ultra do not
-play; pick 1080p or lower in the player's settings for those.
+A cast plays in H.264, the one codec every Cast device plays, so at 1080p at
+most. The device is offered each H.264 quality up to the one set in the player
+and plays the best it can: a first- or second-generation Chromecast, for one,
+takes 1080p at 30 frames a second or 720p at 60.
 
 ### Chapters, queue and sleep timer
 

@@ -810,7 +810,7 @@ impl App {
         let title = elided(painter, &now.title, t::medium(13.0), title_color, text_width);
         // While casting, the line under the title says where it plays.
         let line = match &self.player.cast {
-            Some(remote) => format!("On {}", remote.device.name),
+            Some(remote) => format!("On {}", remote.device),
             None => now.channel_name.clone(),
         };
         let channel = elided(painter, &line, t::regular(11.0), t::dim_2(), text_width);

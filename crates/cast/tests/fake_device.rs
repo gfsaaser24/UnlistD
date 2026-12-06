@@ -11,6 +11,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use unlistd_cast::control::{Ended, Failure, Phase, Status};
+use unlistd_cast::hls::Variant;
 use unlistd_cast::protocol::{CONNECTION, DEFAULT_MEDIA_RECEIVER, HEARTBEAT, MEDIA, RECEIVER};
 use unlistd_cast::relay::Relay;
 use unlistd_cast::session::{Command, Session, Stream, Video};
@@ -101,6 +102,7 @@ async fn answer(message: &CastMessage, value: &Value, on_load: OnLoad, seen: &Mu
             OnLoad::Play => {
                 let url = value["media"]["contentId"].as_str().unwrap().to_owned();
                 seen.lock().unwrap().fetched = Some(http_get(&url).await);
+                let state = if value["autoplay"] == json!(false) { "PAUSED" } else { "PLAYING" };
                 vec![from(
                     "web-1",
                     MEDIA,
@@ -109,7 +111,7 @@ async fn answer(message: &CastMessage, value: &Value, on_load: OnLoad, seen: &Mu
                         "requestId": value["requestId"],
                         "status": [{
                             "mediaSessionId": 1,
-                            "playerState": "PLAYING",
+                            "playerState": state,
                             "currentTime": value["currentTime"],
                             "playbackRate": 1,
                             "media": { "duration": 212.0 },
@@ -144,12 +146,21 @@ async fn http_get(url: &str) -> String {
     answer
 }
 
+/// A video whose master playlist offers H.264 at 1080p60 and at 1080p30.
 fn video() -> Video {
+    let variant = |attributes: &str, name: &str| Variant {
+        attributes: attributes.to_owned(),
+        url: format!("https://manifest.googlevideo.com/api/manifest/hls_playlist/id/{name}/playlist/index.m3u8"),
+    };
+    let variants = vec![
+        variant("BANDWIDTH=6321284,CODECS=\"avc1.64002A,mp4a.40.2\",RESOLUTION=1920x1080,FRAME-RATE=60,AUDIO=\"234\"", "v60"),
+        variant("BANDWIDTH=4688074,CODECS=\"avc1.640028,mp4a.40.2\",RESOLUTION=1920x1080,FRAME-RATE=30,AUDIO=\"234\"", "v30"),
+    ];
     Video {
         stream: Stream {
-            video: "https://manifest.googlevideo.com/api/manifest/hls_playlist/id/v/playlist/index.m3u8".to_owned(),
+            video: variants[0].url.clone(),
             audio: Some("https://manifest.googlevideo.com/api/manifest/hls_playlist/id/a/playlist/index.m3u8".to_owned()),
-            variant: Some("BANDWIDTH=4420000,CODECS=\"avc1.640028,mp4a.40.2\",RESOLUTION=1920x1080,AUDIO=\"234\"".to_owned()),
+            variants,
             live: false,
         },
         title: "A video".to_owned(),
@@ -158,6 +169,7 @@ fn video() -> Video {
         start: 30.0,
         duration: Some(212.0),
         rate: 1.0,
+        paused: false,
     }
 }
 
@@ -204,6 +216,32 @@ async fn the_device_fetches_a_master_playlist_it_may_read_from_the_relay() {
     assert!(fetched.starts_with("HTTP/1.1 200 OK\r\n"), "{fetched}");
     assert!(fetched.contains("Access-Control-Allow-Origin: *\r\n"), "{fetched}");
     assert!(fetched.contains("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\""), "{fetched}");
+}
+
+#[tokio::test]
+async fn the_device_is_offered_every_variant_to_choose_from() {
+    let (address, seen) = device(OnLoad::Play).await;
+    let (session, _relay) = start(address);
+
+    session.send(Command::Load(Box::new(video())));
+    until(&session, |status| status.phase == Phase::Playing).await;
+
+    let fetched = seen.lock().unwrap().fetched.clone().unwrap_or_default();
+    assert!(fetched.contains("FRAME-RATE=60") && fetched.contains("FRAME-RATE=30"), "{fetched}");
+}
+
+#[tokio::test]
+async fn a_video_loaded_paused_starts_paused_on_the_device() {
+    let (address, seen) = device(OnLoad::Play).await;
+    let (session, _relay) = start(address);
+
+    session.send(Command::Load(Box::new(Video { paused: true, ..video() })));
+    let phase = until(&session, |status| status.phase == Phase::Paused).await;
+
+    assert_eq!(phase, Phase::Paused);
+    let messages = &seen.lock().unwrap().messages;
+    let load = messages.iter().find(|(_, value)| value["type"] == "LOAD").map(|(_, value)| value["autoplay"].clone());
+    assert_eq!(load, Some(json!(false)));
 }
 
 #[tokio::test]

@@ -1441,7 +1441,7 @@ impl Backend {
     }
 
     fn toggle_pause(&mut self) {
-        if let Some(cast) = &self.cast {
+        if let Some(cast) = &mut self.cast {
             cast.toggle_pause();
             return;
         }
@@ -1455,7 +1455,7 @@ impl Backend {
     }
 
     fn set_paused(&mut self, paused: bool) {
-        if let Some(cast) = &self.cast {
+        if let Some(cast) = &mut self.cast {
             cast.set_paused(paused);
             return;
         }
@@ -1470,7 +1470,7 @@ impl Backend {
 
     fn seek_to(&mut self, seconds: f64) {
         self.last_seek = Some(seconds);
-        if let Some(cast) = &self.cast {
+        if let Some(cast) = &mut self.cast {
             cast.seek_to(seconds);
             return;
         }
@@ -4677,6 +4677,13 @@ impl App {
     /// Start a video at a specific second, used by timestamped notes. `None`
     /// keeps the usual resume point.
     fn start_playback_at(&mut self, card: &VideoCard, at: Option<f64>) {
+        self.start_playback_with(card, at, true);
+    }
+
+    /// Start a video at `at`, or its usual resume point. `new_view` counts
+    /// it as watched once more; a video that moves to another player goes
+    /// on as the view it was.
+    fn start_playback_with(&mut self, card: &VideoCard, at: Option<f64>, new_view: bool) {
         if self.away_refuses(&card.id) {
             return;
         }
@@ -4709,7 +4716,9 @@ impl App {
         self.last_pos = start_at;
         self.watch_acc = 0.0;
         self.last_flush = Instant::now();
-        self.record_view(card, start_at);
+        if new_view {
+            self.record_view(card, start_at);
+        }
         self.load_probe = Some(LoadProbe {
             id: card.id.clone(),
             clicked_at: Instant::now(),

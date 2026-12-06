@@ -8,6 +8,7 @@
 //! each to [`Control`], and writes what it answers.
 
 use crate::control::{Control, Failure, Phase, Status};
+use crate::hls::Variant;
 use crate::protocol::{MediaInfo, StreamType};
 use crate::relay::{self, Entry, Published, Relay};
 use crate::tls;
@@ -65,6 +66,8 @@ pub struct Video {
     pub duration: Option<f64>,
     /// The speed to play at, 1 being normal.
     pub rate: f64,
+    /// Loaded paused: the user paused while its stream was being found.
+    pub paused: bool,
 }
 
 /// A stream the way the app's resolver hands it out.
@@ -74,9 +77,11 @@ pub struct Stream {
     pub video: String,
     /// The sound's HLS playlist, when it comes apart from the picture.
     pub audio: Option<String>,
-    /// The attributes `video` had in its master playlist (`BANDWIDTH`,
-    /// `CODECS`, `RESOLUTION` …), when it was picked from one.
-    pub variant: Option<String>,
+    /// When `video` was picked from a master playlist: the variants of it a
+    /// device may choose from, best first, all with the sound `audio` and
+    /// in one kind of segment. A device's player leaves out the ones past
+    /// what it decodes.
+    pub variants: Vec<Variant>,
     pub live: bool,
 }
 
@@ -323,6 +328,7 @@ fn publish_video(relay: &Relay, local: IpAddr, video: Video, served: &mut Option
         image: image_url,
         duration: video.duration.filter(|_| !video.stream.live),
         rate: video.rate,
+        autoplay: !video.paused,
         hls_segments,
     };
     Some((media, video.start))
@@ -346,19 +352,23 @@ struct Relayed {
 fn describe(stream: &Stream) -> Option<Relayed> {
     const HLS: &str = "application/x-mpegurl";
     let hls = |entry, hls_segments| Relayed { entry, extension: "m3u8", content_type: HLS, hls_segments };
-    if let Some(variant) = &stream.variant {
-        let master = crate::hls::master(variant, &stream.video, stream.audio.as_deref());
+    if !stream.variants.is_empty() {
+        let master = crate::hls::master(&stream.variants, stream.audio.as_deref());
         // The device's HLS player assumes MPEG-TS unless told. YouTube's
         // H.264 variants are MPEG-TS, its VP9 and AV1 ones fragmented MP4,
         // and its sound renditions packed AAC with an ID3 time stamp.
-        let video = if variant.contains("avc1") { "mpeg2_ts" } else { "fmp4" };
+        let h264 = stream.variants.iter().all(|variant| variant.attributes.contains("avc1"));
+        let video = if h264 { "mpeg2_ts" } else { "fmp4" };
         let segments = stream.audio.is_some().then(|| ("aac".to_owned(), video.to_owned()));
         return Some(hls(Entry::Playlist(master), segments));
     }
     match (&stream.audio, is_hls(&stream.video)) {
         // Two playlists with nothing known of them: a master with the least
         // a variant has to say keeps the sound with the picture.
-        (Some(audio), true) => Some(hls(Entry::Playlist(crate::hls::master("", &stream.video, Some(audio))), None)),
+        (Some(audio), true) => {
+            let video = Variant { attributes: String::new(), url: stream.video.clone() };
+            Some(hls(Entry::Playlist(crate::hls::master(&[video], Some(audio))), None))
+        }
         (Some(_), false) => None,
         (None, true) => Some(hls(Entry::Upstream(stream.video.clone()), None)),
         (None, false) => Some(Relayed {
@@ -440,13 +450,34 @@ impl Drop for AbortOnDrop {
 mod tests {
     use super::*;
 
+    /// A stream whose `video` was picked from a master playlist where it
+    /// had `variant` for attributes, the one variant offered.
     fn stream(variant: Option<&str>, video: &str, audio: Option<&str>) -> Stream {
+        let offered = variant.map(|attributes| Variant { attributes: attributes.to_owned(), url: video.to_owned() });
         Stream {
             video: video.to_owned(),
             audio: audio.map(str::to_owned),
-            variant: variant.map(str::to_owned),
+            variants: offered.into_iter().collect(),
             live: false,
         }
+    }
+
+    #[test]
+    fn a_ladder_of_h264_variants_is_offered_whole_in_mpeg_ts() {
+        let variant = |attributes: &str, url: &str| Variant { attributes: attributes.to_owned(), url: url.to_owned() };
+        let ladder = Stream {
+            variants: vec![
+                variant("BANDWIDTH=6321284,CODECS=\"avc1.64002A,mp4a.40.2\",RESOLUTION=1920x1080,FRAME-RATE=60", "https://v.example/1080p60.m3u8"),
+                variant("BANDWIDTH=4688074,CODECS=\"avc1.640028,mp4a.40.2\",RESOLUTION=1920x1080,FRAME-RATE=30", "https://v.example/1080p30.m3u8"),
+            ],
+            ..stream(None, "https://v.example/1080p60.m3u8", Some("https://v.example/a.m3u8"))
+        };
+
+        let relayed = described(&ladder);
+
+        let Entry::Playlist(master) = &relayed.entry else { panic!("relayed as one playlist: {relayed:?}") };
+        assert!(master.contains("/1080p60.m3u8") && master.contains("/1080p30.m3u8"), "{master}");
+        assert_eq!(relayed.hls_segments, Some(("aac".to_owned(), "mpeg2_ts".to_owned())));
     }
 
     #[test]

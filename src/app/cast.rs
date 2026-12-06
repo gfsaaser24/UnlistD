@@ -55,15 +55,21 @@ pub(super) struct CastState {
 /// The video on a cast device, as `Backend` keeps it.
 pub(super) struct Remote {
     session: Session,
-    pub(super) device: Device,
+    /// The device's name, as its owner gave it.
+    pub(super) device: String,
     pub(super) now: Option<crate::embed::NowPlaying>,
     /// The session's status, read once a frame once it takes in every
     /// command sent; until then what the last command made of it.
     status: Status,
     /// A video was begun and its stream is still being found. The status
     /// meanwhile is the video before's, which this one must not take for
-    /// its own, ended or stopped.
+    /// its own, ended or stopped; and the device still has the video
+    /// before, so a pause or a seek waits for this one's load.
     awaiting_load: bool,
+    /// Paused, as asked while the video starts: sent with its load when its
+    /// stream was still being found, and shown until the device says how
+    /// the video stands.
+    start_paused: bool,
     /// The volume the app last asked for, and when.
     asked_volume: Option<(i32, Instant)>,
     /// A volume asked for and not sent yet, and when one was last sent.
@@ -74,7 +80,7 @@ pub(super) struct Remote {
 }
 
 impl Remote {
-    fn new(session: Session, device: Device) -> Self {
+    fn new(session: Session, device: String) -> Self {
         let status = session.status();
         Self {
             session,
@@ -82,6 +88,7 @@ impl Remote {
             now: None,
             status,
             awaiting_load: false,
+            start_paused: false,
             asked_volume: None,
             unsent_volume: None,
             volume_sent: None,
@@ -94,9 +101,18 @@ impl Remote {
         crate::embed::Snapshot {
             position: self.status.position_at(Instant::now()),
             duration: self.status.duration.unwrap_or(0.0),
-            paused: *phase == Phase::Paused,
+            paused: self.is_paused(),
             ended: *phase == Phase::Finished,
             started: matches!(phase, Phase::Buffering | Phase::Playing | Phase::Paused | Phase::Finished),
+        }
+    }
+
+    /// Paused on the device, or asked to be while the video starts.
+    fn is_paused(&self) -> bool {
+        match self.status.phase {
+            Phase::Paused => true,
+            Phase::Starting => self.start_paused,
+            _ => false,
         }
     }
 
@@ -113,19 +129,21 @@ impl Remote {
         self.status.muted
     }
 
-    /// A new video, whose stream is still to be found.
+    /// A new video, whose stream is still to be found. It plays once loaded,
+    /// unless paused before.
     pub(super) fn begin(&mut self, now: crate::embed::NowPlaying) {
         self.status.duration = (now.duration_hint > 0).then_some(now.duration_hint as f64);
         self.now = Some(now);
         self.recoveries = 0;
-        self.await_load();
+        self.start_paused = false;
+        self.await_load(0.0);
     }
 
-    /// Shows the video as starting until its load is sent.
-    fn await_load(&mut self) {
+    /// Shows the video as starting from `position` until its load is sent.
+    fn await_load(&mut self, position: f64) {
         self.awaiting_load = true;
         self.status.phase = Phase::Starting;
-        self.status.position = 0.0;
+        self.status.position = position;
         self.status.at = Instant::now();
     }
 
@@ -137,6 +155,10 @@ impl Remote {
         let status = self.session.status();
         if status.is_over() || (self.session.is_settled() && !self.awaiting_load) {
             self.status = status;
+            // The device has said how the video stands.
+            if self.status.phase != Phase::Starting {
+                self.start_paused = false;
+            }
         }
         if self.volume_sent.is_none_or(|sent| sent.elapsed() >= VOLUME_EVERY) {
             if let Some(volume) = self.unsent_volume.take() {
@@ -147,15 +169,26 @@ impl Remote {
 
     /// Plays a resolved stream on the device from `start`, at `rate`.
     pub(super) fn load(&mut self, stream: &Resolved, start: f64, rate: f64) {
-        let Some(now) = &self.now else {
+        let Some(video) = self.video(stream, start, rate) else {
             return;
         };
         self.awaiting_load = false;
-        let video = Video {
+        self.status.phase = Phase::Starting;
+        self.status.position = start;
+        self.status.at = Instant::now();
+        self.status.duration = video.duration;
+        self.session.send(Command::Load(Box::new(video)));
+    }
+
+    /// What the device is to load for the current video, from `start`, at
+    /// `rate`: paused, when the user paused while it started.
+    fn video(&self, stream: &Resolved, start: f64, rate: f64) -> Option<Video> {
+        let now = self.now.as_ref()?;
+        Some(Video {
             stream: unlistd_cast::session::Stream {
                 video: stream.video.clone(),
                 audio: stream.audio.clone(),
-                variant: stream.variant.clone(),
+                variants: stream.cast_variants.clone(),
                 live: stream.live,
             },
             title: now.title.clone(),
@@ -164,23 +197,33 @@ impl Remote {
             start,
             duration: (now.duration_hint > 0).then_some(now.duration_hint as f64),
             rate,
-        };
-        self.status.phase = Phase::Starting;
-        self.status.position = start;
-        self.status.at = Instant::now();
-        self.status.duration = video.duration;
-        self.session.send(Command::Load(Box::new(video)));
+            paused: self.start_paused,
+        })
     }
 
-    pub(super) fn toggle_pause(&self) {
-        self.set_paused(self.status.phase != Phase::Paused);
+    pub(super) fn toggle_pause(&mut self) {
+        self.set_paused(!self.is_paused());
     }
 
-    pub(super) fn set_paused(&self, paused: bool) {
-        self.session.send(if paused { Command::Pause } else { Command::Play });
+    /// Pauses or plays. A video whose stream is still being found takes it
+    /// with its load.
+    pub(super) fn set_paused(&mut self, paused: bool) {
+        if self.status.phase == Phase::Starting {
+            self.start_paused = paused;
+        }
+        if !self.awaiting_load {
+            self.session.send(if paused { Command::Pause } else { Command::Play });
+        }
     }
 
-    pub(super) fn seek_to(&self, seconds: f64) {
+    /// Seeks. A video whose stream is still being found starts there
+    /// instead: the app hands its load the place sought.
+    pub(super) fn seek_to(&mut self, seconds: f64) {
+        if self.awaiting_load {
+            self.status.position = seconds.max(0.0);
+            self.status.at = Instant::now();
+            return;
+        }
         self.session.send(Command::Seek(seconds));
     }
 
@@ -288,7 +331,7 @@ impl App {
             return;
         };
         remote.refresh();
-        let device = remote.device.name.clone();
+        let device = remote.device.clone();
         let playing = remote.now.as_ref().map(|now| now.video_id.clone());
         let recoverable = remote.recoveries < RECOVERIES;
         let position = remote.status.position_at(Instant::now());
@@ -309,9 +352,11 @@ impl App {
             Phase::Failed(Failure::BrokeOff(_))
                 if recoverable && playing.as_deref().and_then(|id| self.find_card(id)).is_some() =>
             {
+                // Where it broke off stays shown, and goes into history
+                // should the video not be found again.
                 if let Some(remote) = &mut self.player.cast {
                     remote.recoveries += 1;
-                    remote.await_load();
+                    remote.await_load(position);
                 }
                 self.recover_stall(position, false);
             }
@@ -367,14 +412,16 @@ impl App {
         let ctx = self.ctx.clone();
         let session = Session::start(self.rt.handle(), device.address, relay, move || ctx.request_repaint());
         self.toast(format!("Casting to {}", device.name));
-        self.player.cast = Some(Remote::new(session, device));
+        self.player.cast = Some(Remote::new(session, device.name));
         self.cast.discovery = None;
 
         let Some(card) = video.and_then(|id| self.find_card(&id)) else {
             return;
         };
         let at = playing.is_some().then_some(resume.position).filter(|position| *position > 0.0);
-        self.start_playback_at(&card, at);
+        // A video that moves from this computer goes on as the view it was;
+        // one started from its page is a new one.
+        self.start_playback_with(&card, at, playing.is_none());
     }
 
     /// Ends the cast. The video stays on its page, ready to play here from
@@ -405,7 +452,7 @@ impl App {
     pub(super) fn cast_button(&mut self, ui: &mut Ui) {
         let icon = if self.player.is_casting() { t::Icon::Casting } else { t::Icon::Cast };
         let hint = match &self.player.cast {
-            Some(remote) => format!("Casting to {}", remote.device.name),
+            Some(remote) => format!("Casting to {}", remote.device),
             None => "Cast to a device".to_owned(),
         };
         let response = t::player_icon_button(ui, icon, 34.0).hint(hint);
@@ -417,7 +464,7 @@ impl App {
     /// controls: the separate mpv window, or a cast still starting.
     pub(super) fn cast_page_button(&mut self, ui: &mut Ui) {
         let label = match &self.player.cast {
-            Some(remote) => format!("On {}", remote.device.name),
+            Some(remote) => format!("On {}", remote.device),
             None => "Cast".to_owned(),
         };
         let response = t::quiet_button(ui, &label).hint("Play on a device on this network");
@@ -442,7 +489,7 @@ impl App {
             ui.spacing_mut().item_spacing.y = t::SPACE_1;
             if let Some(remote) = &self.player.cast {
                 ui.label(RichText::new("Casting").font(t::semibold(14.0)).color(t::text()));
-                ui.label(RichText::new(&remote.device.name).font(t::medium(13.0)).color(t::text()));
+                ui.label(RichText::new(&remote.device).font(t::medium(13.0)).color(t::text()));
                 ui.label(RichText::new(phase_line(&remote.status.phase)).size(12.0).color(t::dim()));
                 ui.add_space(2.0);
                 if t::menu_item(ui, "Stop casting").clicked() {
@@ -554,7 +601,7 @@ impl App {
         ui.painter().text(
             egui::pos2(center.x, center.y + 8.0),
             Align2::CENTER_CENTER,
-            format!("Casting to {}", remote.device.name),
+            format!("Casting to {}", remote.device),
             t::semibold(16.0),
             t::ON_MEDIA,
         );
@@ -590,5 +637,99 @@ mod tests {
             ended_message("Living Room TV", Ended::Lost),
             Some("Lost the connection to Living Room TV".to_owned())
         );
+    }
+
+    /// A remote whose session never runs: its runtime is never driven, so
+    /// what the remote sends stays in the session's queue, unhandled.
+    fn remote(runtime: &tokio::runtime::Runtime) -> Remote {
+        let relay = Arc::new(Relay::start(runtime.handle(), "test").unwrap());
+        let nowhere = std::net::SocketAddr::from(([127, 0, 0, 1], 9));
+        Remote::new(Session::start(runtime.handle(), nowhere, relay, || {}), "Living Room TV".to_owned())
+    }
+
+    fn idle_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+    }
+
+    fn zoo() -> crate::embed::NowPlaying {
+        crate::embed::NowPlaying {
+            video_id: "jNQXAC9IVRw".to_owned(),
+            title: "Me at the zoo".to_owned(),
+            channel_id: "UC4QobU6STFB0P71PMvOGN5A".to_owned(),
+            channel_name: "jawed".to_owned(),
+            duration_hint: 19,
+        }
+    }
+
+    fn found() -> Resolved {
+        Resolved {
+            video: "https://manifest.googlevideo.com/api/manifest/hls_playlist/v/index.m3u8".to_owned(),
+            audio: None,
+            cast_variants: Vec::new(),
+            live: false,
+            at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn a_pause_while_the_stream_is_found_waits_for_the_videos_load() {
+        let runtime = idle_runtime();
+        let mut remote = remote(&runtime);
+        remote.begin(zoo());
+
+        remote.set_paused(true);
+
+        // Nothing reached the video the device still has.
+        assert!(remote.session.is_settled());
+        assert!(remote.snapshot().paused);
+        assert!(remote.video(&found(), 0.0, 1.0).is_some_and(|video| video.paused));
+    }
+
+    #[test]
+    fn play_while_the_stream_is_found_takes_the_pause_back() {
+        let runtime = idle_runtime();
+        let mut remote = remote(&runtime);
+        remote.begin(zoo());
+        remote.toggle_pause();
+
+        remote.toggle_pause();
+
+        assert!(remote.video(&found(), 0.0, 1.0).is_some_and(|video| !video.paused));
+    }
+
+    #[test]
+    fn the_next_video_plays_though_the_one_before_was_paused_while_starting() {
+        let runtime = idle_runtime();
+        let mut remote = remote(&runtime);
+        remote.begin(zoo());
+        remote.set_paused(true);
+
+        remote.begin(zoo());
+
+        assert!(remote.video(&found(), 0.0, 1.0).is_some_and(|video| !video.paused));
+    }
+
+    #[test]
+    fn a_seek_while_the_stream_is_found_shows_where_the_video_will_start() {
+        let runtime = idle_runtime();
+        let mut remote = remote(&runtime);
+        remote.begin(zoo());
+
+        remote.seek_to(42.0);
+
+        assert!(remote.session.is_settled());
+        assert_eq!(remote.snapshot().position, 42.0);
+    }
+
+    #[test]
+    fn a_pause_while_the_device_loads_shows_at_once() {
+        let runtime = idle_runtime();
+        let mut remote = remote(&runtime);
+        remote.begin(zoo());
+        remote.load(&found(), 0.0, 1.0);
+
+        remote.set_paused(true);
+
+        assert!(remote.snapshot().paused);
     }
 }
