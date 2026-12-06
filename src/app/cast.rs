@@ -419,9 +419,9 @@ impl App {
             return;
         };
         let at = playing.is_some().then_some(resume.position).filter(|position| *position > 0.0);
-        // A video that moves from this computer goes on as the view it was;
-        // one started from its page is a new one.
-        self.start_playback_with(&card, at, playing.is_none());
+        // A video that moves from this computer goes on as the view it was,
+        // paused if it was paused; one started from its page is a new one.
+        self.start_playback_with(&card, at, playing.is_none(), playing.is_some() && resume.paused);
     }
 
     /// Ends the cast. The video stays on its page, ready to play here from

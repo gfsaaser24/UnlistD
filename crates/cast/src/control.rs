@@ -542,11 +542,14 @@ impl Control {
         vec![message(transport, CONNECTION, &protocol::connect())]
     }
 
-    /// The load in flight failed, for `failure`.
+    /// The load in flight failed, for `failure`. One the app stopped while
+    /// it loaded stays stopped, as asked: its failure says nothing more.
     fn fail_load(&mut self, failure: Failure) {
         self.loading = false;
         self.load_asked = None;
-        self.status.phase = Phase::Failed(failure);
+        if !std::mem::take(&mut self.stop_on_arrival) {
+            self.status.phase = Phase::Failed(failure);
+        }
     }
 
     /// Takes in a media status. Each carries only what changed since the
@@ -1065,6 +1068,20 @@ mod tests {
             control.status().phase,
             Phase::Failed(Failure::Refused("the device could not load the video".to_owned()))
         );
+    }
+
+    #[test]
+    fn a_video_stopped_while_it_loads_stays_stopped_when_its_load_fails() {
+        let now = Instant::now();
+        let mut control = Control::new(now);
+        control.receive(&receiver_status("s-1", "web-5"), now);
+        let sent = control.load(media(), 0.0, now);
+        control.receive(&still_loading_answer(&sent), now);
+        control.stop_video();
+
+        control.receive(&answer_of(&sent, "LOAD_FAILED"), now);
+
+        assert_eq!(control.status().phase, Phase::Idle);
     }
 
     #[test]

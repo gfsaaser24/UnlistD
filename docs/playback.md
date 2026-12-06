@@ -119,8 +119,10 @@ A cast plays in H.264, the one codec every Cast device plays. The device is
 offered each H.264 quality up to the one set in the player and plays the best
 it can: a first- or second-generation Chromecast, for one, takes 1080p at 30
 frames a second or 720p at 60. YouTube's H.264 stops at 1080p, so a cast does
-too, however high the player is set. A video with no H.264 at all is cast in
-the quality this computer would play, which an older Chromecast may not play.
+too, however high the player is set. When a video has no H.264 within the
+quality set that goes with the soundtrack picked for it, it is cast in the
+quality this computer would play instead, which an older Chromecast may not
+play.
 
 ### Chapters, queue and sleep timer
 

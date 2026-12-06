@@ -4677,13 +4677,13 @@ impl App {
     /// Start a video at a specific second, used by timestamped notes. `None`
     /// keeps the usual resume point.
     fn start_playback_at(&mut self, card: &VideoCard, at: Option<f64>) {
-        self.start_playback_with(card, at, true);
+        self.start_playback_with(card, at, true, false);
     }
 
     /// Start a video at `at`, or its usual resume point. `new_view` counts
     /// it as watched once more; a video that moves to another player goes
-    /// on as the view it was.
-    fn start_playback_with(&mut self, card: &VideoCard, at: Option<f64>, new_view: bool) {
+    /// on as the view it was, and `paused` when it was paused there.
+    fn start_playback_with(&mut self, card: &VideoCard, at: Option<f64>, new_view: bool, paused: bool) {
         if self.away_refuses(&card.id) {
             return;
         }
@@ -4710,6 +4710,10 @@ impl App {
             self.attempted = Some(card.id.clone());
             self.toast(err);
             return;
+        }
+        // Before the stream loads, so that it loads paused.
+        if paused {
+            self.player.set_paused(true);
         }
 
         self.attempted = Some(card.id.clone());
