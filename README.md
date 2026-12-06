@@ -63,6 +63,7 @@ you are on nobody's list.
 | **Podcasts** | A search that finds only podcasts, the ones you follow kept apart from subscriptions, and their newest episodes. |
 | **Watching** | Chapters, a next-part button, comments, Up next, a sleep timer, and quality up to 2160p. |
 | **Keep playing** | Leave the page and the video carries on: a mini player in the corner, its own window that can stay on top, or sound only. |
+| **Cast** | Play a video on a Chromecast or a TV with Google Cast on your network. The player turns into its remote: play, pause, seek, volume, speed and quality. |
 | **SponsorBlock** | Skips sponsor segments by default, without telling the service which video you are watching. |
 | **Saved, playlists, queue** | A save button on every video, local playlists with watched progress, and a queue that survives a restart. |
 | **Notes** | A Markdown note and tags for any video, gathered on one page. |
@@ -118,6 +119,8 @@ everything that leaves your machine:
 | **SponsorBlock** | Four characters of a hash of the video ID and the category names. Never the ID itself. | Until you turn it off |
 | **An AI provider** | The caption text, title and channel of a video you ask it to summarize. | Only after you enable it and add a key |
 | **Your sync target** | The library snapshot, written into your own cloud folder, WebDAV server or rclone remote. | While sync is on. Until you have saved a sync setting of your own, each launch looks for the folders of cloud clients on the machine, and if it finds exactly one provider it turns sync on for it. Saving **Off** in Settings ends that |
+| **Your network** | An mDNS question, "which Google Cast devices are here?". | While the Cast menu is open, and half a minute after |
+| **The device you cast to** | The title, the channel name, and where on this computer to fetch the video and its thumbnail. The device fetches both from UnlistD, never from YouTube. | Only while you cast |
 
 Signing in to YouTube is optional. It is the one place a web view is used
 (Google's own sign-in page), and while you are signed in, the requests that

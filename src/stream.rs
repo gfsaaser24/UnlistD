@@ -48,6 +48,10 @@ const STREAMLINK_LIMIT: Duration = Duration::from_secs(8);
 pub struct Resolved {
     pub video: String,
     pub audio: Option<String>,
+    /// The attributes `video` had in its master playlist (`BANDWIDTH`,
+    /// `CODECS`, `RESOLUTION` …), when it was picked from one. A cast device
+    /// is handed a master playlist with this one variant in it.
+    pub variant: Option<String>,
     /// The video is on air right now. The player response says so; without
     /// one, this is what the caller knew. Cards from history, the saved list
     /// and the queue cannot say, so the app learns it here.
@@ -167,7 +171,7 @@ fn client() -> &'static reqwest::Client {
     })
 }
 
-const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+pub(crate) const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 
 /// YouTube's player API now treats a missing visitor context as a bot. The
 /// value is public per-session data, not a credential; fetching it once and
@@ -269,6 +273,7 @@ async fn resolve_with(
         return Ok(Resolved {
             video,
             audio: None,
+            variant: None,
             // Streamlink was asked only because the video is live.
             live: true,
             at: Instant::now(),
@@ -553,12 +558,14 @@ fn resolved_from_playlist(master: &str, playlist: &str, max_height: u32) -> Reso
     let audio = picked
         .as_ref()
         .and_then(|variant| pick_audio(master, playlist, variant.audio_group.as_deref()));
-    let video = picked
-        .map(|variant| variant.url)
-        .unwrap_or_else(|| master.to_string());
+    let (video, variant) = match picked {
+        Some(picked) => (picked.url, Some(picked.attributes)),
+        None => (master.to_string(), None),
+    };
     Resolved {
         video,
         audio,
+        variant,
         live: false,
         at: Instant::now(),
     }
@@ -866,6 +873,8 @@ async fn http_text(url: &str) -> Result<String, String> {
 struct Variant {
     url: String,
     audio_group: Option<String>,
+    /// Its `#EXT-X-STREAM-INF` attribute list, as the master has it.
+    attributes: String,
 }
 
 /// Where a variant stands among those at or below the height cap. The
@@ -943,6 +952,7 @@ fn pick_variant(master: &str, playlist: &str, max_height: u32) -> Option<Variant
                 Variant {
                     url: absolute(master, uri),
                     audio_group,
+                    attributes: line.trim_start_matches("#EXT-X-STREAM-INF:").to_string(),
                 },
             ));
         }
@@ -1037,6 +1047,7 @@ fn parse_output(stdout: &str) -> Result<Resolved, String> {
     Ok(Resolved {
         video: video.to_string(),
         audio: audio.map(str::to_string),
+        variant: None,
         live: false,
         at: Instant::now(),
     })
@@ -1208,6 +1219,13 @@ https://host/1080/index.m3u8
             resolved.audio.as_deref(),
             Some("https://fixture.invalid/audio/234/index.m3u8")
         );
+    }
+
+    #[test]
+    fn the_picked_variant_keeps_its_attributes_for_a_cast_device() {
+        let resolved = resolved_from_playlist(MASTER, HLS_FIXTURE, 1080);
+
+        assert_eq!(resolved.variant.as_deref(), Some("BANDWIDTH=4688074,RESOLUTION=1920x1080,AUDIO=\"234\""));
     }
 
     #[test]
@@ -1682,6 +1700,7 @@ https://host/avc1-1440p30/index.m3u8
             Resolved {
                 video: "https://v".into(),
                 audio: None,
+                variant: None,
                 live: false,
                 at: Instant::now(),
             },

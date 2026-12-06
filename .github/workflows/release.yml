@@ -102,6 +102,8 @@ jobs:
             <key>CFBundleIconFile</key><string>AppIcon</string>
             <key>LSMinimumSystemVersion</key><string>11.0</string>
             <key>NSHighResolutionCapable</key><true/>
+            <key>NSLocalNetworkUsageDescription</key><string>UnlistD looks for Chromecasts and TVs on your network to cast videos to them.</string>
+            <key>NSBonjourServices</key><array><string>_googlecast._tcp</string></array>
           </dict>
           </plist>
           PLIST

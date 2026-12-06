@@ -164,11 +164,15 @@ published release, and new versions have to be installed by hand.
 src/main.rs    window bootstrap, and mending PATH before anything starts
 src/app.rs     the egui interface: routing, views, async message pump
 src/app/away.rs the mini player, the pop-out window and Now playing
+src/app/cast.rs the Cast button and menu, and the player as a cast device's remote
 src/pip.rs     where a playing video's picture goes away from its page
 src/theme.rs   palette and appearances, type, buttons, painted icons, formatters
 src/embed.rs   libmpv instance, OpenGL FBO renderer, egui paint callback
 src/player.rs  separate mpv process, IPC commands and playback snapshots
 src/stream.rs  InnerTube/yt-dlp stream resolution, memory cache, deduplicated prefetch
+crates/cast    casting: Cast device discovery (mDNS), the Cast v2 protocol, and
+               the relay the device fetches HLS from; tested on Linux against a
+               pretend device
 crates/youtube direct YouTube client: search, watch pages and comments,
                channels, feeds, playlists, podcasts, captions, chapters and
                next-part matching; the signed-in session, the account's

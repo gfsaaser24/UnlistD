@@ -86,7 +86,8 @@ pub enum Picture {
 pub struct Situation {
     /// A video is the playing video, loading or not.
     pub playing: bool,
-    /// The "Separate MPV window" mode, whose own window shows the picture.
+    /// The picture is not the app's to show: the "Separate MPV window" mode
+    /// has a window of its own, and a cast device its screen.
     pub external: bool,
     /// The playing video's page is shown, or a card is flying to or from it.
     pub page_shown: bool,

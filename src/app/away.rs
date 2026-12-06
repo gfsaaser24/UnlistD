@@ -220,7 +220,7 @@ impl App {
     pub(super) fn picture(&self) -> Picture {
         pip::place(pip::Situation {
             playing: self.player.is_active(),
-            external: self.player.is_external(),
+            external: self.player.is_external() || self.player.is_casting(),
             page_shown: self.page_shown(),
             detached: self.away.detached,
             away: self.away.picture,
@@ -282,7 +282,7 @@ impl App {
             Action::TogglePause => self.player.toggle_pause(),
             Action::SeekTo(seconds) => self.player.seek_to(seconds),
             Action::SeekBy(delta) => self.seek_by(delta),
-            Action::ToggleMute => self.set_muted(!self.player.muted),
+            Action::ToggleMute => self.set_muted(!self.player.is_muted()),
             Action::Volume(volume) => self.set_volume(volume),
             Action::OpenPage => {
                 if let Some(id) = self.player.now().map(|now| now.video_id.clone()) {
@@ -808,7 +808,12 @@ impl App {
         let text_width = (text_right - text_left).max(0.0);
         let title_color = if snapshot.paused && !hovered { t::dim() } else { t::text() };
         let title = elided(painter, &now.title, t::medium(13.0), title_color, text_width);
-        let channel = elided(painter, &now.channel_name, t::regular(11.0), t::dim_2(), text_width);
+        // While casting, the line under the title says where it plays.
+        let line = match &self.player.cast {
+            Some(remote) => format!("On {}", remote.device.name),
+            None => now.channel_name.clone(),
+        };
+        let channel = elided(painter, &line, t::regular(11.0), t::dim_2(), text_width);
         let gap = 3.0;
         let block = title.size().y + gap + channel.size().y;
         let top = rect.center().y - block * 0.5;
