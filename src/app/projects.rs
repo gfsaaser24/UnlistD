@@ -14,6 +14,8 @@ pub(super) struct Projects {
     names: Option<Arc<Vec<(String, String)>>>,
     memberships: HashMap<String, Arc<Vec<(String, String)>>>,
     details: Option<(String, Arc<ProjectDetails>)>,
+    /// The new project name typed in the save menu.
+    menu_name: String,
 }
 
 #[derive(Default)]
@@ -460,6 +462,103 @@ impl App {
         self.projects.watch_project.clone()
     }
 
+    /// The Projects part of the watch page's save menu: each project with Add
+    /// or Remove for this video, and a field that makes a new one with the
+    /// video in it. The list scrolls past a few rows so the playlists under
+    /// it keep their room.
+    pub(super) fn project_picker_panel(&mut self, ui: &mut Ui, card: &VideoCard, compact: bool) {
+        if !compact {
+            ui.label(RichText::new("Projects").font(t::semibold(13.0)));
+        }
+        let names = self.cached_project_names();
+        let memberships = self.watch_chat_memberships(&card.id);
+        let mut toggle: Option<(String, bool)> = None;
+        if names.is_empty() {
+            ui.label(RichText::new("No projects yet. Create one below.").size(12.0).color(t::dim_2()));
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("save-menu-projects")
+            .max_height(if compact { 72.0 } else { 120.0 })
+            .show(ui, |ui| {
+                for (id, name) in names.iter() {
+                    let inside = memberships.iter().any(|(member, _)| member == id);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if t::quiet_button_wide(ui, if inside { "Remove" } else { "Add" }, 84.0).clicked() {
+                                toggle = Some((id.clone(), inside));
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(egui::Label::new(RichText::new(name).size(14.0)).truncate());
+                            });
+                        });
+                    });
+                }
+            });
+        let mut create = false;
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                create = t::quiet_button(ui, "Create & add").clicked();
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut self.projects.menu_name)
+                        .hint_text(RichText::new("New project name").color(t::dim_2()))
+                        .desired_width(f32::INFINITY)
+                        .margin(Vec2::new(10.0, 8.0)),
+                );
+                create |= field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            });
+        });
+
+        let name = self.projects.menu_name.trim().to_owned();
+        if create && !name.is_empty() {
+            let id = format!("project:{}", uuid::Uuid::new_v4());
+            let made = self.with_db(|conn| {
+                conn.execute("INSERT INTO watch_projects VALUES (?1, ?2)", params![id, name])
+            });
+            if matches!(made, Some(Ok(_))) {
+                self.projects.menu_name.clear();
+                toggle = Some((id, false));
+            } else {
+                self.toast("Couldn’t create the project");
+            }
+        }
+        let Some((project, inside)) = toggle else { return };
+        if inside {
+            let removed = self.with_db(|conn| {
+                conn.execute(
+                    "DELETE FROM watch_project_videos WHERE project = ?1 AND video = ?2",
+                    params![project, card.id],
+                )
+            });
+            if matches!(removed, Some(Ok(_))) {
+                self.projects.invalidate_projects();
+                self.toast("Removed from the project");
+            } else {
+                self.toast("Couldn’t update the project");
+            }
+        } else {
+            self.insert_project_video(&project, card);
+        }
+    }
+
+    /// Puts a video in a project and starts reading its captions, which the
+    /// project's chat answers from.
+    fn insert_project_video(&mut self, project: &str, card: &VideoCard) {
+        let Ok(card_json) = serde_json::to_string(card) else { return };
+        let added = self.with_db(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO watch_project_videos VALUES (?1, ?2, ?3)",
+                params![project, card.id, card_json],
+            )
+        });
+        if matches!(added, Some(Ok(_))) {
+            self.projects.invalidate_projects();
+            self.request_transcript(&card.id, true);
+            self.toast("Video added to project");
+        } else {
+            self.toast("Couldn’t update the project");
+        }
+    }
+
     pub(super) fn add_video_to_project(&mut self, ui: &mut Ui, card: &VideoCard) {
         let mut project = None;
         ui.menu_button("Add to project", |ui| {
@@ -476,19 +575,7 @@ impl App {
             }
         });
         if let Some(project) = project {
-            if let Ok(card_json) = serde_json::to_string(card) {
-                if matches!(
-                    self.with_db(|conn| conn.execute(
-                        "INSERT OR IGNORE INTO watch_project_videos VALUES (?1, ?2, ?3)",
-                        params![project, card.id, card_json],
-                    )),
-                    Some(Ok(_))
-                ) {
-                    self.projects.invalidate_projects();
-                    self.request_transcript(&card.id, true);
-                    self.toast("Video added to project");
-                }
-            }
+            self.insert_project_video(&project, card);
         }
     }
 

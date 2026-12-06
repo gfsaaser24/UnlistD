@@ -442,14 +442,23 @@ impl App {
         let shown = t::ease_drawer(self.away.mini_travel);
         let mut action = None;
         // Keep the playback overlay above regular windows as focus moves.
-        egui::Area::new(egui::Id::new("mini-player"))
-            .order(egui::Order::Foreground)
+        let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("mini-player"));
+        egui::Area::new(layer.id)
+            .order(layer.order)
             .fixed_pos(rect.min + Vec2::new(0.0, MINI_RISE * (1.0 - shown)))
             .constrain(false)
             .show(ctx, |ui| {
                 ui.set_opacity(shown);
                 action = self.mini_player_ui(ui, rect, screen, snapshot, forced);
             });
+        // egui raises an area to the top of its order when it appears or
+        // takes a press, so the sidebar drawer, the search suggestions or
+        // any other floating layer that came later covered the player until
+        // it was clicked. It goes back on top every frame. Only an open menu
+        // stays above it, while it is open, so it is never cut off.
+        if !egui::Popup::is_any_open(ctx) {
+            ctx.move_to_top(layer);
+        }
         if let Some(action) = action {
             self.act(action);
         }
@@ -555,7 +564,10 @@ impl App {
         );
         let pop = close.translate(Vec2::new(-(corner + 6.0), 0.0));
         let mut pressed = false;
-        if overlay_button(&controls, expand, "mini-expand", t::Icon::Expand, "Back to the video").clicked() {
+        // A labelled button where it fits, so the way back to the video's
+        // page is plain to see; a narrow player keeps the round one.
+        let open = open_page_place(&controls, expand, pop.left() - 6.0);
+        if open_page_button(&controls, open, "mini-expand").clicked() {
             action = Some(Action::OpenPage);
             pressed = true;
         }
@@ -948,6 +960,53 @@ fn toggle_button(ui: &Ui, rect: Rect, id: &str, icon: t::Icon, on: bool, hint: &
     response
 }
 
+/// The label of the button that opens the playing video's page.
+const OPEN_PAGE_LABEL: &str = "Open player";
+
+/// Where the open-page button goes: a pill from `round`'s top-left corner
+/// when its label fits before `right`, else the round button itself.
+fn open_page_place(ui: &Ui, round: Rect, right: f32) -> Rect {
+    let label = ui.painter().layout_no_wrap(OPEN_PAGE_LABEL.to_owned(), t::semibold(12.0), t::ON_MEDIA);
+    let width = round.height() * 0.95 + label.size().x + 12.0;
+    if round.left() + width <= right {
+        Rect::from_min_size(round.min, Vec2::new(width, round.height()))
+    } else {
+        round
+    }
+}
+
+/// The button over the picture that opens the playing video's page: a pill
+/// with the label in `rect` when it is wider than tall, else a round one.
+fn open_page_button(ui: &Ui, rect: Rect, id: &str) -> egui::Response {
+    let hint = "Back to the video's page";
+    if rect.width() <= rect.height() {
+        return overlay_button(ui, rect, id, t::Icon::Expand, hint);
+    }
+    let response = ui
+        .interact(rect, ui.id().with(id), Sense::click())
+        .on_hover_text(hint)
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let held = response.is_pointer_button_down_on();
+    let fill = match (held, response.hovered()) {
+        (true, _) => t::scrim(250),
+        (false, true) => t::scrim(220),
+        (false, false) => t::scrim(170),
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same((rect.height() * 0.5) as u8), fill);
+    let glyph = rect.height() * if held { 0.46 } else { 0.5 };
+    let icon = Rect::from_center_size(egui::pos2(rect.left() + rect.height() * 0.5, rect.center().y), Vec2::splat(glyph));
+    t::paint_icon(painter, icon, &t::Icon::Expand, t::ON_MEDIA);
+    painter.text(
+        egui::pos2(rect.left() + rect.height() * 0.9, rect.center().y),
+        Align2::LEFT_CENTER,
+        OPEN_PAGE_LABEL,
+        t::semibold(12.0),
+        t::ON_MEDIA,
+    );
+    response
+}
+
 /// One line of text cut with an ellipsis to `width`.
 fn elided(painter: &egui::Painter, text: &str, font: FontId, color: Color32, width: f32) -> Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
@@ -1139,13 +1198,24 @@ impl PopOutView {
             actions.push(Action::TogglePin);
         }
 
-        // Top left: the title, up to the buttons.
+        // Top left: back to the video's page in the app, then the title up
+        // to the buttons.
+        let open = open_page_place(
+            &controls,
+            Rect::from_min_size(rect.min + Vec2::splat(inset), Vec2::splat(size)),
+            pin.left() - 6.0,
+        );
+        if open_page_button(&controls, open, "popout-open-page").clicked() {
+            actions.push(Action::OpenPage);
+            actions.push(Action::BringBack { focus_app: true });
+        }
         {
-            let width = (pin.left() - rect.left() - 2.0 * inset).max(0.0);
+            let left = open.right() + 10.0;
+            let width = (pin.left() - left - inset).max(0.0);
             if width > 40.0 {
                 let galley = elided(controls.painter(), &self.title, t::semibold(13.0), t::ON_MEDIA, width);
                 let top = rect.top() + inset + (size - galley.size().y) * 0.5;
-                controls.painter().galley(egui::pos2(rect.left() + 14.0, top), galley, t::ON_MEDIA);
+                controls.painter().galley(egui::pos2(left, top), galley, t::ON_MEDIA);
             }
         }
 

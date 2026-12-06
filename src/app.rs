@@ -478,6 +478,23 @@ enum Grid {
     Other,
 }
 
+/// A card's views and upload date, as far as they are known. Live cards carry
+/// no meaningful publish date; they used to show "0 seconds ago" instead of
+/// saying what they are.
+fn card_meta(card: &VideoCard) -> String {
+    if card.live {
+        return "Live now".to_string();
+    }
+    let published = card.published.trim();
+    let dated = !published.is_empty() && !published.starts_with("0 seconds");
+    match (card.views > 0, dated) {
+        (true, true) => format!("{} views · {published}", t::format_compact(card.views)),
+        (true, false) => format!("{} views", t::format_compact(card.views)),
+        (false, true) => published.to_string(),
+        (false, false) => "New".to_string(),
+    }
+}
+
 /// Whether the first page of a video's comments should be asked for now:
 /// the comments are shown, the list has a first page, and nothing has been
 /// asked for or has failed yet. With comments off no request is made, and
@@ -1747,6 +1764,10 @@ pub struct App {
     preview_enabled: bool,
     playback_menu_open: bool,
     bookmark_menu_open: bool,
+    share_menu_open: bool,
+    /// The window's size and the interface zoom as last seen, and as stored:
+    /// written on this device only when the app closes.
+    window_size: WindowSize,
     /// The video whose card save menu is open, if any, so that its save
     /// button stays shown while the menu is.
     card_picker: Option<String>,
@@ -1971,6 +1992,10 @@ impl App {
                 let _ = db::set_setting(&conn, key.trim(), value.trim());
             }
         }
+        // The interface zoom (Ctrl/Cmd and + or -) as the app last closed with
+        // it. The window's own size was given when it was made, in `main`.
+        let window_size = WindowSize::read(&conn);
+        ctx.set_zoom_factor(window_size.saved.zoom);
         let download_folder = db::get_setting(&conn, "download_folder")
             .filter(|folder| !folder.trim().is_empty())
             .map(PathBuf::from)
@@ -2169,6 +2194,8 @@ impl App {
             preview_enabled,
             playback_menu_open: false,
             bookmark_menu_open: false,
+            share_menu_open: false,
+            window_size,
             card_picker: None,
             card_download_menu: None,
             views,
@@ -2549,6 +2576,32 @@ impl App {
             && self.prefer_chatgpt
             && self.chatgpt_session.is_some()
             && self.settings.ai_key.trim().is_empty()
+    }
+
+    /// The browser sign-in `provider` has for this session, named as the AI
+    /// settings show it, or None when it has none.
+    fn ai_sign_in(&self, provider: crate::summary::Provider) -> Option<String> {
+        use crate::summary::Provider;
+        match provider {
+            Provider::OpenAi => self.chatgpt_session.as_ref().map(|session| match session.email.trim() {
+                "" => "ChatGPT".to_string(),
+                email => format!("ChatGPT ({email})"),
+            }),
+            Provider::OpenRouter => self.openrouter_session_key.as_ref().map(|_| "OpenRouter".to_string()),
+            _ => None,
+        }
+    }
+
+    /// The shown provider's requests go through its browser sign-in rather
+    /// than an API key: nothing is typed in the key field, and for OpenAI
+    /// ChatGPT is the one chosen.
+    fn ai_signed_in_use(&self) -> bool {
+        use crate::summary::Provider;
+        match self.settings.ai_provider {
+            Provider::OpenAi => self.using_chatgpt(),
+            Provider::OpenRouter => self.openrouter_session_key.is_some() && self.settings.ai_key.trim().is_empty(),
+            _ => false,
+        }
     }
 
     fn effective_ai_model(&self) -> &str {
@@ -3065,6 +3118,7 @@ impl App {
         if matches!(self.route, Route::Watch(_)) {
             self.invalidate_pending_detail();
             self.bookmark_menu_open = false;
+            self.share_menu_open = false;
             self.playback_menu_open = false;
             self.continue_watching = Load::Idle;
             self.scrubbing = false;
@@ -5085,7 +5139,14 @@ impl App {
                 // An answer to a query the user has since replaced is dropped.
                 if self.search_query == query {
                     self.search_next = result.as_ref().ok().and_then(|page| page.next.clone());
-                    self.search = loaded(result.map(|page| page.results));
+                    self.search = loaded(result.map(|mut page| {
+                        // A page can repeat a video, as a shelf inside it
+                        // does. Two cards for one video share their widget
+                        // ids, so one right-click opened two save menus.
+                        let mut seen = HashSet::new();
+                        page.results.videos.retain(|card| seen.insert(card.id.clone()));
+                        page.results
+                    }));
                     // Debug aid for screenshots: open the first result so an
                     // embedded video can be inspected without a click.
                     if self.autoplay_first && !self.player.is_active() {
@@ -8657,7 +8718,7 @@ impl App {
         let pointer = ui.ctx().pointer_hover_pos();
         let pointer_over = pointer.is_some_and(|pos| poster.contains(pos));
         let over_hud = pointer.is_some_and(|pos| rect.contains(pos));
-        let menu_open = self.playback_menu_open || self.bookmark_menu_open || over_hud;
+        let menu_open = self.playback_menu_open || self.bookmark_menu_open || self.share_menu_open || over_hud;
         // Show on movement over the picture, while paused, or while using the
         // menu. Resting lets them fade; resting on the controls keeps them up.
         let show = snapshot.paused
@@ -8973,6 +9034,7 @@ impl App {
                 self.playback_menu_open = menu.is_some();
 
                 self.watch_bookmark(ui, card, Some(rect));
+                self.watch_share(ui, card);
                 let muted = self.player.muted;
                 let (mute_icon, mute_hint) = if muted {
                     (t::Icon::VolumeMuted, "Unmute (M)")
@@ -9009,7 +9071,7 @@ impl App {
         let saved = self.saved_ids.contains(&card.id);
         let icon = if saved { t::Icon::BookmarkCheck } else { t::Icon::Bookmark };
         let response = t::player_icon_button(ui, icon, 34.0)
-            .on_hover_text(if saved { "Saved · playlist actions" } else { "Save or add to playlist" });
+            .on_hover_text(if saved { "Saved · playlists and projects" } else { "Save, or add to a playlist or project" });
         // From the control bar the menu opens clear of the whole bar, not
         // just of the button, so it never covers the controls.
         let anchor = bar.unwrap_or(response.rect);
@@ -9026,7 +9088,46 @@ impl App {
         if self.shot_menu(aid) {
             popup = popup.open(true);
         }
-        self.bookmark_menu_open = popup.show(|ui| self.bookmark_menu(ui, card, place.room)).is_some();
+        self.bookmark_menu_open = popup.show(|ui| self.bookmark_menu(ui, card, place.room, true)).is_some();
+    }
+
+    /// The share button in the player's control bar: the video's YouTube link
+    /// to copy, from the start or from where it is now, or to open.
+    fn watch_share(&mut self, ui: &mut Ui, card: &VideoCard) {
+        let response = t::player_icon_button(ui, t::Icon::Share, 34.0).on_hover_text("Share");
+        let popup = egui::Popup::menu(&response)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .align(egui::RectAlign::TOP_END)
+            .gap(34.0)
+            .frame(t::float_frame(t::RADIUS_FLOAT).inner_margin(Margin::same(12)));
+        let position = self.player.snapshot().position.max(0.0).floor() as u64;
+        let link = youtube_link(&card.id);
+        let shown = popup.show(|ui| {
+            ui.set_width(240.0);
+            ui.spacing_mut().item_spacing.y = t::SPACE_1;
+            ui.label(RichText::new("Share").font(t::semibold(14.0)).color(t::text()));
+            ui.add(egui::Label::new(RichText::new(&link).size(12.0).color(t::dim())).truncate());
+            ui.add_space(2.0);
+            let mut copied = None;
+            if t::menu_item(ui, "Copy link").clicked() {
+                copied = Some(link.clone());
+            }
+            if position > 0
+                && t::menu_item(ui, &format!("Copy link at {}", t::format_clock(position as f64))).clicked()
+            {
+                copied = Some(format!("{link}&t={position}s"));
+            }
+            if let Some(text) = copied {
+                ui.ctx().copy_text(text);
+                self.toast("Link copied");
+                ui.close();
+            }
+            if t::menu_item(ui, "Open on YouTube").clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(&link));
+                ui.close();
+            }
+        });
+        self.share_menu_open = shown.is_some();
     }
 
     /// Where a menu may go: the page, below the top bar, inside the page's
@@ -9078,8 +9179,9 @@ impl App {
     /// Remove, download, and the local playlists. It is a panel of its own
     /// width with room around every row, not a strip of small buttons.
     /// `room` is the most height it may take; the list of playlists scrolls
-    /// within what the rest leaves of it.
-    fn bookmark_menu(&mut self, ui: &mut Ui, card: &VideoCard, room: f32) {
+    /// within what the rest leaves of it. On the watch page (`projects`) it
+    /// also adds the video to projects.
+    fn bookmark_menu(&mut self, ui: &mut Ui, card: &VideoCard, room: f32, projects: bool) {
         const MARGIN: i8 = 10;
         egui::Frame::NONE.inner_margin(egui::Margin::same(MARGIN)).show(ui, |ui| {
             let top = ui.cursor().top();
@@ -9115,6 +9217,13 @@ impl App {
             ui.separator();
             if !compact {
                 ui.add_space(2.0);
+            }
+            if projects {
+                self.project_picker_panel(ui, card, compact);
+                ui.separator();
+                if !compact {
+                    ui.add_space(2.0);
+                }
             }
             self.playlist_picker_panel(ui, card, top + room - 2.0 * f32::from(MARGIN), compact);
         });
@@ -9179,13 +9288,36 @@ impl App {
         let point = Rect::from_center_size(area.clamp(at), Vec2::ZERO);
         let place = bookmark_menu_place(area, point, point);
         let popup = popup.at_position(point.center()).align(place.align).align_alternatives(&[]).gap(place.gap);
-        let open = popup.show(|ui| self.bookmark_menu(ui, &card(), place.room)).is_some();
+        let open = popup.show(|ui| self.bookmark_menu(ui, &card(), place.room, false)).is_some();
         if open {
             if !menu_open {
                 self.card_picker = Some(video_id.to_string());
             }
         } else if menu_open {
             self.card_picker = None;
+        }
+        rect
+    }
+
+    /// The copy button on a card's picture: a click puts the video's YouTube
+    /// link on the clipboard. It shows while the card is hovered or it has
+    /// focus. Returns the button's rect, which the card leaves to it.
+    fn card_copy_button(&mut self, ui: &mut Ui, rect: Rect, video_id: &str, card_hovered: bool) -> Rect {
+        let id = ui.id().with(("card-copy", video_id));
+        let response = ui
+            .interact(rect, id, Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if card_hovered || response.hovered() || response.has_focus() {
+            let hot = response.hovered() || response.has_focus();
+            let held = response.is_pointer_button_down_on();
+            let strength = if held { 250 } else if hot { 235 } else { 190 };
+            ui.painter().rect_filled(rect, CornerRadius::same(t::RADIUS), t::scrim(strength));
+            let glyph = rect.width() * if held { 0.5 } else { 0.56 };
+            t::paint_icon(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(glyph)), &t::Icon::Copy, t::ON_MEDIA);
+        }
+        if response.on_hover_text("Copy the YouTube link").clicked() {
+            ui.ctx().copy_text(youtube_link(video_id));
+            self.toast("Link copied");
         }
         rect
     }
@@ -11062,7 +11194,8 @@ impl App {
             self.prefetch_hover(&video.id, video.live);
         }
         let save_rect = save_corner(thumb_rect, 24.0);
-        let over_save = ui.rect_contains_pointer(save_rect);
+        let copy_rect = copy_corner(thumb_rect, 24.0);
+        let over_save = ui.rect_contains_pointer(save_rect) || ui.rect_contains_pointer(copy_rect);
         if thumb_hovered && !over_save {
             self.hover_now = Some((
                 video.id.clone(),
@@ -11074,6 +11207,7 @@ impl App {
         let row_clicked = response.interact(Sense::click()).clicked();
         // After the row's own click, so the button is on top of it.
         self.card_save_button(ui, save_rect, &video.id, response.contains_pointer(), || video.clone());
+        self.card_copy_button(ui, copy_rect, &video.id, response.contains_pointer());
         if (row_clicked && !over_save) || open_title {
             Some(thumb_rect)
         } else {
@@ -11215,7 +11349,8 @@ impl App {
                         self.prefetch_hover(&item.video_id, false);
                     }
                     let save_rect = save_corner(thumb_rect, 24.0);
-                    let over_save = ui.rect_contains_pointer(save_rect);
+                    let copy_rect = copy_corner(thumb_rect, 24.0);
+                    let over_save = ui.rect_contains_pointer(save_rect) || ui.rect_contains_pointer(copy_rect);
                     if thumb_hovered && !over_save {
                         self.hover_now = Some((
                             item.video_id.clone(),
@@ -11227,6 +11362,7 @@ impl App {
                     self.card_save_button(ui, save_rect, &item.video_id, response.contains_pointer(), || {
                         Self::history_card(item)
                     });
+                    self.card_copy_button(ui, copy_rect, &item.video_id, response.contains_pointer());
                     if ((row_clicked && !over_save) || open_title) && remove.is_none() {
                         self.begin_open(Self::history_card(item), thumb_rect);
                     }
@@ -11635,11 +11771,12 @@ impl App {
         // The thumbnail and blank space open the video too; the action button
         // keeps its own click even though the row underneath is clickable.
         let row_clicked = !action && response.interact(Sense::click()).clicked();
-        let mut over_save = false;
+        // After the row's own click, so the buttons are on top of it.
+        let copy = self.card_copy_button(ui, copy_corner(thumb_rect, 22.0), video_id, response.contains_pointer());
+        let mut over_save = ui.rect_contains_pointer(copy);
         if let Some(card) = save {
-            // After the row's own click, so the button is on top of it.
             let rect = save_corner(thumb_rect, 22.0);
-            over_save = ui.rect_contains_pointer(rect);
+            over_save |= ui.rect_contains_pointer(rect);
             self.card_save_button(ui, rect, video_id, response.contains_pointer(), card);
         }
         if row_clicked && !over_save {
@@ -12823,6 +12960,20 @@ impl App {
             );
             ui.add_space(10.0);
             t::checkbox(ui, &mut self.settings.ai_enabled, "Enable AI summaries");
+            // Every browser sign-in active now, whichever provider is shown:
+            // they last until the app closes and are never stored.
+            let signed_in: Vec<String> = crate::summary::Provider::ALL
+                .into_iter()
+                .filter_map(|option| self.ai_sign_in(option))
+                .collect();
+            if !signed_in.is_empty() {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!("Signed in for this session: {}", signed_in.join(", ")))
+                        .size(12.0)
+                        .color(t::accent_soft()),
+                );
+            }
             ui.add_space(8.0);
             let provider = self.settings.ai_provider;
             ui.label(RichText::new("Provider").size(12.0).color(t::dim()));
@@ -12830,7 +12981,12 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                 for option in crate::summary::Provider::ALL {
-                    if t::choice_chip(ui, option == provider, option.label()).clicked() && option != provider {
+                    let label = if self.ai_sign_in(option).is_some() {
+                        format!("{} · Signed in", option.label())
+                    } else {
+                        option.label().to_string()
+                    };
+                    if t::choice_chip(ui, option == provider, &label).clicked() && option != provider {
                         chosen = Some(option);
                     }
                 }
@@ -12856,6 +13012,7 @@ impl App {
                 }
             }
             ui.add_space(8.0);
+            let signed_in_use = self.ai_signed_in_use();
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(RichText::new("Model").size(12.0).color(t::dim()));
@@ -12869,14 +13026,17 @@ impl App {
                 });
                 ui.vertical(|ui| {
                     ui.label(RichText::new("API key").size(12.0).color(t::dim()));
+                    let hint = if signed_in_use {
+                        "Not needed: signed in"
+                    } else if self.settings.has_ai_key {
+                        "Stored — leave blank to keep"
+                    } else {
+                        provider.key_hint()
+                    };
                     let key = ui.add(
                         egui::TextEdit::singleline(&mut self.settings.ai_key).margin(t::FIELD_MARGIN)
                             .password(true)
-                            .hint_text(if self.settings.has_ai_key {
-                                "Stored — leave blank to keep"
-                            } else {
-                                provider.key_hint()
-                            })
+                            .hint_text(hint)
                             .desired_width(280.0),
                     );
                     if key.changed() {
@@ -12913,7 +13073,11 @@ impl App {
             if provider == Provider::OpenAi {
                 ui.horizontal_wrapped(|ui| {
                     if let Some(session) = &self.chatgpt_session {
-                        ui.label(format!("ChatGPT connected as {}", session.email));
+                        let shown = if self.using_chatgpt() { "in use" } else { "not in use" };
+                        ui.label(
+                            RichText::new(format!("ChatGPT signed in as {} · {shown}", session.email))
+                                .color(t::accent_soft()),
+                        );
                         if self.using_chatgpt() {
                             if self.settings.has_ai_key && t::quiet_button(ui, "Use saved API key").clicked() {
                                 self.prefer_chatgpt = false;
@@ -12950,7 +13114,15 @@ impl App {
             if provider == Provider::OpenRouter {
                 ui.horizontal_wrapped(|ui| {
                     if self.openrouter_session_key.is_some() {
-                        ui.label("OpenRouter connected for this session");
+                        let shown = if self.settings.ai_key.trim().is_empty() {
+                            "in use"
+                        } else {
+                            "not in use while a key is typed"
+                        };
+                        ui.label(
+                            RichText::new(format!("OpenRouter signed in for this session · {shown}"))
+                                .color(t::accent_soft()),
+                        );
                         if t::quiet_button(ui, "Disconnect").clicked() {
                             self.openrouter_session_key = None;
                         }
@@ -12977,11 +13149,12 @@ impl App {
                 }
                 match &self.ai_test {
                     Load::Idle => {
-                        ui.label(
-                            RichText::new("Sends one short prompt using the key you entered or saved.")
-                                .size(11.0)
-                                .color(t::dim_2()),
-                        );
+                        let note = if signed_in_use {
+                            "Sends one short prompt through your sign-in."
+                        } else {
+                            "Sends one short prompt using the key you entered or saved."
+                        };
+                        ui.label(RichText::new(note).size(11.0).color(t::dim_2()));
                     }
                     Load::Loading => {
                         t::spinner(ui);
@@ -13499,7 +13672,8 @@ impl App {
         let line_height = |font| {
             ui.fonts(|fonts| fonts.row_height(&font)).round_to_pixels(pixels_per_point)
         };
-        let mut text_height = line_height(t::regular(13.0));
+        // The channel's line and the views and date line.
+        let mut text_height = line_height(t::regular(13.0)) * 2.0 + spacing;
         if titled {
             text_height += spacing + line_height(t::medium(14.0));
         }
@@ -13623,7 +13797,13 @@ impl App {
                     response.contains_pointer(),
                     || Self::history_card(entry),
                 );
-                let over_save = ui.rect_contains_pointer(save);
+                let copy = self.card_copy_button(
+                    ui,
+                    copy_corner(thumb, 26.0),
+                    &entry.video_id,
+                    response.contains_pointer(),
+                );
+                let over_save = ui.rect_contains_pointer(save) || ui.rect_contains_pointer(copy);
                 if entry.duration > 0 && entry.position > 0 {
                     let fraction =
                         (entry.position as f32 / entry.duration as f32).clamp(0.0, 1.0);
@@ -13711,7 +13891,8 @@ impl App {
                 response.contains_pointer(),
                 || card.clone(),
             );
-            ui.rect_contains_pointer(save)
+            let copy = self.card_copy_button(ui, copy_corner(thumb, 28.0), &card.id, response.contains_pointer());
+            ui.rect_contains_pointer(save) || ui.rect_contains_pointer(copy)
         };
         if response.hovered() && !lifted && !over_save {
             self.prefetch_hover(&card.id, card.live);
@@ -13763,27 +13944,11 @@ impl App {
                     Some((card.id.clone(), egui::Popup::default_response_id(owner)));
             }
         }
-        // Live cards carry no meaningful publish date; they used to show
-        // "0 seconds ago" instead of saying what they are.
-        let meta = if card.live {
-            "Live now".to_string()
-        } else if card.views > 0 {
-            format!("{} views", t::format_compact(card.views))
-        } else if card.published.is_empty() || card.published.starts_with("0 seconds") {
-            "New".to_string()
-        } else {
-            card.published.clone()
-        };
-        let subtitle = format!(
-            "{} · {}",
-            if card.channel_name.is_empty() {
-                "Unknown"
-            } else {
-                &card.channel_name
-            },
-            meta
-        );
-        ui.add(egui::Label::new(RichText::new(subtitle).font(t::regular(13.0)).color(t::dim())).truncate());
+        let channel = if card.channel_name.is_empty() { "Unknown" } else { &card.channel_name };
+        ui.add(egui::Label::new(RichText::new(channel).font(t::regular(13.0)).color(t::dim())).truncate());
+        // On a line of its own, so a long channel name never cuts off when
+        // the video was uploaded.
+        ui.add(egui::Label::new(RichText::new(card_meta(card)).font(t::regular(13.0)).color(t::dim())).truncate());
 
         let title_clicked = title.is_some_and(|title| title.clicked());
         if (response.clicked() && !over_save) || title_clicked {
@@ -14134,9 +14299,10 @@ impl App {
             return;
         }
         let (shown, next) = toast_motion(at.elapsed().as_secs_f32(), t::PANEL_SECONDS * self.anim_scale());
-        // Above the mini player, which shares the middle layers with windows.
+        // Above the mini player, which goes back on top of the other
+        // foreground layers every frame.
         egui::Area::new(egui::Id::new("toast"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Tooltip)
             .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -110.0 + 16.0 * (1.0 - shown)))
             .show(ctx, |ui| {
                 ui.set_opacity(shown);
@@ -14499,6 +14665,7 @@ impl eframe::App for App {
         if self.capture_if_requested(ctx) {
             return;
         }
+        self.window_size.track(ctx, self.fullscreen);
         if self.frames_drawn == 1 {
             self.frames_drawn = 2;
             self.import_on_launch();
@@ -14693,7 +14860,7 @@ impl eframe::App for App {
         self.show_away_picture(ctx, watch_picture_before);
         if self.scrubbing {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-        } else if self.fullscreen && !self.bookmark_menu_open && !self.playback_menu_open {
+        } else if self.fullscreen && !self.bookmark_menu_open && !self.share_menu_open && !self.playback_menu_open {
             let still = self.last_pointer_move.elapsed();
             if still > CURSOR_HIDE_AFTER {
                 ctx.set_cursor_icon(egui::CursorIcon::None);
@@ -14726,12 +14893,108 @@ impl eframe::App for App {
         // First, while everything else is still standing: the last words
         // typed must not wait for the autosave pause.
         self.flush_note();
+        let window_size = self.window_size;
+        let _ = self.with_db(|conn| window_size.store(conn));
         self.close_sign_in_now();
         self.flush_watch();
         self.stop_downloads();
         self.player.quit();
         self.preview.quit();
     }
+}
+
+/// The setting that keeps the window's size and the interface zoom on this
+/// device. Never synced: another machine has another screen.
+const WINDOW_SIZE_SETTING: &str = "window_size";
+/// The window's size when nothing was stored, in points.
+const DEFAULT_WINDOW_SIZE: [f32; 2] = [1200.0, 740.0];
+/// The smallest window the app allows, in points.
+pub const MIN_WINDOW_SIZE: [f32; 2] = [900.0, 560.0];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct UiSize {
+    /// The window's inner size in the system's points, as a new window takes it.
+    size: Vec2,
+    zoom: f32,
+}
+
+impl UiSize {
+    const DEFAULT: Self = Self { size: Vec2::new(DEFAULT_WINDOW_SIZE[0], DEFAULT_WINDOW_SIZE[1]), zoom: 1.0 };
+
+    /// `<width>x<height>@<zoom>`, as `store` writes it. Anything else, or a
+    /// size below the window's minimum or a zoom out of egui's range, is
+    /// not a size to open with.
+    fn parse(value: &str) -> Option<Self> {
+        let (size, zoom) = value.trim().split_once('@')?;
+        let (width, height) = size.split_once('x')?;
+        let size = Vec2::new(width.parse().ok()?, height.parse().ok()?);
+        let zoom: f32 = zoom.parse().ok()?;
+        let fits = size.x.is_finite()
+            && size.y.is_finite()
+            && size.x >= MIN_WINDOW_SIZE[0]
+            && size.y >= MIN_WINDOW_SIZE[1]
+            && (0.5..=3.0).contains(&zoom);
+        fits.then_some(Self { size, zoom })
+    }
+
+    fn format(self) -> String {
+        format!("{}x{}@{}", self.size.x.round(), self.size.y.round(), (self.zoom * 100.0).round() / 100.0)
+    }
+}
+
+/// The window's size and zoom: what was stored and what the window has now.
+#[derive(Clone, Copy, Debug)]
+struct WindowSize {
+    saved: UiSize,
+    now: UiSize,
+}
+
+impl WindowSize {
+    fn read(conn: &Connection) -> Self {
+        let saved = db::get_setting(conn, WINDOW_SIZE_SETTING)
+            .and_then(|value| UiSize::parse(&value))
+            .unwrap_or(UiSize::DEFAULT);
+        Self { saved, now: saved }
+    }
+
+    /// Notes the window's size and zoom this frame. A maximized or full
+    /// screen window keeps the size it had before, which is the one it
+    /// returns to.
+    fn track(&mut self, ctx: &egui::Context, fullscreen: bool) {
+        let zoom = ctx.zoom_factor();
+        let (inner, maximized, full) = ctx.input(|input| {
+            let viewport = input.viewport();
+            (viewport.inner_rect, viewport.maximized, viewport.fullscreen)
+        });
+        self.now.zoom = zoom;
+        if fullscreen || maximized == Some(true) || full == Some(true) {
+            return;
+        }
+        if let Some(inner) = inner {
+            // egui gives the size in its own points, which the zoom scales.
+            self.now.size = inner.size() * zoom;
+        }
+    }
+
+    fn store(self, conn: &Connection) -> rusqlite::Result<()> {
+        // A size that would not be read back is not written.
+        match UiSize::parse(&self.now.format()) {
+            Some(now) if now != self.saved => db::set_setting(conn, WINDOW_SIZE_SETTING, &now.format()),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The size the window opens at: the one it closed with on this device, or
+/// the default. Read before the window is made, so it opens at that size
+/// instead of growing to it.
+pub fn saved_window_size() -> [f32; 2] {
+    let path = data_dir().join("unlistd.db");
+    let saved = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .ok()
+        .and_then(|conn| db::get_setting(&conn, WINDOW_SIZE_SETTING))
+        .and_then(|value| UiSize::parse(&value));
+    saved.map_or(DEFAULT_WINDOW_SIZE, |saved| [saved.size.x, saved.size.y])
 }
 
 /// The route only swaps after the motion has had its full duration.
@@ -14777,6 +15040,18 @@ fn save_corner(thumb: Rect, size: f32) -> Rect {
         egui::pos2(thumb.right() - size - inset, thumb.top() + inset),
         Vec2::splat(size),
     )
+}
+
+/// The copy button's place: beside the save button, to its left. The top-left
+/// corner is the Preview badge's.
+fn copy_corner(thumb: Rect, size: f32) -> Rect {
+    let gap = (size * 0.18).round();
+    save_corner(thumb, size).translate(Vec2::new(-(size + gap), 0.0))
+}
+
+/// A video's page on YouTube: what Share and the copy buttons hand out.
+fn youtube_link(video_id: &str) -> String {
+    format!("https://www.youtube.com/watch?v={video_id}")
 }
 
 fn player_width(available: f32, wide: bool) -> f32 {
@@ -16361,6 +16636,32 @@ mod tests {
         assert_eq!(top, bar.bottom() + MENU_CLEARANCE, "clear of the whole control bar");
         assert!(top + place.room + POPUP_FRAME_ALLOWANCE <= area.bottom());
         assert!(button.left() + BOOKMARK_MENU_OUTER_WIDTH <= area.right());
+    }
+
+    #[test]
+    fn the_window_size_reads_back_as_it_was_stored() {
+        let size = UiSize { size: Vec2::new(1440.0, 900.0), zoom: 1.25 };
+        assert_eq!(size.format(), "1440x900@1.25");
+        assert_eq!(UiSize::parse(&size.format()), Some(size));
+        // Below the window's minimum, a zoom egui would not take, or not a
+        // size at all: the default is used instead.
+        assert_eq!(UiSize::parse("640x480@1"), None);
+        assert_eq!(UiSize::parse("1440x900@9"), None);
+        assert_eq!(UiSize::parse("1440x900"), None);
+        assert_eq!(UiSize::parse(""), None);
+    }
+
+    #[test]
+    fn a_card_shows_its_upload_date_beside_its_views() {
+        let mut card = uploaded("a", 0);
+        card.published = "3 days ago".into();
+        assert_eq!(card_meta(&card), "10 views · 3 days ago");
+        card.views = 0;
+        assert_eq!(card_meta(&card), "3 days ago");
+        card.published = "0 seconds ago".into();
+        assert_eq!(card_meta(&card), "New");
+        card.live = true;
+        assert_eq!(card_meta(&card), "Live now");
     }
 
     #[test]
