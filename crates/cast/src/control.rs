@@ -153,7 +153,9 @@ pub struct Control {
     /// The media session the last load replaced. The device reports it
     /// ending, interrupted, around the time the new one starts.
     replaced: Option<i64>,
-    /// A load was sent and its media session is not known yet.
+    /// A load was sent and the device has yet to load it far enough to take
+    /// commands. The device's answer to the LOAD names its media session,
+    /// and may come while the device still loads it.
     loading: bool,
     /// The `requestId` of the LOAD in flight, which the device's answer to
     /// it carries. Only that answer names the load's media session: the
@@ -161,8 +163,8 @@ pub struct Control {
     /// before it.
     load_request: Option<u32>,
     /// What the app asked for while the device was still loading: paused or
-    /// playing, where to seek and at what speed, carried out once the load
-    /// has a media session.
+    /// playing, where to seek and at what speed, carried out once the device
+    /// has loaded the video.
     paused_on_arrival: Option<bool>,
     seek_on_arrival: Option<f64>,
     rate_on_arrival: Option<f64>,
@@ -550,11 +552,15 @@ impl Control {
     /// Takes in a media status. Each carries only what changed since the
     /// one before, so what it leaves out stands.
     fn media_status(&mut self, request_id: Option<i64>, statuses: Vec<MediaStatus>, now: Instant) -> Vec<CastMessage> {
-        // While a load is on its way, only its answer is taken: what the
-        // device reports meanwhile is about the media the load replaces, a
-        // load sent before it, or the load's own progress, and any of them
-        // could be taken for the load's media session.
-        if self.loading && !self.answers_load(request_id) {
+        // While a load is on its way, its answer is taken, and once that has
+        // named the load's media session, what the device says of that
+        // session. What it reports meanwhile of other media, the media the
+        // load replaces or a load sent before it, could be taken for the
+        // load's.
+        let answer = self.answers_load(request_id);
+        let (loading, ours) = (self.loading, self.media_session);
+        let taken = |status: &MediaStatus| answer || Some(status.media_session_id) == ours;
+        if loading && !statuses.iter().any(taken) {
             return Vec::new();
         }
         // A failed load stays failed until the next load, whatever the
@@ -575,7 +581,10 @@ impl Control {
         // The media a load replaced reports its end, interrupted: the last
         // one this app loaded, or another sender's.
         let replaced = self.replaced;
-        let Some(status) = statuses.into_iter().find(|status| Some(status.media_session_id) != replaced) else {
+        let Some(status) = statuses
+            .into_iter()
+            .find(|status| if loading { taken(status) } else { Some(status.media_session_id) != replaced })
+        else {
             return Vec::new();
         };
         if !self.loading && self.media_session.is_some_and(|session| session != status.media_session_id) {
@@ -586,24 +595,25 @@ impl Control {
             }
             return Vec::new();
         }
-        let arrived = self.loading;
-        self.loading = false;
         self.media_session = Some(status.media_session_id);
-        // A seek made during the load counts, not the start the device
-        // reports before it has carried it out.
-        if let Some(position) = status.current_time.filter(|_| !arrived || self.seek_on_arrival.is_none()) {
+        // The load has arrived once the device is past loading it: from then
+        // on it takes commands.
+        let arrived = self.loading && loaded(&status);
+        if arrived {
+            self.loading = false;
+        }
+        // A seek made during the load counts, not where the device says the
+        // video is before it has carried the seek out.
+        if let Some(position) = status.current_time.filter(|_| self.seek_on_arrival.is_none()) {
             self.status.position = position;
             self.status.at = now;
         }
         if let Some(rate) = status.playback_rate.filter(|rate| *rate > 0.0) {
             self.status.rate = rate;
         }
-        if let Some(duration) = status.media.and_then(|media| media.duration).filter(|duration| *duration > 0.0) {
+        if let Some(duration) = status.media.as_ref().and_then(|media| media.duration).filter(|duration| *duration > 0.0) {
             self.status.duration = Some(duration);
         }
-        let loading = status
-            .extended_status
-            .is_some_and(|extended| extended.player_state == Some(PlayerState::Loading));
         self.status.phase = match (status.player_state, status.idle_reason) {
             (Some(PlayerState::Playing), _) => Phase::Playing,
             (Some(PlayerState::Paused), _) => Phase::Paused,
@@ -618,7 +628,7 @@ impl Control {
             // Replaced by the next load, whose own status follows; or still
             // loading, which the extended status says.
             (Some(PlayerState::Idle), Some(IdleReason::Interrupted)) => Phase::Starting,
-            (Some(PlayerState::Idle), _) if loading => Phase::Starting,
+            (Some(PlayerState::Idle), _) if still_loading(&status) => Phase::Starting,
             (Some(PlayerState::Idle), _) => Phase::Idle,
             (Some(PlayerState::Unknown) | None, _) => self.status.phase.clone(),
         };
@@ -679,6 +689,26 @@ impl Control {
 
 fn message(destination: &str, namespace: &str, json: &Value) -> CastMessage {
     CastMessage::text(SENDER_ID, destination, namespace, json.to_string())
+}
+
+/// The device says it is still loading the media: idle, with LOADING for
+/// its extended state.
+fn still_loading(status: &MediaStatus) -> bool {
+    status.player_state == Some(PlayerState::Idle)
+        && status
+            .extended_status
+            .is_some_and(|extended| extended.player_state == Some(PlayerState::Loading))
+}
+
+/// The device has loaded the media far enough to take commands: it plays
+/// it, holds it paused or buffers it, or is done with it one way or
+/// another.
+fn loaded(status: &MediaStatus) -> bool {
+    match status.player_state {
+        Some(PlayerState::Playing | PlayerState::Paused | PlayerState::Buffering) => true,
+        Some(PlayerState::Idle) => !still_loading(status),
+        Some(PlayerState::Loading | PlayerState::Unknown) | None => false,
+    }
 }
 
 #[cfg(test)]
@@ -989,6 +1019,62 @@ mod tests {
         let messages = control.receive(&answer(&sent, "BUFFERING", 0.0), now);
 
         assert_eq!(types(&messages), [("web-5".to_owned(), "PAUSE".to_owned())]);
+    }
+
+    /// The device's answer to the LOAD among `sent` while it still loads it,
+    /// in media session 3.
+    fn still_loading_answer(sent: &[CastMessage]) -> CastMessage {
+        answer_with(
+            sent,
+            json!({ "mediaSessionId": 3, "playerState": "IDLE", "extendedStatus": { "playerState": "LOADING", "mediaSessionId": 3 } }),
+        )
+    }
+
+    #[test]
+    fn a_play_during_a_paused_load_outlasts_an_answer_that_it_still_loads() {
+        let now = Instant::now();
+        let (mut control, sent) = loading_paused(now);
+        control.play(now);
+        control.receive(&still_loading_answer(&sent), now);
+
+        let messages = control.receive(&media_status("PAUSED", 0.0), now);
+
+        assert_eq!(types(&messages), [("web-5".to_owned(), "PLAY".to_owned())]);
+    }
+
+    #[test]
+    fn a_load_that_fails_after_an_answer_that_it_still_loads_is_failed() {
+        let now = Instant::now();
+        let mut control = Control::new(now);
+        control.receive(&receiver_status("s-1", "web-5"), now);
+        let sent = control.load(media(), 0.0, now);
+        control.receive(&still_loading_answer(&sent), now);
+
+        control.receive(&answer_of(&sent, "LOAD_FAILED"), now);
+
+        assert_eq!(
+            control.status().phase,
+            Phase::Failed(Failure::Refused("the device could not load the video".to_owned()))
+        );
+    }
+
+    #[test]
+    fn while_the_device_still_loads_only_the_loads_own_media_session_counts() {
+        let now = Instant::now();
+        let mut control = playing(now);
+        let first = control.load(media(), 0.0, now);
+        let second = control.load(media(), 0.0, now);
+        let reported = |session: i64| {
+            from_device("web-5", MEDIA, json!({ "type": "MEDIA_STATUS", "requestId": 0, "status": [{ "mediaSessionId": session, "playerState": "PLAYING" }] }))
+        };
+        control.receive(&answer_with(&first, json!({ "mediaSessionId": 4, "playerState": "PLAYING" })), now);
+        control.receive(&answer_with(&second, json!({ "mediaSessionId": 5, "playerState": "IDLE", "extendedStatus": { "playerState": "LOADING" } })), now);
+        control.receive(&reported(4), now);
+        assert_eq!(control.status().phase, Phase::Starting);
+
+        control.receive(&reported(5), now);
+
+        assert_eq!(control.status().phase, Phase::Playing);
     }
 
     #[test]

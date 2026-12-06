@@ -115,10 +115,12 @@ the Cast menu, whether UnlistD may use private networks: allow it, or no
 device shows up and none can reach the relay (UnlistD says so when a device
 could not).
 
-A cast plays in H.264, the one codec every Cast device plays, so at 1080p at
-most. The device is offered each H.264 quality up to the one set in the player
-and plays the best it can: a first- or second-generation Chromecast, for one,
-takes 1080p at 30 frames a second or 720p at 60.
+A cast plays in H.264, the one codec every Cast device plays. The device is
+offered each H.264 quality up to the one set in the player and plays the best
+it can: a first- or second-generation Chromecast, for one, takes 1080p at 30
+frames a second or 720p at 60. YouTube's H.264 stops at 1080p, so a cast does
+too, however high the player is set. A video with no H.264 at all is cast in
+the quality this computer would play, which an older Chromecast may not play.
 
 ### Chapters, queue and sleep timer
 
