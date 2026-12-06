@@ -524,6 +524,18 @@ const BOOKMARK_MENU_OUTER_WIDTH: f32 = BOOKMARK_MENU_WIDTH + 34.0;
 /// button or the point that was right-clicked.
 const MENU_CLEARANCE: f32 = 8.0;
 
+/// What the save menu keeps below the projects list: the projects' new-name
+/// field, the Playlists heading and separator, and the new-playlist field.
+const BOOKMARK_PROJECTS_RESERVE: f32 = 2.0 * BOOKMARK_NEW_PLAYLIST_HEIGHT + 40.0;
+/// The projects list's tallest.
+const BOOKMARK_PROJECTS_HEIGHT: f32 = 120.0;
+
+/// The projects list's height from what the menu has `left` for both lists:
+/// at most two fifths of it, so the playlists under it always keep the most.
+fn project_list_height(left: f32) -> f32 {
+    (left * 0.4).clamp(0.0, BOOKMARK_PROJECTS_HEIGHT)
+}
+
 /// Where the bookmark's menu opens, and the most height it may take.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct MenuPlace {
@@ -940,7 +952,7 @@ const CURSOR_HIDE_AFTER: Duration = Duration::from_millis(1500);
 
 /// The player's controls show the volume rail beside the mute button from
 /// this width; narrower, the clock needs the room.
-const HUD_VOLUME_WIDTH: f32 = 420.0;
+const HUD_VOLUME_WIDTH: f32 = 456.0;
 
 /// How quickly the top bar slides in and out. It is chrome rather than a page,
 /// so it moves faster than the sidebar slide.
@@ -8852,7 +8864,7 @@ impl App {
             // the right. A narrow player gives up the rail first, then the
             // length of the video, so the time itself is always whole.
             let volume_rail = hud_width >= HUD_VOLUME_WIDTH;
-            let buttons = if self.fullscreen { 4.0 } else { 5.0 };
+            let buttons = if self.fullscreen { 5.0 } else { 6.0 };
             let right_width = buttons * 34.0 + (buttons - 1.0) * 2.0 + if volume_rail { 74.0 } else { 0.0 };
             let left_width = 38.0 + 14.0 + if hud_width >= 380.0 { 72.0 } else { 0.0 };
             let room = (hud_width - left_width - right_width - t::SPACE_1).max(24.0);
@@ -9219,7 +9231,9 @@ impl App {
                 ui.add_space(2.0);
             }
             if projects {
-                self.project_picker_panel(ui, card, compact);
+                let bottom = top + room - 2.0 * f32::from(MARGIN);
+                let left = bottom - ui.cursor().top() - BOOKMARK_PROJECTS_RESERVE;
+                self.project_picker_panel(ui, card, compact, project_list_height(left));
                 ui.separator();
                 if !compact {
                     ui.add_space(2.0);
@@ -16678,6 +16692,10 @@ mod tests {
         assert_eq!(playlist_list_height(-20.0), 0.0);
         assert_eq!(playlist_list_height(120.0), 120.0);
         assert_eq!(playlist_list_height(900.0), BOOKMARK_PLAYLISTS_HEIGHT);
+        // Projects take a share of the lists' room, never all of it.
+        assert_eq!(project_list_height(-20.0), 0.0);
+        assert_eq!(project_list_height(100.0), 40.0);
+        assert_eq!(project_list_height(900.0), BOOKMARK_PROJECTS_HEIGHT);
     }
 
     #[test]

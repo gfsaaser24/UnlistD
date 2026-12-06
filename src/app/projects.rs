@@ -464,9 +464,9 @@ impl App {
 
     /// The Projects part of the watch page's save menu: each project with Add
     /// or Remove for this video, and a field that makes a new one with the
-    /// video in it. The list scrolls past a few rows so the playlists under
+    /// video in it. The list scrolls within `height`, so the playlists under
     /// it keep their room.
-    pub(super) fn project_picker_panel(&mut self, ui: &mut Ui, card: &VideoCard, compact: bool) {
+    pub(super) fn project_picker_panel(&mut self, ui: &mut Ui, card: &VideoCard, compact: bool, height: f32) {
         if !compact {
             ui.label(RichText::new("Projects").font(t::semibold(13.0)));
         }
@@ -478,7 +478,7 @@ impl App {
         }
         egui::ScrollArea::vertical()
             .id_salt("save-menu-projects")
-            .max_height(if compact { 72.0 } else { 120.0 })
+            .max_height(height)
             .show(ui, |ui| {
                 for (id, name) in names.iter() {
                     let inside = memberships.iter().any(|(member, _)| member == id);
