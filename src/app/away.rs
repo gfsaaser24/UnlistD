@@ -582,7 +582,7 @@ impl App {
         let play = Rect::from_center_size(rect.center(), Vec2::splat(44.0));
         let mut center = controls.new_child(egui::UiBuilder::new().max_rect(play));
         let (icon, hint) = transport_icon(snapshot.paused);
-        if t::player_primary_button(&mut center, icon, 44.0).on_hover_text(hint).clicked() {
+        if t::player_primary_button(&mut center, icon, 44.0).hint(hint).clicked() {
             action = Some(Action::TogglePause);
             pressed = true;
         }
@@ -820,7 +820,7 @@ impl App {
         if hovered {
             let response = ui
                 .interact(stop_rect, ui.id().with("now-playing-stop"), Sense::click())
-                .on_hover_text("Stop")
+                .hint("Stop")
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             t::paint_chrome_button(ui, stop_rect, &response, true, |painter, rect, color| {
                 t::paint_icon(painter, Rect::from_center_size(rect.center(), rect.size() * 0.58), &t::Icon::Close, color);
@@ -828,7 +828,7 @@ impl App {
             stop = Some(response);
         }
         let toggle_hint = if snapshot.paused { "Play" } else { "Pause" };
-        let toggle = toggle.on_hover_text(toggle_hint);
+        let toggle = toggle.hint(toggle_hint);
         let bar = bar.on_hover_cursor(egui::CursorIcon::PointingHand);
         if toggle.clicked() {
             self.act(Action::TogglePause);
@@ -942,7 +942,7 @@ fn overlay_button(ui: &Ui, rect: Rect, id: &str, icon: t::Icon, hint: &str) -> e
 fn toggle_button(ui: &Ui, rect: Rect, id: &str, icon: t::Icon, on: bool, hint: &str) -> egui::Response {
     let response = ui
         .interact(rect, ui.id().with(id), Sense::click())
-        .on_hover_text(hint)
+        .hint(hint)
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     let held = response.is_pointer_button_down_on();
     let fill = match (on, held, response.hovered()) {
@@ -984,7 +984,7 @@ fn open_page_button(ui: &Ui, rect: Rect, id: &str) -> egui::Response {
     }
     let response = ui
         .interact(rect, ui.id().with(id), Sense::click())
-        .on_hover_text(hint)
+        .hint(hint)
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     let held = response.is_pointer_button_down_on();
     let fill = match (held, response.hovered()) {
@@ -1224,7 +1224,7 @@ impl PopOutView {
             let play = Rect::from_center_size(rect.center(), Vec2::splat(48.0));
             let mut center = controls.new_child(egui::UiBuilder::new().max_rect(play));
             let (icon, hint) = transport_icon(snapshot.paused);
-            if t::player_primary_button(&mut center, icon, 48.0).on_hover_text(hint).clicked() {
+            if t::player_primary_button(&mut center, icon, 48.0).hint(hint).clicked() {
                 actions.push(Action::TogglePause);
             }
         }
@@ -1257,7 +1257,7 @@ impl PopOutView {
         );
         bottom.spacing_mut().item_spacing.x = 4.0;
         let (icon, hint) = transport_icon(snapshot.paused);
-        if rect.height() < 150.0 && t::player_icon_button(&mut bottom, icon, 32.0).on_hover_text(hint).clicked() {
+        if rect.height() < 150.0 && t::player_icon_button(&mut bottom, icon, 32.0).hint(hint).clicked() {
             actions.push(Action::TogglePause);
         }
         bottom.add_space(4.0);
@@ -1274,7 +1274,7 @@ impl PopOutView {
             if rect.width() >= 320.0 {
                 let shown = if muted { 0.0 } else { volume as f32 / 130.0 };
                 let (slider, _, target) = t::progress(ui, 72.0, shown, 3.0, t::ON_MEDIA);
-                slider.on_hover_text(format!("Volume {volume}% (Up / Down)"));
+                slider.hint(format!("Volume {volume}% (Up / Down)"));
                 if let Some(target) = target {
                     actions.push(Action::Volume((target * 130.0).round() as i32));
                 }
@@ -1284,7 +1284,7 @@ impl PopOutView {
             } else {
                 (t::Icon::Volume, "Mute (M)")
             };
-            if t::player_icon_button(ui, icon, 32.0).on_hover_text(hint).clicked() {
+            if t::player_icon_button(ui, icon, 32.0).hint(hint).clicked() {
                 actions.push(Action::ToggleMute);
             }
         });

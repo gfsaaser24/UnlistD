@@ -12,7 +12,7 @@ use crate::notes::{self, LinkAction};
 use crate::signin;
 use crate::stream::{self, Resolved, Streams};
 use crate::sync::{self, SyncReport, SyncSettings};
-use crate::theme as t;
+use crate::theme::{self as t, Hint};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Rect, RichText, Sense, Stroke,
     Ui, Vec2,
@@ -4487,7 +4487,7 @@ impl App {
         } else {
             "Open sync settings".to_string()
         };
-        response.on_hover_text(hint);
+        response.hint(hint);
     }
 
     /// The one true sync state, shared by the top bar and the Settings card:
@@ -6092,7 +6092,7 @@ impl App {
                     if response.clicked() {
                         self.open_settings(SettingsLink::Update);
                     }
-                    response.on_hover_text(format!("Update to UnlistD {}", release.version));
+                    response.hint(format!("Update to UnlistD {}", release.version));
                 }
 
                 // The update pill owns this corner when there is one, so the
@@ -6152,7 +6152,7 @@ impl App {
                             )
                         });
                     }
-                    toggle.on_hover_text(if self.sidebar_hover {
+                    toggle.hint(if self.sidebar_hover {
                         if self.sidebar_visible {
                             "Unpin sidebar"
                         } else {
@@ -7997,7 +7997,7 @@ impl App {
                     cancel = escape || t::quiet_button(ui, "Cancel").clicked();
                 }
                 None => {
-                    if settings_tab_chip(ui, false, "+").on_hover_text("New tab").clicked() {
+                    if settings_tab_chip(ui, false, "+").hint("New tab").clicked() {
                         open_new = true;
                     }
                 }
@@ -8010,7 +8010,7 @@ impl App {
                 ui.add_space(6.0);
                 let label = if self.all_editor.is_some() { "Done" } else { "Edit feed" };
                 toggle_all_editor = t::quiet_button(ui, label)
-                    .on_hover_text("Choose which subscriptions show in All")
+                    .hint("Choose which subscriptions show in All")
                     .clicked();
                 let note = match self.feed_hidden.len() {
                     0 => None,
@@ -8181,7 +8181,7 @@ impl App {
                 ui.add_space(12.0);
                 let label = if editor.confirm_delete { "Click again to delete" } else { "Delete tab" };
                 if t::danger_button(ui, label)
-                    .on_hover_text("Deletes the tab only. Your subscriptions stay.")
+                    .hint("Deletes the tab only. Your subscriptions stay.")
                     .clicked()
                 {
                     delete = editor.confirm_delete;
@@ -8463,12 +8463,13 @@ impl App {
             1 => "In 1 tab".to_string(),
             n => format!("In {n} tabs"),
         };
-        let response = t::quiet_button(ui, &label).on_hover_text("Group this channel in a Subscriptions tab");
+        let response = t::quiet_button(ui, &label).hint("Group this channel in a Subscriptions tab");
 
         let mut toggle: Option<(String, bool)> = None;
         let mut create = false;
         let mut open_field = false;
         let shown = egui::Popup::menu(&response)
+            .frame(t::panel_menu_frame())
             .align(egui::RectAlign::BOTTOM_END)
             .gap(6.0)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -8630,7 +8631,7 @@ impl App {
                     } else {
                         ("Hide from feed", "Stay subscribed, but leave this channel’s videos out of the All tab of Subscriptions")
                     };
-                    if t::quiet_button(ui, label).on_hover_text(hint).clicked() {
+                    if t::quiet_button(ui, label).hint(hint).clicked() {
                         self.set_channel_hidden(&id, !hidden);
                     }
                 }
@@ -8845,7 +8846,7 @@ impl App {
                 (t::Icon::Pause, "Pause (Space)")
             };
             if t::player_primary_button(ui, kind, 38.0)
-                .on_hover_text(label)
+                .hint(label)
                 .clicked()
             {
                 self.player.toggle_pause();
@@ -8853,13 +8854,13 @@ impl App {
             if hud_width >= 380.0 {
                 ui.add_space(4.0);
                 if t::player_icon_button(ui, t::Icon::SkipBack, 34.0)
-                    .on_hover_text("Back 10 seconds (J)")
+                    .hint("Back 10 seconds (J)")
                     .clicked()
                 {
                     self.seek_by(-10.0);
                 }
                 if t::player_icon_button(ui, t::Icon::SkipForward, 34.0)
-                    .on_hover_text("Forward 10 seconds (L)")
+                    .hint("Forward 10 seconds (L)")
                     .clicked()
                 {
                     self.seek_by(10.0);
@@ -8922,20 +8923,20 @@ impl App {
                     (t::Icon::Fullscreen, "Fullscreen (F)")
                 };
                 if t::player_icon_button(ui, full_icon, 34.0)
-                    .on_hover_text(full_hint)
+                    .hint(full_hint)
                     .clicked()
                 {
                     self.toggle_fullscreen(ui.ctx());
                 }
                 if !full
                     && t::player_icon_button(ui, t::Icon::PopOut, 34.0)
-                        .on_hover_text("Pop out")
+                        .hint("Pop out")
                         .clicked()
                 {
                     self.pop_out();
                 }
                 let settings = t::player_icon_button(ui, t::Icon::Settings, 34.0)
-                    .on_hover_text("Playback settings");
+                    .hint("Playback settings");
                 let mut popup = egui::Popup::menu(&settings)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .align(egui::RectAlign::TOP_END)
@@ -9062,7 +9063,7 @@ impl App {
                     (t::Icon::Volume, "Mute (M)")
                 };
                 if t::player_icon_button(ui, mute_icon, 34.0)
-                    .on_hover_text(mute_hint)
+                    .hint(mute_hint)
                     .clicked()
                 {
                     self.set_muted(!muted);
@@ -9074,7 +9075,7 @@ impl App {
                 let shown = if muted { 0.0 } else { volume as f32 / 130.0 };
                 if volume_rail {
                     let (slider, _, target) = t::progress(ui, 72.0, shown, 3.0, t::ON_MEDIA);
-                    slider.on_hover_text(format!("Volume {volume}% (Up / Down)"));
+                    slider.hint(format!("Volume {volume}% (Up / Down)"));
                     if let Some(target) = target {
                         self.set_volume((target * 130.0).round() as i32);
                     }
@@ -9091,12 +9092,13 @@ impl App {
         let saved = self.saved_ids.contains(&card.id);
         let icon = if saved { t::Icon::BookmarkCheck } else { t::Icon::Bookmark };
         let response = t::player_icon_button(ui, icon, 34.0)
-            .on_hover_text(if saved { "Saved · playlists and projects" } else { "Save, or add to a playlist or project" });
+            .hint(if saved { "Saved · playlists and projects" } else { "Save, or add to a playlist or project" });
         // From the control bar the menu opens clear of the whole bar, not
         // just of the button, so it never covers the controls.
         let anchor = bar.unwrap_or(response.rect);
         let place = bookmark_menu_place(self.menu_area(ui.ctx()), anchor, response.rect);
         let mut popup = egui::Popup::menu(&response)
+            .frame(t::panel_menu_frame())
             .align(place.align)
             .align_alternatives(&[])
             .gap(place.gap)
@@ -9114,7 +9116,7 @@ impl App {
     /// The share button in the player's control bar: the video's YouTube link
     /// to copy, from the start or from where it is now, or to open.
     fn watch_share(&mut self, ui: &mut Ui, card: &VideoCard) {
-        let response = t::player_icon_button(ui, t::Icon::Share, 34.0).on_hover_text("Share");
+        let response = t::player_icon_button(ui, t::Icon::Share, 34.0).hint("Share");
         let popup = egui::Popup::menu(&response)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .align(egui::RectAlign::TOP_END)
@@ -9285,7 +9287,7 @@ impl App {
             let glyph = rect.width() * if held { 0.56 } else { 0.62 };
             t::paint_icon(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(glyph)), &icon, color);
         }
-        let response = response.on_hover_text(if saved {
+        let response = response.hint(if saved {
             "Saved · click to remove, right-click for playlists"
         } else {
             "Save for later · right-click for playlists"
@@ -9294,7 +9296,9 @@ impl App {
             self.set_saved(&card(), !saved);
         }
         let mut popup =
-            egui::Popup::context_menu(&response).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            egui::Popup::context_menu(&response)
+                .frame(t::panel_menu_frame())
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
         // Debug aid for captures, which cannot right-click:
         // `UNLISTD_SHOT_MENU=card:<video id>` opens that card's menu where a
         // right-click on its save button would.
@@ -9337,7 +9341,7 @@ impl App {
             let glyph = rect.width() * if held { 0.5 } else { 0.56 };
             t::paint_icon(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(glyph)), &t::Icon::Copy, t::ON_MEDIA);
         }
-        if response.on_hover_text("Copy the YouTube link").clicked() {
+        if response.hint("Copy the YouTube link").clicked() {
             ui.ctx().copy_text(youtube_link(video_id));
             self.toast("Link copied");
         }
@@ -9351,12 +9355,13 @@ impl App {
             format!("Queue · {}", self.queue.len())
         };
         let response = t::quiet_button(ui, &label)
-            .on_hover_text("Videos lined up after this one");
+            .hint("Videos lined up after this one");
         let mut play: Option<usize> = None;
         let mut hovered: Option<(String, bool)> = None;
         let mut remove: Option<usize> = None;
         let mut clear = false;
         let mut popup = egui::Popup::menu(&response)
+            .frame(t::panel_menu_frame())
             .align(egui::RectAlign::BOTTOM_START)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
         if self.shot_menu("queue") {
@@ -9458,7 +9463,7 @@ impl App {
             format!("Notes · {}", notes.len())
         };
         let response = t::quiet_button(ui, &label)
-            .on_hover_text("Timestamped notes for this video");
+            .hint("Timestamped notes for this video");
         let at = if playing_this {
             self.player.snapshot().position
         } else {
@@ -9468,6 +9473,7 @@ impl App {
         let mut seek: Option<f64> = None;
         let mut delete: Option<String> = None;
         egui::Popup::menu(&response)
+            .frame(t::panel_menu_frame())
             .align(egui::RectAlign::BOTTOM_START)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
@@ -9726,7 +9732,7 @@ impl App {
         if !note.open && note.is_empty() && !note.dirty {
             ui.horizontal(|ui| {
                 let write = t::quiet_button(ui, "Write a note")
-                    .on_hover_text("A Markdown note for this video, kept on this machine");
+                    .hint("A Markdown note for this video, kept on this machine");
                 if write.clicked() {
                     note.open = true;
                     note.view = NoteView::Edit;
@@ -11033,7 +11039,7 @@ impl App {
                             } else {
                                 format!("Next: {short}")
                             };
-                            let button = t::quiet_button(ui, &label).on_hover_text(&next.title);
+                            let button = t::quiet_button(ui, &label).hint(&next.title);
                             if button.hovered() {
                                 self.prefetch_hover(&next.id, next.live);
                             }
@@ -11055,7 +11061,7 @@ impl App {
                         self.paint_avatar(ui, &card.channel_name, &card.channel_avatar, 34.0);
                         let name = RichText::new(&card.channel_name).font(t::semibold(14.0));
                         if !card.channel_id.is_empty() {
-                            if ui.link(name).on_hover_text("Open channel").clicked() {
+                            if ui.link(name).hint("Open channel").clicked() {
                                 self.navigate(Route::Channel(card.channel_id.clone()));
                             }
                             let subscribed = self.subs.iter().any(|sub| sub.channel_id == card.channel_id);
@@ -11192,7 +11198,6 @@ impl App {
                                     .truncate()
                                     .sense(Sense::click()),
                             )
-                            .on_hover_text(&video.title)
                             .on_hover_cursor(egui::CursorIcon::PointingHand);
                         open_title |= title.clicked();
                         title_hovered = title.hovered();
@@ -11491,9 +11496,11 @@ impl App {
                                     .size(12.0)
                                     .color(color),
                             )
-                            .truncate(),
+                            .truncate()
+                            // Its own tooltip says more than the cut line.
+                            .show_tooltip_when_elided(false),
                         )
-                        .on_hover_text(status);
+                        .hint(status);
                         if row.state == DownloadState::Running && !cancelling {
                             let fraction = progress
                                 .as_ref()
@@ -11538,7 +11545,7 @@ impl App {
                         DownloadState::Done => {
                             let file = Path::new(&row.file_path);
                             if t::quiet_button(ui, "Remove from list")
-                                .on_hover_text("The file stays where it is.")
+                                .hint("The file stays where it is.")
                                 .clicked()
                             {
                                 self.remove_download(row.id);
@@ -12415,11 +12422,12 @@ impl App {
             if let Some(pos) = response.hover_pos() {
                 let index = (((pos.x - rect.left()) / step) as usize).min(count - 1);
                 if let Some(day) = stats.daily.get(index) {
-                    response.on_hover_text(format!(
-                        "{} · {}",
-                        day.day,
-                        t::format_long(day.seconds)
-                    ));
+                    // Under the hovered day's bar, not the middle of the chart.
+                    let column = Rect::from_min_size(
+                        egui::pos2(rect.left() + index as f32 * step, rect.top()),
+                        Vec2::new(step, rect.height()),
+                    );
+                    response.hint_at(column, format!("{} · {}", day.day, t::format_long(day.seconds)));
                 }
             }
         });
@@ -12824,8 +12832,7 @@ impl App {
                             .color(t::dim_2()),
                     )
                     .truncate(),
-                )
-                .on_hover_text(path);
+                );
             });
             ui.label(
                 RichText::new(
@@ -13344,7 +13351,7 @@ impl App {
                             ),
                         };
                         if button
-                            .on_hover_text(hint)
+                            .hint(hint)
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
                         {
@@ -13441,7 +13448,7 @@ impl App {
                             let active = current == path;
                             let button = t::chip(ui, active, &name, 12.0, 28.0);
                             if button
-                                .on_hover_text(format!("Keep the snapshot in {path}"))
+                                .hint(format!("Keep the snapshot in {path}"))
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
@@ -13848,8 +13855,7 @@ impl App {
                         egui::Label::new(RichText::new(&entry.title).size(13.0))
                             .truncate()
                             .sense(Sense::click()),
-                    )
-                    .on_hover_text(&entry.title);
+                    );
                 clicked |= title.clicked() || (response.clicked() && !over_save);
                 // The history does not know which of its videos are live.
                 if response.hovered() || title.hovered() {
@@ -13883,7 +13889,7 @@ impl App {
         let mut response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
         if !titled {
             // The title is not under the picture, so the picture names it.
-            response = response.on_hover_text(&card.title);
+            response = response.hint(&card.title);
         }
         // The card being opened has already lifted off the page; leave an empty
         // cell so only the travelling image is visible.
@@ -13956,7 +13962,6 @@ impl App {
                     .truncate()
                     .sense(Sense::click()),
             )
-            .on_hover_text(&card.title)
             .on_hover_cursor(egui::CursorIcon::PointingHand)
         });
         // The card's menu: a right-click on the picture or the title.
@@ -15345,7 +15350,7 @@ fn gated_button(ui: &mut Ui, label: &str, reason: Option<&str>) -> bool {
         .inner;
     match reason {
         Some(reason) => {
-            response.on_disabled_hover_text(reason);
+            response.disabled_hint(reason);
             false
         }
         None => response.clicked(),
@@ -15717,7 +15722,7 @@ fn note_tags(ui: &mut Ui, note: &mut NoteEditor) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
         for (index, tag) in note.tags.iter().enumerate() {
-            if tag_chip(ui, tag).on_hover_text("Remove this tag").clicked() {
+            if tag_chip(ui, tag).hint("Remove this tag").clicked() {
                 remove = Some(index);
             }
         }
@@ -15880,7 +15885,7 @@ fn moment_rows(ui: &mut Ui, moments: &[db::VideoNote]) -> (Option<f64>, Option<S
             let time = RichText::new(t::format_clock(moment.seconds))
                 .font(t::semibold(13.0))
                 .color(ui.visuals().hyperlink_color);
-            if ui.link(time).on_hover_text("Play from here").clicked() {
+            if ui.link(time).hint("Play from here").clicked() {
                 seek = Some(moment.seconds);
             }
             // The text wraps short of the row's end, where × always sits.
@@ -15897,7 +15902,7 @@ fn moment_rows(ui: &mut Ui, moments: &[db::VideoNote]) -> (Option<f64>, Option<S
             t::paint_chrome_button(ui, cross, &response, true, |painter, rect, color| {
                 painter.text(rect.center(), Align2::CENTER_CENTER, "×", t::regular(14.0), color);
             });
-            if response.on_hover_text("Delete this note").clicked() {
+            if response.hint("Delete this note").clicked() {
                 delete = Some(moment.id.clone());
             }
         });
