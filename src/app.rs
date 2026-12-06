@@ -529,11 +529,19 @@ const MENU_CLEARANCE: f32 = 8.0;
 const BOOKMARK_PROJECTS_RESERVE: f32 = 2.0 * BOOKMARK_NEW_PLAYLIST_HEIGHT + 40.0;
 /// The projects list's tallest.
 const BOOKMARK_PROJECTS_HEIGHT: f32 = 120.0;
+/// One row of a list in the save menu: a name with its Add or Remove button.
+const BOOKMARK_ROW_HEIGHT: f32 = 36.0;
 
 /// The projects list's height from what the menu has `left` for both lists:
 /// at most two fifths of it, so the playlists under it always keep the most.
+/// Zero when that is less than a row: the projects then fold into one button.
 fn project_list_height(left: f32) -> f32 {
-    (left * 0.4).clamp(0.0, BOOKMARK_PROJECTS_HEIGHT)
+    let height = (left * 0.4).min(BOOKMARK_PROJECTS_HEIGHT);
+    if height < BOOKMARK_ROW_HEIGHT {
+        0.0
+    } else {
+        height
+    }
 }
 
 /// Where the bookmark's menu opens, and the most height it may take.
@@ -16695,6 +16703,8 @@ mod tests {
         // Projects take a share of the lists' room, never all of it.
         assert_eq!(project_list_height(-20.0), 0.0);
         assert_eq!(project_list_height(100.0), 40.0);
+        // Less than a row folds the projects into a button.
+        assert_eq!(project_list_height(80.0), 0.0);
         assert_eq!(project_list_height(900.0), BOOKMARK_PROJECTS_HEIGHT);
     }
 
