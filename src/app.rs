@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 use crate::update::{self, Release};
 
 mod away;
+mod cast;
 mod projects;
 
 /// Left inset shared by the sidebar heading, nav labels and channel rows, so
@@ -1235,6 +1236,9 @@ struct Backend {
     /// player may not have reported that position yet, and reports `0:00` as
     /// not started.
     last_seek: Option<f64>,
+    /// The device the video plays on while casting. Every call below goes
+    /// to it instead of to mpv, which stays idle meanwhile.
+    cast: Option<cast::Remote>,
 }
 
 impl Backend {
@@ -1258,6 +1262,7 @@ impl Backend {
             muted,
             quality,
             last_seek: None,
+            cast: None,
         };
         backend.embedded.set_speed(backend.speed);
         backend.embedded.set_muted(backend.muted);
@@ -1284,12 +1289,17 @@ impl Backend {
         self.mode == PlaybackMode::External
     }
 
+    fn is_casting(&self) -> bool {
+        self.cast.is_some()
+    }
+
     fn configure(&mut self, mode: PlaybackMode, mpv: PathBuf) {
         let path_changed = mpv != self.mpv;
         if self.mode == mode && !path_changed {
             return;
         }
-        self.stop();
+        // A cast plays on: only the players on this computer change.
+        self.stop_here();
         if path_changed {
             if let Some(mut external) = self.external.take() {
                 external.quit();
@@ -1306,6 +1316,9 @@ impl Backend {
     }
 
     fn snapshot(&self) -> crate::embed::Snapshot {
+        if let Some(cast) = &self.cast {
+            return cast.snapshot();
+        }
         if self.is_external() {
             if let Some(external) = &self.external {
                 return external.snapshot();
@@ -1315,6 +1328,9 @@ impl Backend {
     }
 
     fn now(&self) -> Option<&crate::embed::NowPlaying> {
+        if let Some(cast) = &self.cast {
+            return cast.now.as_ref();
+        }
         if self.is_external() {
             if let Some(external) = &self.external {
                 return external.now.as_ref();
@@ -1324,6 +1340,9 @@ impl Backend {
     }
 
     fn volume(&self) -> i32 {
+        if let Some(cast) = &self.cast {
+            return cast.volume();
+        }
         if self.is_external() {
             if let Some(external) = &self.external {
                 return external.volume;
@@ -1332,7 +1351,20 @@ impl Backend {
         self.embedded.volume
     }
 
+    /// The top of the volume range: mpv amplifies to 130%, a cast device's
+    /// own volume stops at 100.
+    fn volume_max(&self) -> i32 {
+        if self.is_casting() { 100 } else { 130 }
+    }
+
+    fn is_muted(&self) -> bool {
+        self.cast.as_ref().map_or(self.muted, cast::Remote::muted)
+    }
+
     fn is_active(&self) -> bool {
+        if let Some(cast) = &self.cast {
+            return cast.now.is_some();
+        }
         if self.is_external() {
             self.external
                 .as_ref()
@@ -1352,6 +1384,16 @@ impl Backend {
         duration_hint: i64,
     ) -> Result<(), String> {
         self.last_seek = None;
+        if let Some(cast) = &mut self.cast {
+            cast.begin(crate::embed::NowPlaying {
+                video_id: video_id.to_owned(),
+                title: title.to_owned(),
+                channel_id: channel_id.to_owned(),
+                channel_name: channel_name.to_owned(),
+                duration_hint,
+            });
+            return Ok(());
+        }
         if self.is_external() {
             self.ensure_external();
             if let Some(external) = &mut self.external {
@@ -1385,6 +1427,9 @@ impl Backend {
     }
 
     fn warm(&mut self) {
+        if self.is_casting() {
+            return;
+        }
         if self.is_external() {
             self.ensure_external();
             if let Some(external) = &mut self.external {
@@ -1396,6 +1441,10 @@ impl Backend {
     }
 
     fn toggle_pause(&mut self) {
+        if let Some(cast) = &mut self.cast {
+            cast.toggle_pause();
+            return;
+        }
         if self.is_external() {
             if let Some(external) = &mut self.external {
                 external.toggle_pause();
@@ -1406,6 +1455,10 @@ impl Backend {
     }
 
     fn set_paused(&mut self, paused: bool) {
+        if let Some(cast) = &mut self.cast {
+            cast.set_paused(paused);
+            return;
+        }
         if self.is_external() {
             if let Some(external) = &mut self.external {
                 external.set_paused(paused);
@@ -1417,6 +1470,10 @@ impl Backend {
 
     fn seek_to(&mut self, seconds: f64) {
         self.last_seek = Some(seconds);
+        if let Some(cast) = &mut self.cast {
+            cast.seek_to(seconds);
+            return;
+        }
         if self.is_external() {
             if let Some(external) = &mut self.external {
                 external.seek_to(seconds);
@@ -1427,6 +1484,10 @@ impl Backend {
     }
 
     fn set_volume(&mut self, volume: i32) {
+        if let Some(cast) = &mut self.cast {
+            cast.set_volume(volume);
+            return;
+        }
         self.embedded.set_volume(volume);
         if let Some(external) = &mut self.external {
             external.set_volume(volume);
@@ -1441,6 +1502,9 @@ impl Backend {
 
     fn set_speed(&mut self, speed: f64) {
         self.speed = speed.clamp(0.25, 4.0);
+        if let Some(cast) = &self.cast {
+            cast.set_speed(self.speed);
+        }
         self.embedded.set_speed(self.speed);
         if let Some(external) = &mut self.external {
             external.set_speed(self.speed);
@@ -1448,6 +1512,10 @@ impl Backend {
     }
 
     fn set_muted(&mut self, muted: bool) {
+        if let Some(cast) = &self.cast {
+            cast.set_muted(muted);
+            return;
+        }
         self.muted = muted;
         self.embedded.set_muted(muted);
         if let Some(external) = &mut self.external {
@@ -1459,7 +1527,18 @@ impl Backend {
         self.quality = quality;
     }
 
+    /// Stops the video. While casting the cast goes on, for the next video.
     fn stop(&mut self) {
+        self.last_seek = None;
+        if let Some(cast) = &mut self.cast {
+            cast.stop();
+            return;
+        }
+        self.stop_here();
+    }
+
+    /// Stops the player on this computer, the built-in one or mpv.
+    fn stop_here(&mut self) {
         self.last_seek = None;
         if self.is_external() {
             if let Some(external) = &mut self.external {
@@ -1473,7 +1552,7 @@ impl Backend {
     /// Where the embedded picture stalled, once. The external player's
     /// window is its own, so it has none.
     fn take_stall(&self) -> Option<f64> {
-        if self.is_external() {
+        if self.is_external() || self.is_casting() {
             None
         } else {
             self.embedded.take_stall()
@@ -1481,7 +1560,7 @@ impl Backend {
     }
 
     fn reopen(&self, position: f64) {
-        if !self.is_external() {
+        if !self.is_external() && !self.is_casting() {
             self.embedded.reopen(position);
         }
     }
@@ -1497,6 +1576,9 @@ impl Backend {
     }
 
     fn quit(&mut self) {
+        if let Some(cast) = self.cast.take() {
+            cast.finish();
+        }
         self.embedded.quit();
         if let Some(external) = &mut self.external {
             external.quit();
@@ -1504,13 +1586,13 @@ impl Backend {
     }
 
     fn paint(&self, ui: &egui::Ui, rect: Rect) {
-        if !self.is_external() {
+        if !self.is_external() && !self.is_casting() {
             self.embedded.paint(ui, rect);
         }
     }
 
     fn paint_surface(&self, ui: &egui::Ui, rect: Rect, radius: f32, resizing: bool) {
-        if !self.is_external() {
+        if !self.is_external() && !self.is_casting() {
             self.embedded.paint_surface(ui, rect, radius, resizing);
         }
     }
@@ -1773,6 +1855,8 @@ pub struct App {
     /// The playing video away from its page: where its picture goes, the
     /// mini player and the pop-out window.
     away: away::AwayState,
+    /// The search for cast devices and the relay casts are served through.
+    cast: cast::CastState,
     /// Last background sync attempt, so auto-sync does not hammer the cloud
     /// client every frame.
     last_auto_sync: Instant,
@@ -2205,6 +2289,7 @@ impl App {
             hardware_decoding,
             gpu_vendors: None,
             away,
+            cast: cast::CastState::default(),
             last_auto_sync: Instant::now(),
             sync_clouds: Vec::new(),
             sync_rclone_binary: None,
@@ -2786,8 +2871,8 @@ impl App {
             match event {
                 gilrs::EventType::ButtonPressed(button, _) => match button {
                     gilrs::Button::South => self.player.toggle_pause(),
-                    gilrs::Button::West => self.set_muted(!self.player.muted),
-                    gilrs::Button::North => self.toggle_fullscreen(ctx),
+                    gilrs::Button::West => self.set_muted(!self.player.is_muted()),
+                    gilrs::Button::North if !self.player.is_casting() => self.toggle_fullscreen(ctx),
                     gilrs::Button::DPadLeft => self.seek_by(-10.0),
                     gilrs::Button::DPadRight => self.seek_by(10.0),
                     gilrs::Button::DPadUp => self.set_volume(self.player.volume() + 5),
@@ -4592,6 +4677,13 @@ impl App {
     /// Start a video at a specific second, used by timestamped notes. `None`
     /// keeps the usual resume point.
     fn start_playback_at(&mut self, card: &VideoCard, at: Option<f64>) {
+        self.start_playback_with(card, at, true, false);
+    }
+
+    /// Start a video at `at`, or its usual resume point. `new_view` counts
+    /// it as watched once more; a video that moves to another player goes
+    /// on as the view it was, and `paused` when it was paused there.
+    fn start_playback_with(&mut self, card: &VideoCard, at: Option<f64>, new_view: bool, paused: bool) {
         if self.away_refuses(&card.id) {
             return;
         }
@@ -4619,12 +4711,18 @@ impl App {
             self.toast(err);
             return;
         }
+        // Before the stream loads, so that it loads paused.
+        if paused {
+            self.player.set_paused(true);
+        }
 
         self.attempted = Some(card.id.clone());
         self.last_pos = start_at;
         self.watch_acc = 0.0;
         self.last_flush = Instant::now();
-        self.record_view(card, start_at);
+        if new_view {
+            self.record_view(card, start_at);
+        }
         self.load_probe = Some(LoadProbe {
             id: card.id.clone(),
             clicked_at: Instant::now(),
@@ -4668,6 +4766,11 @@ impl App {
         let start_at = if stream.live { 0.0 } else { start_at };
         if self.away.aids.log {
             eprintln!("[away] load {id} at {start_at:.1}");
+        }
+        let speed = self.player.speed;
+        if let Some(cast) = &mut self.player.cast {
+            cast.load(stream, start_at, speed);
+            return;
         }
         self.player
             .load(&stream.video, stream.audio.as_deref(), id, start_at);
@@ -4899,16 +5002,22 @@ impl App {
 
     fn set_muted(&mut self, muted: bool) {
         self.player.set_muted(muted);
-        let _ = self.with_db(|conn| db::set_setting(conn, "muted", if muted { "1" } else { "0" }));
+        // A cast device's mute is its own, not this computer's setting.
+        if !self.player.is_casting() {
+            let _ = self.with_db(|conn| db::set_setting(conn, "muted", if muted { "1" } else { "0" }));
+        }
     }
 
     fn set_volume(&mut self, volume: i32) {
-        let volume = volume.clamp(0, 130);
+        let volume = volume.clamp(0, self.player.volume_max());
         self.player.set_volume(volume);
-        if volume > 0 && self.player.muted {
+        if volume > 0 && self.player.is_muted() {
             self.set_muted(false);
         }
-        let _ = self.with_db(|conn| db::set_setting(conn, "volume", &volume.to_string()));
+        // The same for its volume.
+        if !self.player.is_casting() {
+            let _ = self.with_db(|conn| db::set_setting(conn, "volume", &volume.to_string()));
+        }
     }
 
     fn set_quality(&mut self, quality: Quality) {
@@ -6507,6 +6616,7 @@ impl App {
         self.on_playing_page()
             && self.player.is_active()
             && !self.player.is_external()
+            && !self.player.is_casting()
             && self.away.detached != crate::pip::Detached::PopOut
     }
 
@@ -7015,7 +7125,7 @@ impl App {
                 // Now playing sits under the list, so it shows however long
                 // the list is.
                 let now_playing = if self.picture() == crate::pip::Picture::SoundOnly
-                    || (self.player.is_active() && self.player.is_external())
+                    || (self.player.is_active() && (self.player.is_external() || self.player.is_casting()))
                 {
                     away::NOW_PLAYING_HEIGHT + 16.0
                 } else {
@@ -8734,7 +8844,11 @@ impl App {
         let pointer = ui.ctx().pointer_hover_pos();
         let pointer_over = pointer.is_some_and(|pos| poster.contains(pos));
         let over_hud = pointer.is_some_and(|pos| rect.contains(pos));
-        let menu_open = self.playback_menu_open || self.bookmark_menu_open || self.share_menu_open || over_hud;
+        let menu_open = self.playback_menu_open
+            || self.bookmark_menu_open
+            || self.share_menu_open
+            || self.cast.menu_open
+            || over_hud;
         // Show on movement over the picture, while paused, or while using the
         // menu. Resting lets them fade; resting on the controls keeps them up.
         let show = snapshot.paused
@@ -8868,7 +8982,16 @@ impl App {
             // the right. A narrow player gives up the rail first, then the
             // length of the video, so the time itself is always whole.
             let volume_rail = hud_width >= HUD_VOLUME_WIDTH;
-            let buttons = if self.fullscreen { 5.0 } else { 6.0 };
+            // While casting the picture is on the device: no fullscreen and
+            // no pop-out.
+            let casting = self.player.is_casting();
+            let buttons = if casting {
+                5.0
+            } else if self.fullscreen {
+                6.0
+            } else {
+                7.0
+            };
             let right_width = buttons * 34.0 + (buttons - 1.0) * 2.0 + if volume_rail { 74.0 } else { 0.0 };
             let left_width = 38.0 + 14.0 + if hud_width >= 380.0 { 72.0 } else { 0.0 };
             let room = (hud_width - left_width - right_width - t::SPACE_1).max(24.0);
@@ -8917,19 +9040,22 @@ impl App {
                 } else {
                     (t::Icon::Fullscreen, "Fullscreen (F)")
                 };
-                if t::player_icon_button(ui, full_icon, 34.0)
-                    .hint(full_hint)
-                    .clicked()
+                if !casting
+                    && t::player_icon_button(ui, full_icon, 34.0)
+                        .hint(full_hint)
+                        .clicked()
                 {
                     self.toggle_fullscreen(ui.ctx());
                 }
                 if !full
+                    && !casting
                     && t::player_icon_button(ui, t::Icon::PopOut, 34.0)
                         .hint("Pop out")
                         .clicked()
                 {
                     self.pop_out();
                 }
+                self.cast_button(ui);
                 let settings = t::player_icon_button(ui, t::Icon::Settings, 34.0)
                     .hint("Playback settings");
                 let mut popup = egui::Popup::menu(&settings)
@@ -8942,7 +9068,7 @@ impl App {
                 if self.shot_path.is_some()
                     && std::env::var("UNLISTD_SHOT_MENU")
                         .is_ok_and(|menu| {
-                            !matches!(menu.trim(), "bookmark" | "bookmark-title" | "queue" | "description")
+                            !matches!(menu.trim(), "bookmark" | "bookmark-title" | "queue" | "description" | "cast")
                                 && !menu.starts_with("card:")
                         })
                 {
@@ -8960,6 +9086,7 @@ impl App {
                     ui.add_space(2.0);
 
                     let volume = self.player.volume();
+                    let top = self.player.volume_max() as f32;
                     t::caption(ui, "Volume");
                     ui.horizontal(|ui| {
                         let rail = (ui.available_width() - 42.0).max(80.0);
@@ -8968,9 +9095,9 @@ impl App {
                             Layout::left_to_right(Align::Center),
                             |ui| {
                                 let (_, _, target) =
-                                    t::progress(ui, rail, volume as f32 / 130.0, 3.0, t::text());
+                                    t::progress(ui, rail, volume as f32 / top, 3.0, t::text());
                                 if let Some(target) = target {
-                                    self.set_volume((target * 130.0).round() as i32);
+                                    self.set_volume((target * top).round() as i32);
                                 }
                             },
                         );
@@ -9051,7 +9178,7 @@ impl App {
 
                 self.watch_bookmark(ui, card, Some(rect));
                 self.watch_share(ui, card);
-                let muted = self.player.muted;
+                let muted = self.player.is_muted();
                 let (mute_icon, mute_hint) = if muted {
                     (t::Icon::VolumeMuted, "Unmute (M)")
                 } else {
@@ -9067,12 +9194,13 @@ impl App {
                 // only slider is inside the playback menu, where nobody looks.
                 // Dragging it while muted unmutes, as `set_volume` does.
                 let volume = self.player.volume();
-                let shown = if muted { 0.0 } else { volume as f32 / 130.0 };
+                let top = self.player.volume_max() as f32;
+                let shown = if muted { 0.0 } else { volume as f32 / top };
                 if volume_rail {
                     let (slider, _, target) = t::progress(ui, 72.0, shown, 3.0, t::ON_MEDIA);
                     slider.hint(format!("Volume {volume}% (Up / Down)"));
                     if let Some(target) = target {
-                        self.set_volume((target * 130.0).round() as i32);
+                        self.set_volume((target * top).round() as i32);
                     }
                 }
             });
@@ -10855,11 +10983,17 @@ impl App {
                     // Once mpv has produced a frame, the video surface replaces
                     // the poster; the paint callback composites it in this rect.
                     let external = self.player.is_external();
+                    // While casting the player is the device's remote, in
+                    // either playback mode.
+                    let casting = self.player.is_casting();
                     let popped = !external
+                        && !casting
                         && playing_this
                         && self.away.detached == crate::pip::Detached::PopOut;
                     let video_ready = !external && !popped && playing_this && snapshot.started;
-                    if external {
+                    if casting && playing_this {
+                        self.casting_poster(ui, poster, &id);
+                    } else if external {
                         self.paint_poster(ui, poster, &id);
                         if playing_this {
                             ui.painter().rect_filled(
@@ -10994,7 +11128,8 @@ impl App {
                         );
                     }
 
-                    let hud_rect = if playing_this && !external && !popped {
+                    let remote = playing_this && (casting || (!external && !popped));
+                    let hud_rect = if remote {
                         self.video_hud(ui, &card, poster, snapshot)
                     } else {
                         self.scrubbing = false;
@@ -11008,7 +11143,7 @@ impl App {
                     if response.clicked() && !over_hud && !popped {
                         if !playing_this {
                             self.start_playback(&card);
-                        } else if !external {
+                        } else if !external || casting {
                             self.player.toggle_pause();
                         }
                     }
@@ -11039,8 +11174,7 @@ impl App {
                     });
                     ui.add_space(8.0);
 
-                    let bookmark_in_player = playing_this && !external && !popped && snapshot.started
-                        && Self::has_player_hud(poster);
+                    let bookmark_in_player = remote && snapshot.started && Self::has_player_hud(poster);
                     ui.horizontal_wrapped(|ui| {
                         self.paint_avatar(ui, &card.channel_name, &card.channel_avatar, 34.0);
                         let name = RichText::new(&card.channel_name).font(t::semibold(14.0));
@@ -11065,7 +11199,11 @@ impl App {
                         }
                         self.watch_notes(ui, &card, playing_this);
                         self.watch_queue(ui);
-                        if external && playing_this && t::quiet_button(ui, "Stop MPV").clicked() {
+                        // The controls over the picture have their own.
+                        if !bookmark_in_player {
+                            self.cast_page_button(ui);
+                        }
+                        if external && !casting && playing_this && t::quiet_button(ui, "Stop MPV").clicked() {
                             self.flush_watch();
                             self.player.stop();
                             self.attempted = None;
@@ -13719,8 +13857,9 @@ impl App {
         if p {
             self.set_speed(self.player.speed + 0.25);
         }
-        // Fullscreen is the big player's; a popped-out picture has its own.
-        if f && self.away.detached != crate::pip::Detached::PopOut {
+        // Fullscreen is the big player's; a popped-out picture has its own,
+        // and a cast device's picture is on the device.
+        if f && self.away.detached != crate::pip::Detached::PopOut && !self.player.is_casting() {
             self.toggle_fullscreen(ctx);
         }
         if chapter {
@@ -14635,6 +14774,7 @@ impl eframe::App for App {
             self.frames_drawn = 2;
             self.import_on_launch();
         }
+        self.poll_cast();
         self.account_watch();
         self.log_first_frame();
         self.auto_sync_tick();

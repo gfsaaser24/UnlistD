@@ -1301,6 +1301,10 @@ pub enum Icon {
     Share,
     /// Copies the video's YouTube link.
     Copy,
+    /// Opens the list of devices to cast to.
+    Cast,
+    /// The same, while the video plays on a device.
+    Casting,
 }
 
 impl Icon {
@@ -1329,6 +1333,8 @@ impl Icon {
             Icon::Close => "close",
             Icon::Share => "share",
             Icon::Copy => "copy",
+            Icon::Cast => "cast",
+            Icon::Casting => "casting",
         }
     }
 }
@@ -1358,7 +1364,7 @@ pub fn player_primary_button(ui: &mut Ui, icon: Icon, size: f32) -> Response {
 pub fn player_icon_button(ui: &mut Ui, icon: Icon, size: f32) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let held = response.is_pointer_button_down_on();
-    let color = if matches!(icon, Icon::BookmarkCheck) { accent_soft() } else { ON_MEDIA };
+    let color = if matches!(icon, Icon::BookmarkCheck | Icon::Casting) { accent_soft() } else { ON_MEDIA };
     let fill = if held {
         Some(TINT_HELD + 14)
     } else if response.hovered() {
@@ -1418,7 +1424,7 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: &Icon, color: Color
         Expand => Some(("maximize-2", &include_bytes!("../assets/lucide/maximize-2.png")[..])),
         Pin => Some(("pin", &include_bytes!("../assets/lucide/pin.png")[..])),
         Close => Some(("x", &include_bytes!("../assets/lucide/x.png")[..])),
-        Back | Forward | Sidebar | Share | Copy => None,
+        Back | Forward | Sidebar | Share | Copy | Cast | Casting => None,
     };
     if let Some((name, bytes)) = asset {
         let ctx = painter.ctx();
@@ -1510,7 +1516,37 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: &Icon, color: Color
             ));
             painter.rect_stroke(front, CornerRadius::same((s * 0.15) as u8), stroke, egui::StrokeKind::Middle);
         }
+        Icon::Cast | Icon::Casting => paint_cast(painter, rect, color, matches!(icon, Icon::Casting)),
         _ => unreachable!("player icons have bundled assets"),
+    }
+}
+
+/// Lucide's cast: a screen whose lower left corner gives way to the waves of
+/// a signal. While casting the screen is filled in, as on every Cast button.
+fn paint_cast(painter: &egui::Painter, rect: Rect, color: Color32, connected: bool) {
+    // Lucide draws on a 24-point grid; `at` places a point of it in `rect`.
+    let side = rect.width().min(rect.height());
+    let origin = rect.center() - Vec2::splat(side * 0.5);
+    let at = |x: f32, y: f32| origin + Vec2::new(x, y) * (side / 24.0);
+    let stroke = Stroke::new(1.8_f32, color);
+    painter.add(egui::Shape::line(
+        vec![at(2.0, 8.0), at(2.0, 4.0), at(22.0, 4.0), at(22.0, 20.0), at(14.0, 20.0)],
+        stroke,
+    ));
+    // Quarter circles around the corner the signal leaves from.
+    let corner = at(2.0, 20.0);
+    for radius in [4.0, 8.0] {
+        let points = (0..=8)
+            .map(|step| {
+                let angle = std::f32::consts::FRAC_PI_2 * step as f32 / 8.0;
+                corner + Vec2::new(angle.sin(), -angle.cos()) * radius * (side / 24.0)
+            })
+            .collect();
+        painter.add(egui::Shape::line(points, stroke));
+    }
+    painter.circle_filled(corner, side / 24.0 * 1.2, color);
+    if connected {
+        painter.rect_filled(Rect::from_min_max(at(6.0, 7.5), at(19.0, 16.5)), CornerRadius::same(1), color);
     }
 }
 

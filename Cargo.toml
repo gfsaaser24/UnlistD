@@ -12,12 +12,15 @@ build = "build.rs"
 # The app is still the default member, so a bare `cargo build` builds what it
 # always built. The core crate has no GUI dependency and tests on Linux.
 [workspace]
-members = [".", "crates/youtube"]
+members = [".", "crates/youtube", "crates/cast"]
 default-members = ["."]
 
 [dependencies]
 # Everything that talks to YouTube for metadata, and the types it returns.
 unlistd-youtube = { path = "crates/youtube" }
+# Casting to a device on the network: discovery, the Cast protocol and the
+# relay the device fetches the video from.
+unlistd-cast = { path = "crates/cast" }
 # The whole UI: egui through eframe, with no browser engine anywhere.
 eframe = { version = "0.32", default-features = false, features = ["glow", "default_fonts"] }
 egui = "0.32"

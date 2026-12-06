@@ -48,6 +48,9 @@ const STREAMLINK_LIMIT: Duration = Duration::from_secs(8);
 pub struct Resolved {
     pub video: String,
     pub audio: Option<String>,
+    /// When `video` was picked from a master playlist, the variants of it a
+    /// cast device chooses from, best first: see `cast_variants`.
+    pub cast_variants: Vec<unlistd_cast::hls::Variant>,
     /// The video is on air right now. The player response says so; without
     /// one, this is what the caller knew. Cards from history, the saved list
     /// and the queue cannot say, so the app learns it here.
@@ -167,7 +170,7 @@ fn client() -> &'static reqwest::Client {
     })
 }
 
-const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+pub(crate) const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 
 /// YouTube's player API now treats a missing visitor context as a bot. The
 /// value is public per-session data, not a credential; fetching it once and
@@ -269,6 +272,7 @@ async fn resolve_with(
         return Ok(Resolved {
             video,
             audio: None,
+            cast_variants: Vec::new(),
             // Streamlink was asked only because the video is live.
             live: true,
             at: Instant::now(),
@@ -553,12 +557,14 @@ fn resolved_from_playlist(master: &str, playlist: &str, max_height: u32) -> Reso
     let audio = picked
         .as_ref()
         .and_then(|variant| pick_audio(master, playlist, variant.audio_group.as_deref()));
-    let video = picked
-        .map(|variant| variant.url)
-        .unwrap_or_else(|| master.to_string());
+    let cast_variants = picked
+        .as_ref()
+        .map(|picked| cast_variants(master, playlist, picked, max_height))
+        .unwrap_or_default();
     Resolved {
-        video,
+        video: picked.map_or_else(|| master.to_string(), |picked| picked.url),
         audio,
+        cast_variants,
         live: false,
         at: Instant::now(),
     }
@@ -866,6 +872,8 @@ async fn http_text(url: &str) -> Result<String, String> {
 struct Variant {
     url: String,
     audio_group: Option<String>,
+    /// Its `#EXT-X-STREAM-INF` attribute list, as the master has it.
+    attributes: String,
 }
 
 /// Where a variant stands among those at or below the height cap. The
@@ -886,6 +894,9 @@ struct Rank {
     codec: u8,
 }
 
+/// The codec rank of H.264.
+const H264: u8 = 2;
+
 /// H.264 before VP9 before anything else: every graphics card decodes H.264
 /// and most decode VP9.
 fn codec_rank(codecs: Option<&str>) -> u8 {
@@ -893,7 +904,7 @@ fn codec_rank(codecs: Option<&str>) -> u8 {
         codecs.is_some_and(|codecs| codecs.split(',').any(|codec| codec.starts_with(prefix)))
     };
     if lists("avc1") {
-        2
+        H264
     } else if lists("vp09") {
         1
     } else {
@@ -901,12 +912,9 @@ fn codec_rank(codecs: Option<&str>) -> u8 {
     }
 }
 
-/// Pick the best variant at or below `max_height`, so mpv opens one resolution
-/// directly instead of parsing the master playlist and buffering subtitles.
-/// Best is the tallest SDR picture, at its highest frame rate, in H.264 when
-/// that height offers it.
-fn pick_variant(master: &str, playlist: &str, max_height: u32) -> Option<Variant> {
-    let mut best: Option<(Rank, Variant)> = None;
+/// Every variant of a master playlist, ranked, in the order it lists them.
+fn variants(master: &str, playlist: &str) -> Vec<(Rank, Variant)> {
+    let mut variants = Vec::new();
     let mut lines = playlist
         .lines()
         .map(str::trim)
@@ -915,13 +923,12 @@ fn pick_variant(master: &str, playlist: &str, max_height: u32) -> Option<Variant
         if !line.starts_with("#EXT-X-STREAM-INF") {
             continue;
         }
-        let height = unquoted(line, "RESOLUTION")
-            .and_then(|resolution| resolution.split('x').nth(1))
-            .and_then(|height| height.trim().parse::<u32>().ok())
-            .unwrap_or(0);
         let rank = Rank {
             sdr: unquoted(line, "VIDEO-RANGE").is_none_or(|range| range == "SDR"),
-            height,
+            height: unquoted(line, "RESOLUTION")
+                .and_then(|resolution| resolution.split('x').nth(1))
+                .and_then(|height| height.trim().parse::<u32>().ok())
+                .unwrap_or(0),
             frame_rate: unquoted(line, "FRAME-RATE")
                 .and_then(|rate| rate.parse::<f32>().ok())
                 .map(|rate| (rate * 1000.0).round() as u32)
@@ -930,24 +937,58 @@ fn pick_variant(master: &str, playlist: &str, max_height: u32) -> Option<Variant
         };
         let audio_group = attribute(line, "AUDIO").map(str::to_string);
         let Some(uri) = lines.next() else { break };
-        if uri.starts_with('#') || height > max_height {
+        if uri.starts_with('#') {
             continue;
         }
-        if best
-            .as_ref()
-            .map(|(best, _)| rank > *best)
-            .unwrap_or(true)
-        {
-            best = Some((
-                rank,
-                Variant {
-                    url: absolute(master, uri),
-                    audio_group,
-                },
-            ));
+        variants.push((
+            rank,
+            Variant {
+                url: absolute(master, uri),
+                audio_group,
+                attributes: line.trim_start_matches("#EXT-X-STREAM-INF:").to_string(),
+            },
+        ));
+    }
+    variants
+}
+
+/// Pick the best variant at or below `max_height`, so mpv opens one resolution
+/// directly instead of parsing the master playlist and buffering subtitles.
+/// Best is the tallest SDR picture, at its highest frame rate, in H.264 when
+/// that height offers it.
+fn pick_variant(master: &str, playlist: &str, max_height: u32) -> Option<Variant> {
+    let mut best: Option<(Rank, Variant)> = None;
+    for (rank, variant) in variants(master, playlist) {
+        if rank.height <= max_height && best.as_ref().is_none_or(|(best, _)| rank > *best) {
+            best = Some((rank, variant));
         }
     }
     best.map(|(_, variant)| variant)
+}
+
+/// The variants a cast device chooses from, best first: every SDR H.264
+/// variant at or below `max_height` that goes with the picked variant's
+/// sound. Every Cast device plays H.264 in MPEG-TS, each up to a size and
+/// frame rate of its own (the first two Chromecasts to 1080p30 or 720p60),
+/// and its player reads from `CODECS` which variants are past it and leaves
+/// them out. The picked variant alone when no H.264 fits.
+fn cast_variants(master: &str, playlist: &str, picked: &Variant, max_height: u32) -> Vec<unlistd_cast::hls::Variant> {
+    let offered = |variant: &Variant| unlistd_cast::hls::Variant {
+        attributes: variant.attributes.clone(),
+        url: variant.url.clone(),
+    };
+    let mut ladder: Vec<(Rank, Variant)> = variants(master, playlist)
+        .into_iter()
+        .filter(|(rank, variant)| {
+            rank.sdr && rank.codec == H264 && rank.height <= max_height && variant.audio_group == picked.audio_group
+        })
+        .collect();
+    if ladder.is_empty() {
+        return vec![offered(picked)];
+    }
+    // Stable, so of two that rank alike the one listed first stays first.
+    ladder.sort_by(|(a, _), (b, _)| b.cmp(a));
+    ladder.iter().map(|(_, variant)| offered(variant)).collect()
 }
 
 #[cfg(test)]
@@ -1037,6 +1078,7 @@ fn parse_output(stdout: &str) -> Result<Resolved, String> {
     Ok(Resolved {
         video: video.to_string(),
         audio: audio.map(str::to_string),
+        cast_variants: Vec::new(),
         live: false,
         at: Instant::now(),
     })
@@ -1207,6 +1249,86 @@ https://host/1080/index.m3u8
         assert_eq!(
             resolved.audio.as_deref(),
             Some("https://fixture.invalid/audio/234/index.m3u8")
+        );
+    }
+
+    #[test]
+    fn without_h264_to_offer_a_cast_device_gets_the_picked_variant() {
+        let resolved = resolved_from_playlist(MASTER, HLS_FIXTURE, 1080);
+
+        assert_eq!(
+            resolved.cast_variants,
+            [unlistd_cast::hls::Variant {
+                attributes: "BANDWIDTH=4688074,RESOLUTION=1920x1080,AUDIO=\"234\"".to_owned(),
+                url: "https://fixture.invalid/video/1080/index.m3u8".to_owned(),
+            }]
+        );
+    }
+
+    /// The addresses of the variants offered to a cast device.
+    fn cast_urls(resolved: &Resolved) -> Vec<&str> {
+        resolved.cast_variants.iter().map(|variant| variant.url.as_str()).collect()
+    }
+
+    #[test]
+    fn a_cast_device_is_offered_the_h264_that_shares_the_sound_best_first() {
+        let resolved = resolved_from_playlist(MASTER, CODECS_FIXTURE, DEFAULT_MAX_HEIGHT);
+
+        // 144p goes with the other sound, and VP9 and HDR are left out.
+        assert_eq!(
+            cast_urls(&resolved),
+            [
+                "https://fixture.invalid/video/avc1-1080p60/index.m3u8",
+                "https://fixture.invalid/video/avc1-720p60/index.m3u8",
+                "https://fixture.invalid/video/avc1-480p30/index.m3u8",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_cast_device_is_offered_nothing_above_the_quality_set() {
+        let resolved = resolved_from_playlist(MASTER, CODECS_FIXTURE, 720);
+
+        assert_eq!(cast_urls(&resolved)[0], "https://fixture.invalid/video/avc1-720p60/index.m3u8");
+    }
+
+    #[test]
+    fn a_cast_device_is_offered_h264_when_the_computer_plays_vp9() {
+        let resolved = resolved_from_playlist(MASTER, CODECS_FIXTURE, 2160);
+
+        assert_eq!(resolved.video, "https://fixture.invalid/video/vp09-2160p60/index.m3u8");
+        assert_eq!(cast_urls(&resolved)[0], "https://fixture.invalid/video/avc1-1080p60/index.m3u8");
+    }
+
+    /// What a Cast device that decodes H.264 to 1080p30 or 720p60, as the
+    /// first two Chromecasts do, plays of what it is offered: the first
+    /// variant within that many pixels a second.
+    fn first_chromecasts_choice(resolved: &Resolved) -> Option<&str> {
+        let fits = |attributes: &str| {
+            let (width, height) = unquoted(attributes, "RESOLUTION")
+                .and_then(|resolution| resolution.split_once('x'))
+                .map(|(width, height)| (width.parse::<f64>().unwrap(), height.parse::<f64>().unwrap()))
+                .unwrap();
+            let rate = unquoted(attributes, "FRAME-RATE").map_or(30.0, |rate| rate.parse::<f64>().unwrap());
+            width * height * rate <= 1920.0 * 1080.0 * 30.0
+        };
+        resolved
+            .cast_variants
+            .iter()
+            .find(|variant| fits(&variant.attributes))
+            .map(|variant| variant.url.as_str())
+    }
+
+    #[test]
+    fn a_cast_device_limited_to_1080p30_finds_a_variant_it_plays() {
+        let ae7 = resolved_from_playlist(MASTER, AE7, DEFAULT_MAX_HEIGHT);
+        let codecs = resolved_from_playlist(MASTER, CODECS_FIXTURE, DEFAULT_MAX_HEIGHT);
+
+        assert_eq!(ae7.video, "https://host/avc1-1080p60/index.m3u8");
+        assert_eq!(first_chromecasts_choice(&ae7), Some("https://host/avc1-1080p30/index.m3u8"));
+        assert_eq!(
+            first_chromecasts_choice(&codecs),
+            Some("https://fixture.invalid/video/avc1-720p60/index.m3u8")
         );
     }
 
@@ -1682,6 +1804,7 @@ https://host/avc1-1440p30/index.m3u8
             Resolved {
                 video: "https://v".into(),
                 audio: None,
+                cast_variants: Vec::new(),
                 live: false,
                 at: Instant::now(),
             },

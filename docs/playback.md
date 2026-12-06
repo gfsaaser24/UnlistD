@@ -87,6 +87,43 @@ start UnlistD rewrites its own copy of `PATH`, naming the real folder each
 link leads to and dropping one that leads nowhere. Nothing on the machine is
 changed.
 
+### Casting
+
+The **Cast** button in the player's controls lists the Google Cast devices on
+your network: Chromecasts, Google TV and TVs with Chromecast built in.
+Speakers and speaker groups are left out, since they show no picture. Pick
+one and the video goes on there from where it was. The player becomes the
+device's remote: the seek bar, play and pause, the skips, chapters,
+SponsorBlock, the sleep timer, quality and speed all act on the device, and
+the volume slider and mute set the device's own volume. Speeds beyond the
+device's 0.5× to 2× play at the nearest it has. Watch time and resume points
+are kept as they are for the built-in player, and the queue and autoplay
+carry on there. A video stopped from the TV's remote or from Google Home
+stops here too, and Play starts it on the device again; one that breaks off
+partway is fetched again and goes on where it was. **Stop casting** in the
+same menu ends the cast and closes the media player on the device; the video
+waits on its page to go on here. Under the separate mpv window, the button
+sits under the title instead.
+
+The device is never given YouTube's addresses. YouTube's streams answer only
+the address that asked for them, and refuse to be read by the device's media
+player, so UnlistD runs a small relay: it fetches the stream as it does for
+itself and hands it to the device over the local network, with the
+permission the player needs. That is why the computer has to stay on and
+awake while the device plays, and why Windows asks, the first time you open
+the Cast menu, whether UnlistD may use private networks: allow it, or no
+device shows up and none can reach the relay (UnlistD says so when a device
+could not).
+
+A cast plays in H.264, the one codec every Cast device plays. The device is
+offered each H.264 quality up to the one set in the player and plays the best
+it can: a first- or second-generation Chromecast, for one, takes 1080p at 30
+frames a second or 720p at 60. YouTube's H.264 stops at 1080p, so a cast does
+too, however high the player is set. When a video has no H.264 within the
+quality set that goes with the soundtrack picked for it, it is cast in the
+quality this computer would play instead, which an older Chromecast may not
+play.
+
 ### Chapters, queue and sleep timer
 
 A description with leading timestamps becomes a clickable chapter list under the
