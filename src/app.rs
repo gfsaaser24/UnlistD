@@ -144,6 +144,10 @@ enum Msg {
     AiAuthFinished(Result<String, String>),
     ChatGptAuthFinished(Result<crate::summary_auth::ChatGptSession, String>),
     ChatGptRevoked(Result<(), String>),
+    /// What to keep of ChatGPT sign-in `Uuid` after a refresh: the refresh
+    /// token OpenAI replaced the last one with, or None once OpenAI no
+    /// longer accepts the sign-in.
+    ChatGptKept(uuid::Uuid, Option<crate::summary_auth::SavedChatGpt>),
     GpuVendors(bool, bool),
     PopOutAction(Arc<str>, away::Action),
     SyncOptions(Vec<sync::CloudMount>, PathBuf, bool, Vec<String>),
@@ -2186,6 +2190,11 @@ impl App {
 
         let router_model_efforts = db::get_setting(&conn, "ai_router_model_efforts")
             .and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
+        // The AI sign-ins of the last launch, kept in the local database.
+        let openrouter_session_key = crate::summary_auth::saved_openrouter_key(&conn);
+        let chatgpt_session = crate::summary_auth::saved_chatgpt(&conn)
+            .map(|saved| kept_chatgpt(&tx, &ctx, crate::summary_auth::ChatGptSession::restore(saved)));
+        let prefer_chatgpt = chatgpt_session.is_some() && crate::summary_auth::chatgpt_in_use(&conn);
         let mut app = App {
             thumbs: Thumbs::new(rt.handle().clone()),
             rt,
@@ -2406,10 +2415,10 @@ impl App {
             gamepad,
             ai_test: Load::Idle,
             ai_auth_busy: false,
-            openrouter_session_key: None,
-            chatgpt_session: None,
+            openrouter_session_key,
+            chatgpt_session,
             chatgpt_model: String::new(),
-            prefer_chatgpt: false,
+            prefer_chatgpt,
             router_model_efforts,
             ai_models: None,
             ai_model_search: String::new(),
@@ -2672,6 +2681,13 @@ impl App {
         });
     }
 
+    /// Chooses the ChatGPT sign-in, or the saved API key, for OpenAI
+    /// requests, and keeps the choice for the next launch.
+    fn set_prefer_chatgpt(&mut self, prefer: bool) {
+        self.prefer_chatgpt = prefer;
+        let _ = self.with_db(|conn| crate::summary_auth::save_chatgpt_in_use(conn, prefer));
+    }
+
     /// What a summary request needs, from the settings as they are shown: the
     /// chosen provider, its model, and the key typed in or else the one
     /// stored for that provider. `None` when there is no key.
@@ -2682,8 +2698,8 @@ impl App {
             && self.settings.ai_key.trim().is_empty()
     }
 
-    /// The browser sign-in `provider` has for this session, named as the AI
-    /// settings show it, or None when it has none.
+    /// The browser sign-in `provider` has, named as the AI settings show it,
+    /// or None when it has none.
     fn ai_sign_in(&self, provider: crate::summary::Provider) -> Option<String> {
         use crate::summary::Provider;
         match provider {
@@ -4185,7 +4201,7 @@ impl App {
             self.pending_play = None;
         }
         if saved_openai_key {
-            self.prefer_chatgpt = false;
+            self.set_prefer_chatgpt(false);
             self.ai_models = None;
         }
         self.load_settings_draft();
@@ -5420,11 +5436,12 @@ impl App {
                 self.ai_auth_busy = false;
                 match result {
                     Ok(key) => {
+                        let _ = self.with_db(|conn| crate::summary_auth::save_openrouter_key(conn, Some(&key)));
                         self.openrouter_session_key = Some(key);
                         if self.settings.ai_provider == crate::summary::Provider::OpenRouter {
                             self.settings.ai_key.clear();
                         }
-                        self.toast("OpenRouter connected for this session");
+                        self.toast("OpenRouter connected");
                     }
                     Err(error) => self.toast(error),
                 }
@@ -5465,14 +5482,17 @@ impl App {
                 self.ai_auth_busy = false;
                 match result {
                     Ok(session) => {
-                        self.chatgpt_session = Some(Arc::new(session));
-                        self.prefer_chatgpt = true;
+                        let session = kept_chatgpt(&self.tx, &self.ctx, session);
+                        let saved = session.saved();
+                        let _ = self.with_db(|conn| crate::summary_auth::save_chatgpt(conn, saved.as_ref()));
+                        self.chatgpt_session = Some(session);
+                        self.set_prefer_chatgpt(true);
                         if self.settings.ai_provider == crate::summary::Provider::OpenAi {
                             self.settings.ai_key.clear();
                             self.chatgpt_model.clear();
                             self.ai_models = None;
                         }
-                        self.toast("ChatGPT connected for this session");
+                        self.toast("ChatGPT connected");
                     }
                     Err(error) => self.toast(error),
                 }
@@ -5480,6 +5500,18 @@ impl App {
             Msg::ChatGptRevoked(result) => {
                 if let Err(error) = result {
                     self.toast(error);
+                }
+            }
+            // Only for the sign-in in place: one disconnected or replaced
+            // since must not come back at the next launch.
+            Msg::ChatGptKept(id, kept) => {
+                if self.chatgpt_session.as_ref().is_some_and(|session| session.id() == id) {
+                    let _ = self.with_db(|conn| crate::summary_auth::save_chatgpt(conn, kept.as_ref()));
+                    if kept.is_none() {
+                        self.chatgpt_session = None;
+                        self.ai_models = None;
+                        self.toast("OpenAI no longer accepts the ChatGPT sign-in. Sign in again in Settings.");
+                    }
                 }
             }
             Msg::AiModels(request, result) => {
@@ -13084,7 +13116,7 @@ impl App {
             if !signed_in.is_empty() {
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new(format!("Signed in for this session: {}", signed_in.join(", ")))
+                    RichText::new(format!("Signed in: {}", signed_in.join(", ")))
                         .size(12.0)
                         .color(t::accent_soft()),
                 );
@@ -13186,6 +13218,9 @@ impl App {
                 });
             }
             if provider == Provider::OpenAi {
+                // The choice between the sign-in and the saved key, made
+                // while the sign-in is drawn and kept once it is.
+                let mut prefer = None;
                 ui.horizontal_wrapped(|ui| {
                     if let Some(session) = &self.chatgpt_session {
                         let shown = if self.using_chatgpt() { "in use" } else { "not in use" };
@@ -13195,17 +13230,18 @@ impl App {
                         );
                         if self.using_chatgpt() {
                             if self.settings.has_ai_key && t::quiet_button(ui, "Use saved API key").clicked() {
-                                self.prefer_chatgpt = false;
+                                prefer = Some(false);
                                 self.ai_models = None;
                             }
                         } else if t::quiet_button(ui, "Use ChatGPT").clicked() {
-                            self.prefer_chatgpt = true;
+                            prefer = Some(true);
                             self.settings.ai_key.clear();
                             self.ai_models = None;
                         }
                         if t::quiet_button(ui, "Disconnect").clicked() {
                             let session = Arc::clone(session);
                             self.chatgpt_session = None;
+                            let _ = self.with_db(|conn| crate::summary_auth::save_chatgpt(conn, None));
                             self.ai_models = None;
                             self.spawn(async move { Msg::ChatGptRevoked(session.revoke().await) });
                         }
@@ -13225,6 +13261,9 @@ impl App {
                         ui.label("Waiting for browser authorization…");
                     }
                 });
+                if let Some(prefer) = prefer {
+                    self.set_prefer_chatgpt(prefer);
+                }
             }
             if provider == Provider::OpenRouter {
                 ui.horizontal_wrapped(|ui| {
@@ -13235,11 +13274,12 @@ impl App {
                             "not in use while a key is typed"
                         };
                         ui.label(
-                            RichText::new(format!("OpenRouter signed in for this session · {shown}"))
+                            RichText::new(format!("OpenRouter signed in · {shown}"))
                                 .color(t::accent_soft()),
                         );
                         if t::quiet_button(ui, "Disconnect").clicked() {
                             self.openrouter_session_key = None;
+                            let _ = self.with_db(|conn| crate::summary_auth::save_openrouter_key(conn, None));
                         }
                     } else if ui.add_enabled_ui(!self.ai_auth_busy, |ui| t::quiet_button(ui, "Connect OpenRouter")).inner.clicked() {
                         self.ai_auth_busy = true;
@@ -16494,6 +16534,21 @@ fn watch_progress(live: bool, duration_hint: i64, position: f64, reported: f64) 
 
 fn relative_seek_target(position: f64, pending: Option<f64>, delta: f64, limit: f64) -> f64 {
     (pending.unwrap_or(position) + delta).clamp(0.0, limit)
+}
+
+/// A ChatGPT sign-in that has the app keep each refresh token OpenAI
+/// replaces the last with, so that the next launch can still use it, and
+/// forget the sign-in once OpenAI no longer accepts it.
+fn kept_chatgpt(
+    tx: &Sender<Msg>,
+    ctx: &egui::Context,
+    session: crate::summary_auth::ChatGptSession,
+) -> Arc<crate::summary_auth::ChatGptSession> {
+    let (tx, ctx, id) = (tx.clone(), ctx.clone(), session.id());
+    Arc::new(session.on_change(move |kept| {
+        let _ = tx.send(Msg::ChatGptKept(id, kept));
+        ctx.request_repaint();
+    }))
 }
 
 /// An explicit seek during stream lookup wins. Otherwise a first load uses
