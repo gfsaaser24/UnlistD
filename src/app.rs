@@ -4103,6 +4103,7 @@ impl App {
         let mode_changed = new_mode != self.player.mode;
         let path_changed = new_path != self.player.mpv;
         let mut saved_openai_key = false;
+        let mut saved_openrouter_key = false;
         let saved = self.with_db(|conn| {
             let _ = db::set_setting(conn, "playback", new_mode.setting());
             let _ = db::set_setting(
@@ -4162,6 +4163,10 @@ impl App {
             if !draft.ai_key.trim().is_empty() {
                 let key_saved = db::set_setting(conn, provider.key_setting(), draft.ai_key.trim()).is_ok();
                 saved_openai_key = key_saved && provider == crate::summary::Provider::OpenAi;
+                saved_openrouter_key = key_saved && provider == crate::summary::Provider::OpenRouter;
+                if saved_openrouter_key {
+                    let _ = crate::summary_auth::save_openrouter_key(conn, None);
+                }
             }
             let _ = db::set_setting(
                 conn,
@@ -4202,6 +4207,12 @@ impl App {
         }
         if saved_openai_key {
             self.set_prefer_chatgpt(false);
+            self.ai_models = None;
+        }
+        // An OpenRouter key saved by hand replaces the OpenRouter sign-in, now
+        // and at the next launch: the latest choice is the one used.
+        if saved_openrouter_key {
+            self.openrouter_session_key = None;
             self.ai_models = None;
         }
         self.load_settings_draft();

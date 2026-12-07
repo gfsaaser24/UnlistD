@@ -213,6 +213,7 @@ lasts until you disconnect, across restarts and updates: it is kept in
 UnlistD's local database, as API keys are, and never in the synced file.
 Disconnect removes it, and for ChatGPT also revokes it. If OpenAI stops
 accepting a ChatGPT sign-in, UnlistD forgets it and asks you to sign in
-again. API-key setup remains
+again. Saving an OpenRouter API key by hand replaces an OpenRouter sign-in.
+API-key setup remains
 available for all supported providers. Model and reasoning effort
 apply to supported requests from the selected provider.
