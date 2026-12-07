@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag: v and the version in Cargo.toml, for example v0.4.9. Run this from main: the tag is made on the commit that was built"
+        description: "Release tag: v and the version in Cargo.toml, for example v0.4.10. Run this from main: the tag is made on the commit that was built"
         required: true
-        default: "v0.4.9"
+        default: "v0.4.10"
       skip_tests:
         description: "Skip the Windows in-place updater test"
         type: boolean
