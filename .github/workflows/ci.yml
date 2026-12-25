@@ -5,8 +5,9 @@ name: CI
 # run it by hand for a branch from the Actions tab.
 #
 # Jobs run on Namespace (namespace.so). Use the unlistd-* runner profiles, not a
-# plain nscloud-* label: this repository is public, and the profiles keep pull
-# request code away from Namespace's own APIs.
+# plain nscloud-* label: they have no access to Namespace's own APIs. That does
+# not bind a pull request from a fork, which can name another runner in its copy
+# of this file. Read its workflow changes before approving its run.
 
 on:
   push:
