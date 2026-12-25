@@ -519,7 +519,7 @@ impl App {
                     egui::TextEdit::singleline(&mut self.projects.menu_name)
                         .hint_text(RichText::new("New project name").color(t::dim_2()))
                         .desired_width(f32::INFINITY)
-                        .margin(Vec2::new(10.0, 8.0)),
+                        .margin(t::FIELD_MARGIN),
                 );
                 create |= field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             });
@@ -618,7 +618,11 @@ impl App {
         });
         let active = self.projects.active.clone();
         ui.horizontal_wrapped(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.projects.name).hint_text("Project name"));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.projects.name)
+                    .hint_text("Project name")
+                    .margin(t::FIELD_MARGIN),
+            );
             let label = if active.is_some() {
                 "Rename"
             } else {

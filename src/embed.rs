@@ -454,6 +454,12 @@ struct Inner {
     /// addresses: the ones mpv has may be the very ones that stopped working.
     stalled_at: Mutex<Option<f64>>,
     media: Mutex<Option<Media>>,
+    /// A load that arrived before the GL render context existed. mpv opens
+    /// its video output the moment a file arrives, and without a render
+    /// context that fails for good ("Video: no video" — audio keeps playing).
+    /// The load waits here until the first paint creates the context, then
+    /// `draw` flushes it.
+    pending_load: Mutex<Option<(String, Option<String>, f64, bool)>>,
     preview: bool,
 }
 
@@ -488,6 +494,27 @@ impl Inner {
     }
 
     fn load_file(&self, video: &str, audio: Option<&str>, start: f64, preserve_seek: bool) {
+        // The render context can only be created on the paint thread. mpv
+        // initializes video output at load time, so a load issued before the
+        // first paint would leave vo without a target: audio plays, no
+        // picture. Park the load; `draw` flushes it once the context exists.
+        let ready = self
+            .render
+            .lock()
+            .map(|state| !state.ctx.is_null())
+            .unwrap_or(false);
+        if !ready {
+            if let Ok(mut pending) = self.pending_load.lock() {
+                *pending = Some((
+                    video.to_string(),
+                    audio.map(str::to_string),
+                    start,
+                    preserve_seek,
+                ));
+            }
+            self.render_update.ctx.request_repaint();
+            return;
+        }
         let options = file_options(audio, start);
         let Ok(mut seek) = self.startup_seek.lock() else { return };
         let request = seek.begin(start, preserve_seek);
@@ -533,6 +560,11 @@ fn file_options(audio: Option<&str>, start: f64) -> String {
 
 pub struct Player {
     inner: Option<Arc<Inner>>,
+    /// mpv is created on a background thread (~100 ms of `mpv_create` +
+    /// `mpv_initialize`) so it never blocks startup. This receiver carries
+    /// the finished instance; `poll` picks it up, once per frame from
+    /// `update`, or eagerly in `begin`, which cannot run without mpv.
+    warm: Option<std::sync::mpsc::Receiver<Option<Arc<Inner>>>>,
     pub volume: i32,
     pub speed: f64,
     pub muted: bool,
@@ -542,31 +574,85 @@ pub struct Player {
 impl Player {
     pub fn new(volume: i32, ctx: egui::Context, hardware_decoding: HardwareDecoding) -> Self {
         let volume = volume.clamp(0, 130);
-        let inner = Inner::start(volume, ctx, false, hardware_decoding);
-        Self {
-            inner,
-            volume,
-            speed: 1.0,
-            muted: false,
-            now: None,
-        }
+        Self::spawn_warm(volume, false, ctx, hardware_decoding)
     }
 
     /// A muted, looping renderer for the thumbnail hover preview. It is a
     /// separate mpv instance so it never interferes with the selected video.
     pub fn new_preview(ctx: egui::Context, hardware_decoding: HardwareDecoding) -> Self {
-        let inner = Inner::start(0, ctx, true, hardware_decoding);
+        Self::spawn_warm(0, true, ctx, hardware_decoding)
+    }
+
+    fn spawn_warm(
+        volume: i32,
+        preview: bool,
+        ctx: egui::Context,
+        hardware_decoding: HardwareDecoding,
+    ) -> Self {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name(if preview { "mpv-preview".into() } else { "mpv".into() })
+            .spawn(move || {
+                // The result is only lost if the Player was dropped before
+                // the first poll, which means the app is exiting anyway.
+                let _ = send.send(Inner::start(volume, ctx, preview, hardware_decoding));
+            })
+            .ok();
         Self {
-            inner,
-            volume: 0,
+            inner: None,
+            warm: Some(receive),
+            volume,
             speed: 1.0,
-            muted: true,
+            muted: preview,
             now: None,
         }
     }
 
+    /// Pick up a finished background mpv init, if one has landed. Cheap
+    /// (`try_recv`); call once per frame from `update` and at the top of
+    /// every method that touches the player.
+    pub fn poll(&mut self) {
+        let Some(receive) = self.warm.as_ref() else { return };
+        match receive.try_recv() {
+            Ok(inner) => {
+                self.inner = inner;
+                self.warm = None;
+                if let Some(inner) = &self.inner {
+                    self.apply_state(inner);
+                }
+            }
+            // The worker died before sending: stay inner-less; `begin`
+            // reports the failure then.
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.warm = None,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    /// Block until the background init lands. Only `begin` uses it: a video
+    /// cannot start without mpv, and the wait is normally under 200 ms.
+    fn await_warm(&mut self) {
+        let Some(receive) = self.warm.take() else { return };
+        if let Ok(inner) = receive.recv_timeout(Duration::from_secs(5)) {
+            self.inner = inner;
+            if let Some(inner) = &self.inner {
+                self.apply_state(inner);
+            }
+        }
+    }
+
+    /// Re-apply the stored volume/speed/mute once mpv arrives: callers set
+    /// these right after `new`, before the instance exists.
+    fn apply_state(&self, inner: &Arc<Inner>) {
+        let volume = self.volume.to_string();
+        inner.command(&["set", "volume", &volume]);
+        let speed = self.speed.to_string();
+        inner.command(&["set", "speed", &speed]);
+        inner.command(&["set", "mute", if self.muted { "yes" } else { "no" }]);
+    }
+
     pub fn warm(&mut self) {
-        // mpv is created eagerly in `new`; nothing to do.
+        // mpv init runs on a background thread; `poll` picks it up.
+        self.poll();
     }
 
     /// The position where the picture stalled, once, for the app to reopen the
@@ -609,6 +695,10 @@ impl Player {
         channel_name: &str,
         duration_hint: i64,
     ) -> Result<(), String> {
+        self.poll();
+        if self.inner.is_none() {
+            self.await_warm();
+        }
         if self.inner.is_none() {
             return Err("mpv could not be started (is libmpv installed?)".to_string());
         }
@@ -629,6 +719,7 @@ impl Player {
     }
 
     pub fn load(&mut self, video: &str, audio: Option<&str>, video_id: &str, start_at: f64) {
+        self.poll();
         let Some(inner) = &self.inner else { return };
         inner.frame_ready.store(false, Ordering::Relaxed);
         if let Ok(mut snapshot) = inner.snapshot.lock() {
@@ -673,6 +764,7 @@ impl Player {
     }
 
     pub fn set_paused(&mut self, paused: bool) {
+        self.poll();
         if let Some(inner) = &self.inner {
             // Keep the local view in sync immediately. After a reload the
             // snapshot is reset, and re-pausing an already paused stream emits
@@ -694,6 +786,7 @@ impl Player {
     }
 
     pub fn seek_to(&mut self, seconds: f64) {
+        self.poll();
         if let Some(inner) = &self.inner {
             if let Ok(mut seek) = inner.startup_seek.lock() {
                 if let Some(startup) = seek.pending.as_mut() {
@@ -706,6 +799,7 @@ impl Player {
     }
 
     pub fn set_volume(&mut self, volume: i32) {
+        self.poll();
         self.volume = volume.clamp(0, 130);
         if let Some(inner) = &self.inner {
             let value = self.volume.to_string();
@@ -714,6 +808,7 @@ impl Player {
     }
 
     pub fn set_speed(&mut self, speed: f64) {
+        self.poll();
         self.speed = speed.clamp(0.25, 4.0);
         if let Some(inner) = &self.inner {
             let value = self.speed.to_string();
@@ -722,6 +817,7 @@ impl Player {
     }
 
     pub fn set_muted(&mut self, muted: bool) {
+        self.poll();
         self.muted = muted;
         if let Some(inner) = &self.inner {
             inner.command(&["set", "mute", if muted { "yes" } else { "no" }]);
@@ -736,12 +832,14 @@ impl Player {
     /// Writing `hwdec` while a video plays makes mpv reopen its decoder, so
     /// the setting applies at once.
     pub fn set_hardware_decoding(&mut self, setting: HardwareDecoding) {
+        self.poll();
         if let Some(inner) = &self.inner {
             inner.command(&["set", "hwdec", hwdec(setting, cfg!(target_os = "windows"))]);
         }
     }
 
     pub fn stop(&mut self) {
+        self.poll();
         self.now = None;
         if let Some(inner) = &self.inner {
             if let Ok(mut fallback) = inner.fallback.lock() {
@@ -768,12 +866,14 @@ impl Player {
     }
 
     pub fn take_error(&mut self) -> Option<String> {
+        self.poll();
         self.inner
             .as_ref()
             .and_then(|inner| inner.error.lock().ok().and_then(|mut slot| slot.take()))
     }
 
     pub fn quit(&mut self) {
+        self.poll();
         self.now = None;
         if let Some(inner) = &self.inner {
             inner.command(&["stop"]);
@@ -1032,6 +1132,7 @@ impl Inner {
             stall: Mutex::new(StallWatch::new(Instant::now())),
             stalled_at: Mutex::new(None),
             media: Mutex::new(None),
+            pending_load: Mutex::new(None),
             preview,
         });
         for (name, value) in startup_options(volume, preview, hardware_decoding) {
@@ -1040,16 +1141,11 @@ impl Inner {
         if unsafe { mpv_initialize(mpv) } < 0 {
             return None;
         }
-        // The render context must exist before the first frame: creating it
-        // later leaves the libmpv video output initialized without a target.
-        // eframe's creation context has the GL context current.
-        let render = unsafe { create_render_context(mpv) };
-        if !render.is_null() {
-            if let Ok(mut state) = inner.render.lock() {
-                state.ctx = render;
-            }
-            inner.set_update_callback(render);
-        }
+        // The render context is created on first paint (the late path in
+        // `draw`), not here: this runs on a background thread with no GL
+        // context current, and creating the context is what needs one.
+        // Video output stays uninitialised until then, which is fine — no
+        // frames are loaded before the first paint either.
         for (id, name) in [
             (1u64, "time-pos"),
             (2, "duration"),
@@ -1339,8 +1435,10 @@ impl Inner {
         };
 
         if state.ctx.is_null() {
+            // Normal path since mpv init moved to a background thread: the
+            // render context is created here, on the paint thread, where a
+            // GL context is current.
             state.ctx = unsafe { create_render_context(self.mpv) };
-            eprintln!("embed: render context (late) = {:?}", state.ctx);
             if state.ctx.is_null() {
                 if let Ok(mut error) = self.error.lock() {
                     *error = Some("mpv could not create an OpenGL renderer.".into());
@@ -1348,6 +1446,18 @@ impl Inner {
                 return;
             }
             self.set_update_callback(state.ctx);
+            // The context now exists: issue whatever load had to wait for it.
+            // `load_file` takes this same render mutex, so drop the guard
+            // first; the guard below is re-locked for the rest of this frame.
+            let queued = self.pending_load.lock().ok().and_then(|mut p| p.take());
+            drop(state);
+            if let Some((video, audio, start, preserve_seek)) = queued {
+                self.load_file(&video, audio.as_deref(), start, preserve_seek);
+            }
+            let Ok(refreshed) = self.render.lock() else {
+                return;
+            };
+            state = refreshed;
         }
 
         // Do not composite an empty FBO: before the first decoded frame it is

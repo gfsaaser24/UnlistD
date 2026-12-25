@@ -10,6 +10,7 @@
 //! feature, which the app never enables.
 
 use crate::parse::{CHANGED, cards, continuation, find, holds_entries, text, unix_date, unix_now, videos, walk};
+use crate::session;
 use crate::{SessionState, VideoCard, YouTube, is_channel_id, is_playlist_id};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -92,7 +93,7 @@ impl YouTube {
         for page in 0..MAX_PAGES {
             let (answer, epoch) = self.account_page(&body, page).await?;
             let found = account_channels(&answer);
-            if self.ended(&answer, found.as_ref().map_or(0, Vec::len), page, epoch) {
+            if self.ended(&answer, found.as_ref().map_or(0, Vec::len), page, epoch).await {
                 return Err(AccountError::Expired);
             }
             let found = found?;
@@ -133,7 +134,7 @@ impl YouTube {
         for page in 0..MAX_PAGES {
             let (answer, epoch) = self.account_page(&body, page).await?;
             let found = own_playlists(&answer);
-            if self.ended(&answer, found.as_ref().map_or(0, Vec::len), page, epoch) {
+            if self.ended(&answer, found.as_ref().map_or(0, Vec::len), page, epoch).await {
                 return Err(AccountError::Expired);
             }
             let found = found?;
@@ -163,7 +164,7 @@ impl YouTube {
         for page in 0..MAX_PAGES {
             let (answer, epoch) = self.account_page(&body, page).await?;
             let read = playlist_page(&answer, page == 0, unix_now());
-            if self.ended(&answer, read.as_ref().map_or(0, |(found, _)| found.len()), page, epoch) {
+            if self.ended(&answer, read.as_ref().map_or(0, |(found, _)| found.len()), page, epoch).await {
                 return Err(AccountError::Expired);
             }
             let (found, next) = read?;
@@ -194,7 +195,7 @@ impl YouTube {
         for page in 0..MAX_PAGES {
             let (answer, epoch) = self.account_page(&body, page).await?;
             let found = history_page(&answer, now);
-            if self.ended(&answer, found.as_ref().map_or(0, Vec::len), page, epoch) {
+            if self.ended(&answer, found.as_ref().map_or(0, Vec::len), page, epoch).await {
                 return Err(AccountError::Expired);
             }
             let found = found?;
@@ -233,11 +234,35 @@ impl YouTube {
         }
     }
 
-    /// Whether the page just read is the one YouTube shows someone signed out.
-    /// Only a first page can be: a token is handed out to a session that was
-    /// signed in.
-    fn ended(&self, answer: &Value, items: usize, page: usize, epoch: u64) -> bool {
-        page == 0 && self.session_ended(answer, items, epoch)
+    /// Whether the page just read ends the session: the page of someone
+    /// signed out, on a first page only, where a token could not have come
+    /// from. A page that looks signed out on its own is not proof enough —
+    /// YouTube has been seen to answer a live session with one, and ending
+    /// the session on it stopped imports that should have run — so one more
+    /// signed call decides before the session is ended.
+    async fn ended(&self, answer: &Value, items: usize, page: usize, epoch: u64) -> bool {
+        if page != 0 || !session::is_signed_out_page(answer, items) {
+            return false;
+        }
+        // The side menu reads no private list and costs one call.
+        let menu = self.signed_call("guide", json!({})).await;
+        let menu = menu.as_ref().ok().map(|(answer, _)| answer);
+        if !ends_session(menu) {
+            return false;
+        }
+        self.session_ended(answer, items, epoch)
+    }
+}
+
+/// Whether the answer to the call that decides a page which looks signed out
+/// ends the session: `None` when the call could not be made, and an unasked
+/// question is not an answer — nothing is ended on a call that failed. The
+/// menu of a session that is still the user's own keeps the session; one that
+/// looks signed out, like the page it decides, ends it.
+fn ends_session(menu: Option<&Value>) -> bool {
+    match menu {
+        None => false,
+        Some(menu) => session::is_signed_out_page(menu, 0),
     }
 }
 
@@ -1099,21 +1124,29 @@ mod tests {
         assert!(history_page(&empty, NOW).expect("a page").is_empty());
     }
 
-    /// The page YouTube shows someone signed out ends the session; a page that
-    /// lists something, or a next page, does not.
-    #[test]
-    fn a_signed_out_page_is_reported_as_an_expired_session() {
+    /// A page that looks signed out ends the session only when the side menu
+    /// confirms it; a page that lists something, or a next page, never does.
+    #[tokio::test]
+    async fn a_signed_out_page_ends_the_session_only_when_the_menu_confirms_it() {
         let youtube = YouTube::new();
         let signed_out = first_page(
             r#"{"backgroundPromoRenderer":{"title":{"simpleText":"Keep track of what you watch"},
                 "button":{"buttonRenderer":{"navigationEndpoint":{"signInEndpoint":{}}}}}}"#,
         );
         assert_eq!(account_channels(&signed_out), Ok(Vec::new()));
-        assert!(youtube.ended(&signed_out, 0, 0, 0));
-        assert!(!youtube.ended(&signed_out, 0, 1, 0));
-        assert!(!youtube.ended(&signed_out, 3, 0, 0));
-        assert!(!youtube.ended(&first_page(&channel(CHANNEL, "A channel")), 0, 0, 0));
+        assert!(!youtube.ended(&signed_out, 0, 1, 0).await);
+        assert!(!youtube.ended(&signed_out, 3, 0, 0).await);
+        assert!(!youtube.ended(&first_page(&channel(CHANNEL, "A channel")), 0, 0, 0).await);
+        // With no session to sign the confirming call with, the call fails, and
+        // an unconfirmed page keeps the session.
+        assert!(!youtube.ended(&signed_out, 0, 0, 0).await);
         assert_eq!(AccountError::Expired.message(), "your YouTube sign-in has expired");
+
+        // The confirming call is the menu: a menu that looks signed out ends
+        // the session; one that lists something, or no answer at all, keeps it.
+        assert!(ends_session(Some(&signed_out)));
+        assert!(!ends_session(Some(&first_page(&channel(CHANNEL, "A channel")))));
+        assert!(!ends_session(None));
     }
 
     #[test]

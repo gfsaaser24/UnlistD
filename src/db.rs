@@ -500,6 +500,15 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
         r#"
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
+        -- Per-connection performance pragmas, set on every open:
+        -- a 32 MB page cache keeps hot queries (history, feeds, settings) in
+        -- memory instead of re-reading pages; temp tables and sorts stay in
+        -- RAM; mmap lets the OS serve reads straight from the file cache;
+        -- busy_timeout waits out a sync writer instead of failing at once.
+        PRAGMA cache_size = -32768;
+        PRAGMA temp_store = MEMORY;
+        PRAGMA mmap_size = 536870912;
+        PRAGMA busy_timeout = 5000;
 
         CREATE TABLE IF NOT EXISTS settings (
             key   TEXT PRIMARY KEY,
@@ -797,6 +806,19 @@ pub fn get_setting(conn: &Connection, key: &str) -> Option<String> {
         .optional()
         .ok()
         .flatten()
+}
+
+/// Every setting in one pass. Startup reads a few dozen keys; one scan of
+/// the table beats that many prepared-statement round trips.
+pub fn all_settings(conn: &Connection) -> std::collections::HashMap<String, String> {
+    let Ok(mut stmt) = conn.prepare("SELECT key, value FROM settings") else {
+        return std::collections::HashMap::new();
+    };
+    let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+    else {
+        return std::collections::HashMap::new();
+    };
+    rows.filter_map(Result::ok).collect()
 }
 
 pub fn set_setting(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {

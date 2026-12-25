@@ -733,14 +733,14 @@ impl App {
             ui.painter(),
             Rect::from_center_size(egui::pos2(center.x, center.y - 44.0), Vec2::splat(30.0)),
             &t::Icon::PopOut,
-            t::dim(),
+            t::ON_MEDIA.gamma_multiply(0.75),
         );
         ui.painter().text(
             egui::pos2(center.x, center.y - 10.0),
             Align2::CENTER_CENTER,
             "Playing in the pop-out window",
             t::semibold(16.0),
-            t::text(),
+            t::ON_MEDIA,
         );
         let button = Rect::from_center_size(egui::pos2(center.x, center.y + 30.0), Vec2::new(132.0, 32.0));
         // A child, so the button does not move the page's own layout.

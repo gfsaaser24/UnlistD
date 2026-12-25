@@ -823,18 +823,84 @@ fn run_ytdlp(args: &[&str], url: &str) -> Result<Vec<u8>, String> {
     run_ytdlp_as(None, args, url)
 }
 
+/// How long one yt-dlp lookup may take before it is ended. A hung lookup
+/// would otherwise leave a video on "Starting…" for as long as the process
+/// lives, with no message ever reaching the app.
+const YTDLP_LIMIT: Duration = Duration::from_secs(45);
+
 /// Runs yt-dlp as nobody, or as the signed-in user when given the copy of
-/// the session's cookies.
+/// the session's cookies. One still running after [`YTDLP_LIMIT`] is ended,
+/// with everything it started, and answers an error like any other failure.
 fn run_ytdlp_as(cookies: Option<&Path>, args: &[&str], url: &str) -> Result<Vec<u8>, String> {
-    let output = ytdlp_command(cookies, args, url).output().map_err(|err| match err.kind() {
+    use std::io::Read;
+
+    let started = Instant::now();
+    let mut command = ytdlp_command(cookies, args, url);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // A job, so a hang ends the whole tree: the bundled yt-dlp is a one-file
+    // build that starts a second process of its own.
+    let mut job = crate::tools::Job::spawn(&mut command).map_err(|err| match err.kind() {
         std::io::ErrorKind::NotFound => "yt-dlp is not installed. Install it with \
                 `brew install yt-dlp` (macOS) or `winget install yt-dlp` (Windows)."
             .to_string(),
         _ => format!("Could not run yt-dlp: {err}"),
     })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = job
+        .child_mut()
+        .stdout
+        .take()
+        .expect("yt-dlp stdout is piped");
+    let stderr = job
+        .child_mut()
+        .stderr
+        .take()
+        .expect("yt-dlp stderr is piped");
+    let out_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout
+            .take(16 * 1024 * 1024)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes)
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr.take(1024 * 1024).read_to_end(&mut bytes);
+        bytes
+    });
+    let deadline = started + YTDLP_LIMIT;
+    let status = crate::tools::wait_until(job.child_mut(), deadline);
+    // Ending one that already ended is not an error; this ends whatever the
+    // one-file build left running behind it.
+    let _ = job.kill();
+    let timed_out = status.is_none();
+    // The pipes close with the processes, so a finished job leaves both
+    // readers done; one that is not done by the deadline is left to end on
+    // its own, as its result is no longer wanted.
+    while !out_reader.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let bytes = if out_reader.is_finished() {
+        match out_reader.join() {
+            Ok(result) => result.map_err(|_| "Could not read yt-dlp output")?,
+            Err(_) => return Err("Could not read yt-dlp output".into()),
+        }
+    } else {
+        Vec::new()
+    };
+    let mut err_bytes = Vec::new();
+    while !err_reader.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if err_reader.is_finished() {
+        if let Ok(result) = err_reader.join() {
+            err_bytes = result;
+        }
+    }
+    if timed_out {
+        return Err("Looking this video up took too long. Try again.".into());
+    }
+    if !status.is_some_and(|status| status.success()) {
+        let stderr = String::from_utf8_lossy(&err_bytes);
         let line = stderr
             .lines()
             .rev()
@@ -847,7 +913,7 @@ fn run_ytdlp_as(cookies: Option<&Path>, args: &[&str], url: &str) -> Result<Vec<
             format!("Could not resolve this video: {line}")
         });
     }
-    Ok(output.stdout)
+    Ok(bytes)
 }
 
 async fn http_text(url: &str) -> Result<String, String> {

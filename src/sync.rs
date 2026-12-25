@@ -990,10 +990,20 @@ mod tests {
 
         let found = discover(&home, None);
         let keys: Vec<&str> = found.iter().map(|(key, _, _)| *key).collect();
-        assert_eq!(
-            keys,
-            vec!["dropbox", "proton", "nextcloud", "mega", "yandex", "jottacloud", "koofr"]
-        );
+        // On Windows the desktop clients mount onto a drive letter of the
+        // real machine, outside the test home: "My Drive" for Google Drive
+        // and P: for pCloud. Those are found here too, and the expected list
+        // carries them in the order the picker shows them.
+        let mut expected = vec!["dropbox", "proton", "nextcloud", "mega", "yandex", "jottacloud", "koofr"];
+        if std::path::Path::new("P:\\").is_dir() {
+            expected.insert(1, "pcloud");
+        }
+        if (b'C'..=b'Z').any(|letter| {
+            std::path::Path::new(&format!("{}:\\My Drive", letter as char)).is_dir()
+        }) {
+            expected.insert(0, "gdrive");
+        }
+        assert_eq!(keys, expected);
         assert_eq!(cloud_label("proton"), "Proton Drive");
         assert_eq!(cloud_label("mega"), "MEGA");
         assert_eq!(cloud_label("tresorit"), "Tresorit");

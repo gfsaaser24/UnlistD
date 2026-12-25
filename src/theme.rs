@@ -1589,18 +1589,29 @@ pub fn paint_window_glyph(
             );
         }
         WindowGlyph::Restore => {
-            let back = Rect::from_min_size(
-                egui::pos2(c.x - s * 0.85, c.y - s * 0.8),
-                Vec2::splat(s * 1.35),
+            // The back square peeks out of the front one's top-right, the way
+            // the Windows restore glyph overlaps its two frames. Only the
+            // segments that stay clear of the front square are drawn: the full
+            // top and right edges, and the left edge just down to the front's
+            // top edge — a full back frame would cut stray lines across the
+            // front square.
+            let q = s * 0.55;
+            let d = s * 0.28;
+            let front = Rect::from_center_size(
+                egui::pos2(c.x - d, c.y + d),
+                Vec2::splat(q * 2.0),
             );
-            let front = Rect::from_min_size(
-                egui::pos2(c.x - s * 0.5, c.y - s * 0.35),
-                Vec2::splat(s * 1.35),
+            let back_lt = egui::pos2(c.x + d - q, c.y - d - q);
+            let back_rt = egui::pos2(c.x + d + q, c.y - d - q);
+            painter.line_segment([back_lt, back_rt], stroke);
+            painter.line_segment(
+                [back_rt, egui::pos2(c.x + d + q, c.y - d + q)],
+                stroke,
             );
-            // Only the top and right of the back square show, the way the
-            // Windows restore glyph overlaps its two frames.
-            painter.line_segment([back.left_top(), back.right_top()], stroke);
-            painter.line_segment([back.right_top(), back.right_bottom()], stroke);
+            painter.line_segment(
+                [back_lt, egui::pos2(c.x + d - q, c.y + d - q)],
+                stroke,
+            );
             painter.rect_stroke(
                 front,
                 CornerRadius::same(1),
