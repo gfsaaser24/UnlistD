@@ -1,9 +1,13 @@
 name: CI
 
 # Builds and tests pull requests and main. Publishes nothing: releases are the
-# Release workflow's job. Branch pushes without a pull request do not run it:
-# this repository is private, where Windows minutes count double and macOS
-# minutes tenfold. Run it by hand for a branch from the Actions tab.
+# Release workflow's job. Branch pushes without a pull request do not run it;
+# run it by hand for a branch from the Actions tab.
+#
+# Jobs run on Namespace (namespace.so). Use the unlistd-* runner profiles, not a
+# plain nscloud-* label: they have no access to Namespace's own APIs. That does
+# not bind a pull request from a fork, which can name another runner in its copy
+# of this file. Read its workflow changes before approving its run.
 
 on:
   push:
@@ -21,7 +25,7 @@ concurrency:
 jobs:
   # The YouTube core has no GUI dependency, so its tests need no Windows runner.
   core:
-    runs-on: ubuntu-latest
+    runs-on: namespace-profile-unlistd-linux
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -32,6 +36,7 @@ jobs:
         run: cargo test -p unlistd-youtube
 
   windows:
+    # Still GitHub's machine: our Namespace plan has no Windows runners.
     runs-on: windows-latest
     defaults:
       run:
@@ -91,7 +96,7 @@ jobs:
   # because the Release workflow still publishes it. By hand only.
   macos:
     if: github.event_name == 'workflow_dispatch'
-    runs-on: macos-15
+    runs-on: namespace-profile-unlistd-macos
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

@@ -73,6 +73,11 @@ test suite on a Windows runner (`.github/workflows/ci.yml`). The workflow can
 also be started by hand for any branch, which additionally checks that the
 macOS build still compiles.
 
+GitHub starts the jobs. The Linux and macOS ones run on
+[Namespace](https://namespace.so), on the runner profiles `unlistd-linux` and
+`unlistd-macos`. The Windows ones still run on GitHub's machines, because our
+Namespace plan has no Windows runners.
+
 ### Cold-start benchmark
 
 The cold-start proof is a repo script rather than a set of shell incantations.
@@ -106,7 +111,7 @@ been run on a Mac, and signing in is Windows-only.
 ## Releases
 
 Pushing a `v*` tag (or running the Release workflow manually) builds both
-platforms on GitHub Actions and attaches:
+platforms and attaches:
 
 - `UnlistD-<version>-macos-arm64.zip` — `UnlistD.app` with libmpv, yt-dlp
   and rclone bundled into `Contents/Frameworks` and `Contents/MacOS`
