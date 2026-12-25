@@ -14,7 +14,7 @@ on:
         type: boolean
         default: false
       macos:
-        description: "Also build the macOS app (macOS minutes cost ten times as much in a private repository)"
+        description: "Also build the macOS app (a macOS minute on Namespace costs 15 times a Linux one)"
         type: boolean
         default: true
 
@@ -28,7 +28,7 @@ jobs:
   macos:
     # A tag push builds both; started by hand, macOS can be left out.
     if: github.event_name != 'workflow_dispatch' || inputs.macos
-    runs-on: macos-15
+    runs-on: namespace-profile-unlistd-macos
     steps:
       # The tag is made on the commit that was built, and GitHub will not let
       # this token tag a commit whose workflow files differ from main's.
@@ -145,6 +145,7 @@ jobs:
           fail_on_unmatched_files: true
 
   windows:
+    # Still GitHub's machine: our Namespace plan has no Windows runners.
     runs-on: windows-latest
     defaults:
       run:
