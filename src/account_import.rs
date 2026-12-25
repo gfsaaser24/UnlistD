@@ -112,7 +112,7 @@ pub fn summary(report: &Report) -> String {
         format!("Imported from YouTube: {}.", parts.join(", "))
     };
     if report.expired {
-        line.push_str(" Stopped: your YouTube sign-in has expired.");
+        line.push_str(" Stopped: your YouTube sign-in has expired. Sign in again under Settings > Account.");
     } else if report.slowed {
         line.push_str(" Stopped: YouTube asked UnlistD to slow down; it tries again later.");
     }
@@ -354,10 +354,10 @@ mod tests {
         assert_eq!(
             summary(&report),
             "Imported from YouTube: 5 new subscriptions, Watch later failed: your YouTube sign-in has expired. \
-             Stopped: your YouTube sign-in has expired."
+             Stopped: your YouTube sign-in has expired. Sign in again under Settings > Account."
         );
         assert!(!report.succeeded());
-        assert_eq!(summary(&Report { expired: true, ..Report::default() }), "Nothing was imported from YouTube. Stopped: your YouTube sign-in has expired.");
+        assert_eq!(summary(&Report { expired: true, ..Report::default() }), "Nothing was imported from YouTube. Stopped: your YouTube sign-in has expired. Sign in again under Settings > Account.");
     }
 
     #[test]

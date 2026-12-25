@@ -23,8 +23,15 @@ use app::App;
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
+    let t0 = std::time::Instant::now();
     // Before anything else, and before any thread: see `mend_path`.
     tools::mend_path();
+    if crate::stream::timing_enabled() {
+        eprintln!(
+            "[unlistd startup] main_begin: {:.3}s",
+            t0.elapsed().as_secs_f64()
+        );
+    }
     // Before anything opens the library: the folders still named RustTube.
     if let Err(message) = rename::move_old_folders() {
         eprintln!("[unlistd] {message}");
@@ -57,15 +64,34 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    if crate::stream::timing_enabled() {
+        eprintln!(
+            "[unlistd startup] before_run_native: {:.3}s",
+            t0.elapsed().as_secs_f64()
+        );
+    }
+    let result = eframe::run_native(
         "UnlistD",
         options,
         Box::new(|cc| {
             #[cfg(target_os = "windows")]
             round_window_corners(cc);
+            if crate::stream::timing_enabled() {
+                eprintln!(
+                    "[unlistd startup] app_new_enter: {:.3}s",
+                    t0.elapsed().as_secs_f64()
+                );
+            }
             Ok(Box::new(App::new(cc)))
         }),
-    )
+    );
+    if crate::stream::timing_enabled() {
+        eprintln!(
+            "[unlistd startup] run_native_returned: {:.3}s",
+            t0.elapsed().as_secs_f64()
+        );
+    }
+    result
 }
 
 /// Windows 11 rounds decorated windows by itself. UnlistD has no frame on

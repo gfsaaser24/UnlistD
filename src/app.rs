@@ -767,6 +767,10 @@ const FEED_COOLDOWN_KEY: &str = "feed_cooldown_until";
 const ACCOUNT_PLAYBACK_KEY: &str = "account_playback";
 /// How long hovers ask YouTube for no streams after it asked for a sign-in.
 const BOT_CHECK_PAUSE: Duration = Duration::from_secs(30 * 60);
+/// How long a start may sit on "Starting…" before a click on the poster ends
+/// it and begins a fresh one. A lookup younger than this is left to finish:
+/// it is already under way, and asking again would only queue behind it.
+const START_WAIT: Duration = Duration::from_secs(20);
 
 /// What the user reads when YouTube asks for a sign-in and the video cannot
 /// be asked for as them: they are not signed in, or have turned that off.
@@ -1032,18 +1036,49 @@ struct SyncStatus {
     last_error: String,
 }
 
+/// How many downloaded thumbnails stay cached. Past this, the oldest are
+/// evicted: dropping the handle lets egui free the GPU texture, so browsing
+/// a large library cannot grow the cache without bound.
+const THUMB_CACHE_MAX: usize = 512;
+
 #[derive(Clone)]
 struct Thumbs {
-    map: Arc<Mutex<HashMap<String, Option<egui::TextureHandle>>>>,
+    /// key -> texture (`None` while a download is pending), plus the keys in
+    /// download order for eviction. One lock guards both halves.
+    map: Arc<Mutex<(HashMap<String, Option<egui::TextureHandle>>, std::collections::VecDeque<String>)>>,
     client: reqwest::Client,
     rt: tokio::runtime::Handle,
     requests: Arc<tokio::sync::Semaphore>,
 }
 
+/// Drops the oldest downloaded textures until the cache is back under the
+/// cap. A key still downloading is rotated to the back instead: its slot
+/// must not be lost, and it is retried on the next pass.
+fn evict_thumbs(
+    map: &mut HashMap<String, Option<egui::TextureHandle>>,
+    order: &mut std::collections::VecDeque<String>,
+) {
+    while order.len() > THUMB_CACHE_MAX {
+        let Some(key) = order.pop_front() else { break };
+        match map.get(&key) {
+            Some(Some(_)) => {
+                map.remove(&key);
+            }
+            Some(None) => {
+                order.push_back(key);
+                break;
+            }
+            // A failed download: the map already dropped it, the order entry
+            // is stale and can go.
+            None => {}
+        }
+    }
+}
+
 impl Thumbs {
     fn new(rt: tokio::runtime::Handle) -> Self {
         Self {
-            map: Arc::new(Mutex::new(HashMap::new())),
+            map: Arc::new(Mutex::new((HashMap::new(), std::collections::VecDeque::new()))),
             client: reqwest::Client::builder()
                 .user_agent("UnlistD/0.2")
                 .timeout(Duration::from_secs(12))
@@ -1057,14 +1092,17 @@ impl Thumbs {
     /// Returns the texture if cached, otherwise starts a download and returns None.
     fn get(&self, ctx: &egui::Context, key: &str, url: String) -> Option<egui::TextureHandle> {
         let permit = {
-            let mut map = self.map.lock().ok()?;
-            if let Some(entry) = map.get(key) {
+            let mut cache = self.map.lock().ok()?;
+            if let Some(entry) = cache.0.get(key) {
                 return entry.clone();
             }
             // Only visible widgets retry when an active request wakes egui.
             // Avoid queueing thousands of tasks on large library pages.
             let permit = Arc::clone(&self.requests).try_acquire_owned().ok()?;
+            let (map, order) = &mut *cache;
             map.insert(key.to_string(), None);
+            order.push_back(key.to_string());
+            evict_thumbs(map, order);
             permit
         };
 
@@ -1089,15 +1127,19 @@ impl Thumbs {
                 ctx.request_repaint();
                 // Keep the pending marker during cooldown so redraws don't flood a failed host.
                 tokio::time::sleep(Duration::from_secs(60)).await;
-                if let Ok(mut map) = map.lock() {
+                if let Ok(mut cache) = map.lock() {
+                    let (map, order) = &mut *cache;
                     map.remove(&key);
+                    evict_thumbs(map, order);
                 }
                 ctx.request_repaint();
                 return;
             };
             let handle = ctx.load_texture(key.clone(), pixels, egui::TextureOptions::LINEAR);
-            if let Ok(mut map) = map.lock() {
+            if let Ok(mut cache) = map.lock() {
+                let (map, order) = &mut *cache;
                 map.insert(key, Some(handle));
+                evict_thumbs(map, order);
             }
             ctx.request_repaint();
         });
@@ -1108,7 +1150,7 @@ impl Thumbs {
     /// not fire requests for thumbnails it merely wants to fly across.
     fn peek(&self, key: &str) -> Option<egui::TextureHandle> {
         let map = self.map.lock().ok()?;
-        map.get(key).cloned().flatten()
+        map.0.get(key).cloned().flatten()
     }
 }
 
@@ -1120,6 +1162,9 @@ struct PendingPlay {
     /// a stalled picture): it goes on from where it is when the new stream
     /// arrives, not from `start_at`.
     reopen: bool,
+    /// When this start was set up, so a start whose lookup never answers can
+    /// be recognised as stale and a click can begin a fresh one.
+    started_at: Instant,
 }
 
 struct LoadProbe {
@@ -1274,6 +1319,11 @@ impl Backend {
             backend.warm();
         }
         backend
+    }
+
+    /// Pick up mpv instances that finished their background init.
+    fn poll(&mut self) {
+        self.embedded.poll();
     }
 
     fn ensure_external(&mut self) {
@@ -2073,6 +2123,20 @@ struct SignInFlow {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        // Startup stage timings under UNLISTD_TIMING: where the seconds go
+        // before the first frame, counted from entering `new`.
+        let t0 = Instant::now();
+        macro_rules! stage {
+            ($label:expr) => {
+                if crate::stream::timing_enabled() {
+                    eprintln!(
+                        "[unlistd startup] {}: {:.3}s",
+                        $label,
+                        t0.elapsed().as_secs_f64()
+                    );
+                }
+            };
+        }
         let ctx = cc.egui_ctx.clone();
         t::apply(&ctx);
 
@@ -2092,6 +2156,7 @@ impl App {
         // No download survives the app: what the last session left waiting or
         // running is listed as interrupted, with Retry.
         let _ = db::interrupt_downloads(&conn, db::now_ms());
+        stage!("db_open");
         // Debug aid: UNLISTD_SET="quality=2160,hardware_decoding=off" stores
         // those settings before they are read, for a launch nobody can click in.
         if let Ok(pairs) = std::env::var("UNLISTD_SET") {
@@ -2103,56 +2168,60 @@ impl App {
         // it. The window's own size was given when it was made, in `main`.
         let window_size = WindowSize::read(&conn);
         ctx.set_zoom_factor(window_size.saved.zoom);
-        let download_folder = db::get_setting(&conn, "download_folder")
+        // One pass over the settings table instead of a few dozen prepared
+        // queries: startup reads everything below from this map.
+        let settings = db::all_settings(&conn);
+        let setting = |key: &str| settings.get(key).cloned();
+        let download_folder = setting("download_folder")
             .filter(|folder| !folder.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(downloads::default_folder);
-        let download_cloud = db::get_setting(&conn, "download_cloud").unwrap_or_default();
-        let volume = db::get_setting(&conn, "volume")
+        let download_cloud = setting("download_cloud").unwrap_or_default();
+        let volume = setting("volume")
             .and_then(|v| v.parse::<i32>().ok())
             .unwrap_or(80);
-        let speed = db::get_setting(&conn, "playback_speed")
+        let speed = setting("playback_speed")
             .and_then(|v| v.parse::<f64>().ok())
             .unwrap_or(1.0)
             .clamp(0.25, 4.0);
-        let muted = db::get_setting(&conn, "muted")
+        let muted = setting("muted")
             .map(|v| v == "1")
             .unwrap_or(false);
         let quality = Quality::from_setting(
-            &db::get_setting(&conn, "quality").unwrap_or_default(),
+            &setting("quality").unwrap_or_default(),
         );
-        let preview_enabled = db::get_setting(&conn, "previews")
+        let preview_enabled = setting("previews")
             .map(|v| v != "0")
             .unwrap_or(true);
-        let streamlink_enabled = db::get_setting(&conn, "streamlink")
+        let streamlink_enabled = setting("streamlink")
             .map(|v| v != "0")
             .unwrap_or(true);
-        let account_playback = db::get_setting(&conn, ACCOUNT_PLAYBACK_KEY).map(|v| v != "0").unwrap_or(true);
+        let account_playback = setting(ACCOUNT_PLAYBACK_KEY).map(|v| v != "0").unwrap_or(true);
         let hardware_decoding = crate::embed::HardwareDecoding::from_setting(
-            &db::get_setting(&conn, "hardware_decoding").unwrap_or_default(),
+            &setting("hardware_decoding").unwrap_or_default(),
         );
         let mode = PlaybackMode::from_setting(
-            &db::get_setting(&conn, "playback").unwrap_or_default(),
+            &setting("playback").unwrap_or_default(),
         );
-        let sidebar_visible = db::get_setting(&conn, "sidebar_visible")
+        let sidebar_visible = setting("sidebar_visible")
             .map(|v| v != "0")
             .unwrap_or(true);
-        let sidebar_hover = db::get_setting(&conn, "sidebar_hover")
+        let sidebar_hover = setting("sidebar_hover")
             .map(|v| v == "1")
             .unwrap_or(false);
-        let top_bar_pinned = db::get_setting(&conn, "top_bar_pinned")
+        let top_bar_pinned = setting("top_bar_pinned")
             .map(|v| v == "1")
             .unwrap_or(false);
-        let anim_speed = anim_preset(&db::get_setting(&conn, "anim_speed").unwrap_or_default())
+        let anim_speed = anim_preset(&setting("anim_speed").unwrap_or_default())
             .to_string();
-        let watch_zoom = db::get_setting(&conn, "watch_zoom")
+        let watch_zoom = setting("watch_zoom")
             .map(|v| v != "0")
             .unwrap_or(true);
         let mpv_path = crate::player::executable(
-            &db::get_setting(&conn, "mpv_path").unwrap_or_default(),
+            &setting("mpv_path").unwrap_or_default(),
         );
         let recent = db::list_searches(&conn, 8);
-        let autoplay_next = db::get_setting(&conn, "autoplay_next")
+        let autoplay_next = setting("autoplay_next")
             .map(|value| value != "0")
             .unwrap_or(true);
         let views = ViewPrefs::read(&conn);
@@ -2163,10 +2232,11 @@ impl App {
                 HashSet::new()
             }
         };
-        let queue: Vec<VideoCard> = db::get_setting(&conn, "queue_json")
+        let queue: Vec<VideoCard> = setting("queue_json")
             .and_then(|json| serde_json::from_str::<Vec<VideoCard>>(&json).ok())
             .unwrap_or_default();
-        let gamepad_enabled = db::get_setting(&conn, "gamepad")
+        stage!("settings_scan");
+        let gamepad_enabled = setting("gamepad")
             .map(|value| value != "0")
             .unwrap_or(true);
         let gamepad = if gamepad_enabled {
@@ -2174,8 +2244,10 @@ impl App {
         } else {
             None
         };
+        stage!("gilrs");
 
         let away = away::AwayState::load(&conn);
+        stage!("away_loaded");
         let player = Backend::new(
             mode,
             volume,
@@ -2186,9 +2258,11 @@ impl App {
             ctx.clone(),
             hardware_decoding,
         );
+        stage!("backend_created");
         let preview = crate::embed::Player::new_preview(ctx.clone(), hardware_decoding);
+        stage!("players_created");
 
-        let router_model_efforts = db::get_setting(&conn, "ai_router_model_efforts")
+        let router_model_efforts = setting("ai_router_model_efforts")
             .and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
         // The AI sign-ins of the last launch, kept in the local database.
         let openrouter_session_key = crate::summary_auth::saved_openrouter_key(&conn);
@@ -2434,6 +2508,7 @@ impl App {
             frames_drawn: 0,
         };
         app.load_session();
+        stage!("struct_built");
 
         app.refresh_subs();
         app.feed_tabs = app.with_db(db::list_feed_tabs).unwrap_or_default();
@@ -2450,6 +2525,7 @@ impl App {
         app.adopt_cloud_if_unconfigured();
         app.maybe_sync_on_launch();
         app.ensure_loaded();
+        stage!("ensure_loaded");
         // After the first page, so that a feed refresh it started goes first.
         app.backfill_avatars();
         app.check_updates_on_launch();
@@ -2518,6 +2594,7 @@ impl App {
         app.rt.spawn(crate::stream::warm_visitor_data());
         // Warm mpv at launch so the first click never pays process startup.
         app.player.warm();
+        stage!("new_done");
         app
     }
 
@@ -2543,6 +2620,12 @@ impl App {
                 let _ = buffer.save(&path);
             }
             eprintln!("saved screenshot to {}", path.display());
+            if stream::timing_enabled() {
+                eprintln!(
+                    "[unlistd startup] capture_done: {:.3}s since app built",
+                    self.shot_started.elapsed().as_secs_f64()
+                );
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return true;
         }
@@ -4768,6 +4851,7 @@ impl App {
                 start_at,
                 height,
                 reopen: false,
+                started_at: Instant::now(),
             });
             self.resolve(&card.id, height, stream::Intent::Play);
         }
@@ -4813,6 +4897,48 @@ impl App {
         if self.pending_play.as_ref().is_some_and(|pending| pending.card.id == id) {
             self.pending_play = None;
             self.player.stop();
+        }
+    }
+
+    /// A click on the poster while the video says "Starting…". A stream that
+    /// has arrived but was never handed over (its message missed this start)
+    /// loads now. A start whose lookup has waited past [`START_WAIT`] is
+    /// ended, so the click begins a fresh one; a younger start is already
+    /// under way and the click changes nothing.
+    fn rekick_start(&mut self, card: &VideoCard) {
+        let height = self.player.quality.height();
+        if let Some(stream) = self.streams.get(&card.id, height) {
+            let start_at = self
+                .pending_play
+                .as_ref()
+                .filter(|pending| pending.card.id == card.id)
+                .map(|pending| pending.start_at)
+                .unwrap_or_else(|| {
+                    let (resume, length) = self
+                        .with_db(|conn| {
+                            let length = if card.duration > 0 {
+                                card.duration
+                            } else {
+                                db::history_duration(conn, &card.id)
+                            };
+                            (db::history_position(conn, &card.id), length)
+                        })
+                        .unwrap_or((0, card.duration));
+                    resume_point(card.live, resume, length)
+                });
+            self.pending_play = None;
+            self.load_stream(&card.id, &stream, start_at);
+            return;
+        }
+        let stale = self
+            .pending_play
+            .as_ref()
+            .is_some_and(|pending| pending.card.id == card.id && pending.started_at.elapsed() > START_WAIT);
+        if stale {
+            self.pending_play = None;
+            self.player.stop();
+            self.attempted = None;
+            self.start_playback(card);
         }
     }
 
@@ -5068,6 +5194,7 @@ impl App {
                 start_at: position,
                 height: quality.height(),
                 reopen: true,
+                started_at: Instant::now(),
             });
             self.resolve(&card.id, quality.height(), stream::Intent::Play);
         }
@@ -5124,7 +5251,7 @@ impl App {
         self.flush_watch();
         self.player.last_seek = None;
         self.streams.clear_cache(&card.id);
-        self.pending_play = Some(PendingPlay { card: card.clone(), start_at: position, height, reopen: true });
+        self.pending_play = Some(PendingPlay { card: card.clone(), start_at: position, height, reopen: true, started_at: Instant::now() });
         self.resolve(&card.id, height, stream::Intent::Play);
     }
 
@@ -6164,7 +6291,7 @@ impl App {
                         .hint_text("Search videos or channels")
                         // The margin adds 20px to the visible box.
                         .desired_width(field_width - 20.0)
-                        .margin(Vec2::new(10.0, 8.0));
+                        .margin(t::FIELD_MARGIN);
                     let response = ui.add(field);
                     if focus_aid("search") {
                         response.request_focus();
@@ -6302,6 +6429,16 @@ impl App {
                                 if visible { "1" } else { "0" },
                             )
                         });
+                        // Land in one step. The docked panel's animated width
+                        // resizes the central panel every frame, so every card
+                        // and line of text re-wraps for the length of the slide
+                        // — on a real library that reads as a stagger, however
+                        // smooth the frame times are. The hover drawer avoids
+                        // the same trap by never resizing the centre (see
+                        // `hover_drawer`); a pinned panel cannot, so it settles
+                        // instantly instead. One reflow at the click beats
+                        // fifteen re-wraps during the motion.
+                        self.settle_sidebar();
                     }
                     toggle.hint(if self.sidebar_hover {
                         if self.sidebar_visible {
@@ -6606,9 +6743,36 @@ impl App {
         // so the first frame moves only its share of the way.
         self.sidebar_reveal =
             self.sidebar_from + (self.sidebar_to - self.sidebar_from) * t::ease_drawer(t);
+        // Debug aid: with UNLISTD_FRAME_LOG=1, a slide in progress prints its
+        // curve, so a stuttering drawer can be told from a jumpy one.
+        static SLIDE_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SLIDE_LOG.get_or_init(|| {
+            std::env::var("UNLISTD_FRAME_LOG").is_ok_and(|value| value.trim() == "1")
+        }) && self.sidebar_reveal > 0.001
+            && self.sidebar_reveal < 0.999
+        {
+            eprintln!(
+                "[slide] t={:.3} reveal={:.4} to={}",
+                self.sidebar_started.elapsed().as_secs_f32(),
+                self.sidebar_reveal,
+                self.sidebar_to
+            );
+        }
         if t < 1.0 {
             ctx.request_repaint();
         }
+    }
+
+    /// Finish any sidebar motion this instant: reveal jumps to where it is
+    /// headed and the animation is disarmed, so the next frame lays the page
+    /// out once at its final width instead of re-wrapping every frame of a
+    /// slide. Used by the top-bar toggle, whose docked panel must not resize
+    /// the centre panel over time (see the call site).
+    fn settle_sidebar(&mut self) {
+        self.sidebar_reveal = if self.sidebar_visible { 1.0 } else { 0.0 };
+        self.sidebar_from = self.sidebar_reveal;
+        self.sidebar_to = self.sidebar_reveal;
+        self.sidebar_started = Instant::now();
     }
 
     fn anim_scale(&self) -> f32 {
@@ -6795,7 +6959,7 @@ impl App {
                 Align2::CENTER_TOP,
                 "F to exit fullscreen",
                 t::medium(11.0),
-                t::dim_2().gamma_multiply(hint),
+                t::ON_MEDIA.gamma_multiply(0.55 * hint),
             );
         }
     }
@@ -7703,7 +7867,7 @@ impl App {
                 egui::TextEdit::singleline(&mut self.podcast_search.input)
                     .hint_text(RichText::new("Search podcasts").color(t::dim_2()))
                     .desired_width(ui.available_width().min(420.0) - 90.0)
-                    .margin(Vec2::new(10.0, 7.0)),
+                    .margin(t::FIELD_MARGIN),
             );
             if std::mem::take(&mut self.podcast_search.focus) {
                 response.request_focus();
@@ -8439,7 +8603,7 @@ impl App {
                     egui::TextEdit::singleline(filter)
                         .hint_text(RichText::new("Filter channels").color(t::dim_2()))
                         .desired_width(200.0)
-                        .margin(Vec2::new(8.0, 5.0)),
+                        .margin(t::FIELD_MARGIN),
                 );
                 if field.changed() {
                     *shown = filter_picker(rows, filter);
@@ -8953,7 +9117,7 @@ impl App {
                 let galley = hud.painter().layout_no_wrap(
                     label,
                     t::semibold(12.0),
-                    t::text(),
+                    t::ON_MEDIA,
                 );
                 let padding = Vec2::new(7.0, 3.0);
                 let size = galley.size() + padding * 2.0;
@@ -8965,7 +9129,7 @@ impl App {
                 );
                 hud.painter().rect_filled(tooltip, CornerRadius::same(t::RADIUS), t::scrim(230));
                 hud.painter()
-                    .galley(tooltip.min + padding, galley, t::text());
+                    .galley(tooltip.min + padding, galley, t::ON_MEDIA);
             }
         }
 
@@ -9044,7 +9208,7 @@ impl App {
                 0.0,
                 egui::TextFormat {
                     font_id: t::semibold(13.0),
-                    color: t::text(),
+                    color: t::ON_MEDIA,
                     ..Default::default()
                 },
             );
@@ -9054,7 +9218,7 @@ impl App {
                     0.0,
                     egui::TextFormat {
                         font_id: t::medium(11.0),
-                        color: t::dim_2(),
+                        color: t::ON_MEDIA.gamma_multiply(0.65),
                         ..Default::default()
                     },
                 );
@@ -9063,7 +9227,7 @@ impl App {
                     0.0,
                     egui::TextFormat {
                         font_id: t::medium(12.0),
-                        color: t::dim(),
+                        color: t::ON_MEDIA.gamma_multiply(0.75),
                         ..Default::default()
                     },
                 );
@@ -9651,7 +9815,7 @@ impl App {
                         egui::TextEdit::singleline(&mut self.note_draft)
                             .hint_text("Key behind the waterfall…")
                             .desired_width(200.0)
-                            .margin(Vec2::new(8.0, 6.0)),
+                            .margin(t::FIELD_MARGIN),
                     );
                     let entered =
                         field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -10079,7 +10243,7 @@ impl App {
                 .id_salt("notes-search")
                 .hint_text("Search notes, titles, channels and tags")
                 .desired_width(f32::INFINITY)
-                .margin(Vec2::new(10.0, 7.0)),
+                .margin(t::FIELD_MARGIN),
         );
         if search.changed() {
             page.refilter();
@@ -10105,11 +10269,24 @@ impl App {
         let Load::Ready(rows) = &self.notes_page.rows else {
             return;
         };
-        let shown = &self.notes_page.shown;
-        if shown.is_empty() {
-            ui.label(RichText::new("No notes match.").size(13.0).color(t::dim()));
+        let shown_empty = self.notes_page.shown.is_empty();
+        if shown_empty {
+            let filtered = !self.notes_page.query.is_empty() || !self.notes_page.tags_on.is_empty();
+            if filtered {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("No notes match.").size(13.0).color(t::dim()));
+                    if t::quiet_button(ui, "Clear search and filters").clicked() {
+                        self.notes_page.query.clear();
+                        self.notes_page.tags_on.clear();
+                        self.notes_page.refilter();
+                    }
+                });
+            } else {
+                ui.label(RichText::new("No notes match.").size(13.0).color(t::dim()));
+            }
             return;
         }
+        let shown = &self.notes_page.shown;
         ui.label(
             RichText::new(if shown.len() == 1 { "1 video".to_string() } else { format!("{} videos", shown.len()) })
                 .size(12.0)
@@ -11049,14 +11226,14 @@ impl App {
                                 Align2::CENTER_CENTER,
                                 "Playing in MPV",
                                 t::semibold(16.0),
-                                t::text(),
+                                t::ON_MEDIA,
                             );
                             ui.painter().text(
                                 egui::pos2(center.x, center.y + 24.0),
                                 Align2::CENTER_CENTER,
                                 "Use the mpv window for playback controls",
                                 t::regular(12.0),
-                                t::dim(),
+                                t::ON_MEDIA.gamma_multiply(0.75),
                             );
                         } else {
                             ui.painter().rect_filled(
@@ -11074,14 +11251,14 @@ impl App {
                                 ui.painter(),
                                 Rect::from_center_size(center, Vec2::splat(34.0)),
                                 &t::Icon::Play,
-                                t::text(),
+                                t::ON_MEDIA,
                             );
                             ui.painter().text(
                                 egui::pos2(center.x, center.y + 46.0),
                                 Align2::CENTER_CENTER,
                                 "Play in MPV",
                                 t::semibold(12.0),
-                                t::text(),
+                                t::ON_MEDIA,
                             );
                         }
                     } else if popped {
@@ -11105,7 +11282,7 @@ impl App {
                                 ui.painter(),
                                 Rect::from_center_size(center, Vec2::splat(28.0)),
                                 &t::Icon::Play,
-                                t::text(),
+                                t::ON_MEDIA,
                             );
                         }
                     } else if playing_this {
@@ -11113,6 +11290,12 @@ impl App {
                         // instead of showing transport controls for a picture
                         // that has not arrived yet.
                         self.paint_poster(ui, poster, &id);
+                        // Paint the player surface even before a frame exists:
+                        // its callback creates mpv's render context on this
+                        // thread, which the parked load then needs. Without
+                        // this the load would wait for a paint that never
+                        // comes ("Video: no video").
+                        self.player.paint(ui, poster);
                         ui.painter().rect_filled(
                             poster,
                             CornerRadius::same(t::RADIUS_CARD),
@@ -11130,7 +11313,7 @@ impl App {
                             Align2::CENTER_CENTER,
                             "Starting…",
                             t::medium(12.0),
-                            t::text(),
+                            t::ON_MEDIA,
                         );
                     } else if upcoming {
                         // Nothing to play yet and nothing wrong: say so, and
@@ -11148,14 +11331,14 @@ impl App {
                             Align2::CENTER_CENTER,
                             "This has not started yet",
                             t::semibold(16.0),
-                            t::text(),
+                            t::ON_MEDIA,
                         );
                         ui.painter().text(
                             egui::pos2(center.x, center.y + 24.0),
                             Align2::CENTER_CENTER,
                             &card.published,
                             t::regular(12.0),
-                            t::dim(),
+                            t::ON_MEDIA.gamma_multiply(0.75),
                         );
                     } else {
                         self.paint_poster(ui, poster, &id);
@@ -11166,7 +11349,7 @@ impl App {
                             ui.painter(),
                             Rect::from_center_size(center, Vec2::splat(34.0)),
                             &t::Icon::Play,
-                            t::text(),
+                            t::ON_MEDIA,
                         );
                     }
 
@@ -11186,7 +11369,14 @@ impl App {
                         if !playing_this {
                             self.start_playback(&card);
                         } else if !external || casting {
-                            self.player.toggle_pause();
+                            if video_ready {
+                                self.player.toggle_pause();
+                            } else {
+                                // Still on "Starting…": a pause toggle would
+                                // do nothing, so hand the start a stream or a
+                                // fresh lookup instead.
+                                self.rekick_start(&card);
+                            }
                         }
                     }
 
@@ -11583,7 +11773,11 @@ impl App {
             let id = egui::Id::new("download-cloud-draft");
             let mut draft = ui.ctx().data(|data| data.get_temp::<String>(id))
                 .unwrap_or_else(|| self.download_cloud.clone());
-            let field = ui.add(egui::TextEdit::singleline(&mut draft).hint_text("remote:bucket/videos"));
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut draft)
+                    .hint_text("remote:bucket/videos")
+                    .margin(t::FIELD_MARGIN),
+            );
             if field.changed() {
                 ui.ctx().data_mut(|data| data.insert_temp(id, draft.clone()));
             }
@@ -11838,7 +12032,7 @@ impl App {
                     egui::TextEdit::singleline(&mut self.new_playlist_name)
                         .hint_text(RichText::new("New playlist name").color(t::dim_2()))
                         .desired_width(f32::INFINITY)
-                        .margin(Vec2::new(10.0, 8.0)),
+                        .margin(t::FIELD_MARGIN),
                 );
                 create |= field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             });
@@ -12031,7 +12225,7 @@ impl App {
                 egui::TextEdit::singleline(&mut self.new_playlist_name)
                     .hint_text("New playlist name")
                     .desired_width(240.0)
-                    .margin(Vec2::new(10.0, 8.0)),
+                    .margin(t::FIELD_MARGIN),
             );
             create |= field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if t::accent_button(ui, "Create playlist").clicked() {
@@ -12079,7 +12273,7 @@ impl App {
                 egui::TextEdit::singleline(&mut self.playlist_filter)
                     .hint_text("Filter playlists")
                     .desired_width(240.0)
-                    .margin(Vec2::new(10.0, 8.0)),
+                    .margin(t::FIELD_MARGIN),
             );
             if !self.playlist_filter.is_empty() && t::quiet_button(ui, "Clear").clicked() {
                 self.playlist_filter.clear();
@@ -13924,7 +14118,7 @@ impl App {
         let galley = ui.painter().layout(
             "Preview".to_string(),
             t::semibold(11.0),
-            t::text(),
+            t::ON_MEDIA,
             120.0,
         );
         let padding = Vec2::new(5.0, 2.0);
@@ -13935,7 +14129,7 @@ impl App {
         );
         ui.painter().rect_filled(rect, CornerRadius::same(t::RADIUS_SMALL), t::scrim(210));
         ui.painter()
-            .galley(rect.min + padding, galley, t::text());
+            .galley(rect.min + padding, galley, t::ON_MEDIA);
     }
 
     /// A wide thumbnail for the Continue watching shelf, with the resume point
@@ -14075,7 +14269,7 @@ impl App {
         if !badge.is_empty() {
             let galley =
                 ui.painter()
-                    .layout(badge, t::semibold(11.0), t::text(), 120.0);
+                    .layout(badge, t::semibold(11.0), t::ON_MEDIA, 120.0);
             let padding = Vec2::new(6.0, 2.0);
             let size = galley.size() + padding * 2.0;
             let rect = Rect::from_min_size(
@@ -14083,7 +14277,7 @@ impl App {
                 size,
             );
             ui.painter().rect_filled(rect, CornerRadius::same(t::RADIUS_SMALL), t::scrim(215));
-            ui.painter().galley(rect.min + padding, galley, t::text());
+            ui.painter().galley(rect.min + padding, galley, t::ON_MEDIA);
         }
         ui.add_space(8.0);
         ui.set_max_width(width);
@@ -14813,6 +15007,11 @@ fn sign_in_timing(line: &str) {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, window: &mut eframe::Frame) {
+        let frame_started = Instant::now();
+        // mpv init runs on background threads; collect the results here so
+        // every method below sees the finished instances.
+        self.player.poll();
+        self.preview.poll();
         while let Ok(message) = self.rx.try_recv() {
             self.handle(message);
         }
@@ -14936,6 +15135,13 @@ impl eframe::App for App {
                         content = content.vertical_scroll_offset(offset.max(0.0));
                     }
                 }
+                // Debug aid: UNLISTD_UI_STRESS=1 keeps scrolling the page so
+                // frame times of a moving list can be measured (see below).
+                static UI_STRESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *UI_STRESS.get_or_init(|| std::env::var("UNLISTD_UI_STRESS").is_ok_and(|value| value.trim() == "1")) {
+                    let seconds = ui.ctx().input(|input| input.time);
+                    content = content.vertical_scroll_offset(((seconds * 480.0) as f32).rem_euclid(18_000.0));
+                }
                 content
                     .show(ui, |ui| {
                         ui.style_mut().spacing.scroll = default_scroll;
@@ -15030,13 +15236,53 @@ impl eframe::App for App {
         self.toast_layer(ctx);
         // Over everything else, so no layer drawn later covers it.
         t::paint_focus_ring(ctx);
-        // Debug aid: UNLISTD_FRAME_LOG=1 prints every frame drawn and what
-        // asked for it, to check that a still page is not drawn again.
+        // Debug aid: UNLISTD_FRAME_LOG=1 prints every frame drawn, what asked
+        // for it, and how long this frame took, to check that a still page is
+        // not drawn again and to see where a slow frame goes.
         static FRAME_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *FRAME_LOG.get_or_init(|| std::env::var("UNLISTD_FRAME_LOG").is_ok_and(|value| value.trim() == "1")) {
-            eprintln!("[frame] {:.3} {:?}", ctx.input(|input| input.time), ctx.repaint_causes());
+            eprintln!(
+                "[frame] {:.3} {:?} update {:.2}ms",
+                ctx.input(|input| input.time),
+                ctx.repaint_causes(),
+                frame_started.elapsed().as_secs_f64() * 1000.0
+            );
         }
         self.drive_sign_in(ctx, window);
+        // Debug aid: UNLISTD_SIDEBAR_TOGGLE_MS=<ms> flips the sidebar once
+        // that long after the first frame, so the slide's frame times can be
+        // measured with UNLISTD_FRAME_LOG=1 without needing a real click.
+        static SIDEBAR_TOGGLE_AT: std::sync::OnceLock<Option<std::time::Duration>> =
+            std::sync::OnceLock::new();
+        static TOGGLE_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        static TOGGLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let toggle_at = *SIDEBAR_TOGGLE_AT.get_or_init(|| {
+            std::env::var("UNLISTD_SIDEBAR_TOGGLE_MS")
+                .ok()
+                .and_then(|value| value.trim().parse().ok())
+                .map(std::time::Duration::from_millis)
+        });
+        if let (Some(at), false) = (toggle_at, TOGGLED.load(std::sync::atomic::Ordering::Relaxed)) {
+            let start = TOGGLE_START.get_or_init(std::time::Instant::now);
+            if start.elapsed() >= at {
+                self.sidebar_visible = !self.sidebar_visible;
+                // Same landing as the real button: instant, not a slide
+                // (see `settle_sidebar`), so measurements follow the shipped
+                // code path.
+                self.settle_sidebar();
+                TOGGLED.store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                ctx.request_repaint();
+            }
+        }
+        // Debug aid: UNLISTD_UI_STRESS=1 scrolls the page every frame and
+        // repaints, so frame times on a scrolling list can be measured with
+        // UNLISTD_FRAME_LOG=1 (start a page with rows: UNLISTD_START=history).
+        static UI_STRESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *UI_STRESS.get_or_init(|| std::env::var("UNLISTD_UI_STRESS").is_ok_and(|value| value.trim() == "1")) {
+            // The offset itself is applied on the page's ScrollArea above.
+            ctx.request_repaint();
+        }
         if self.frames_drawn == 0 {
             // The launch import starts at the next frame.
             self.frames_drawn = 1;
@@ -15859,7 +16105,7 @@ fn note_tags(ui: &mut Ui, note: &mut NoteEditor) {
                 .id_salt(("note-tag", &note.video.video_id))
                 .hint_text(if note.tags.is_empty() { "Add tags…" } else { "Add a tag…" })
                 .desired_width(130.0)
-                .margin(Vec2::new(8.0, 4.0)),
+                .margin(t::FIELD_MARGIN),
         );
         if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
             added = notes::add_tags(&mut note.tags, &note.tag_draft);
@@ -16114,7 +16360,7 @@ fn tab_name_input(ui: &mut Ui, field: &mut TabNameField, hint: &str, width: f32)
         egui::TextEdit::singleline(&mut field.text)
             .hint_text(RichText::new(hint).color(t::dim_2()))
             .desired_width(width)
-            .margin(Vec2::new(8.0, 6.0)),
+            .margin(t::FIELD_MARGIN),
     );
     if std::mem::take(&mut field.focus) {
         response.request_focus();
@@ -16583,6 +16829,7 @@ mod tests {
             start_at: 120.0,
             height: 1080,
             reopen,
+            started_at: Instant::now(),
         }
     }
 
